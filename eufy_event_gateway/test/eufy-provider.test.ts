@@ -85,17 +85,19 @@ test("retains only the device's own reported firmware and hardware metadata", ()
   assert.equal(devices[1]?.hardwareVersion, null);
 });
 
-test("recovers a HomeBase parent from param 40008 when the cloud reports the camera self-parented", () => {
-  const station = "synthetic-station-a";
-  const camera = "synthetic-camera-a";
-  const devices = parseMegaInventory({ devices: [
-    { device_sn: camera, device_model: "T8420X", device_type: 3, parent_sn: camera,
-      device_channel: 0, params: [{ param_type: 40008, param_value: station }] },
-    { device_sn: station, device_model: "T8030", device_type: 18 },
-  ] });
-  const row = devices.find(device => device.serial === camera)!;
-  assert.equal(row.parentSerial, station);
-  assert.equal(row.channel, 0);
+test("recovers a HomeBase parent from param 40008 with either inventory type representation", () => {
+  for (const stationType of [18, "18"]) {
+    const station = "synthetic-station-a";
+    const camera = "synthetic-camera-a";
+    const devices = parseMegaInventory({ devices: [
+      { device_sn: camera, device_model: "T8420X", device_type: 3, parent_sn: camera,
+        device_channel: 0, params: [{ param_type: 40008, param_value: station }] },
+      { device_sn: station, device_model: "T8030", device_type: stationType },
+    ] });
+    const row = devices.find(device => device.serial === camera)!;
+    assert.equal(row.parentSerial, station);
+    assert.equal(row.channel, 0);
+  }
 });
 
 test("an explicit station_sn wins over a self parent_sn and a conflicting param 40008", () => {

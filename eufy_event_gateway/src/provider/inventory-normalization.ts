@@ -197,7 +197,7 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
           const station = typeof row.param_value === "string" ? row.param_value.trim() : "";
           if (station.length > 0 && station !== serial) {
             if (response.devices.some((d: unknown) =>
-              isRecord(d) && d.device_sn === station && d.device_model === "T8030" && d.device_type === 18)) {
+              isRecord(d) && d.device_sn === station && d.device_model === "T8030" && integer(d.device_type) === 18)) {
               parentSerial = station;
             }
           }
