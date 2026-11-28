@@ -181,12 +181,13 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
       : stationSn !== serial && stationSn.length > 0
         ? stationSn
         : parentSn !== "" ? parentSn : stationSn;
-    // Some Eufy inventories report a self-parented camera even when it is
-    // physically attached to a HomeBase. The station serial is then carried
-    // in the params array as param_type 40008. Use it only when the row
-    // has no explicit non-self parent at all, so an explicit
-    // parent_sn/station_sn is never overridden.
-    if (!parentSerial || parentSerial === serial) {
+    // Some T8420X inventories report a self-parented camera even when it is
+    // physically attached to a HomeBase 3. The station serial is then carried
+    // in the params array as param_type 40008. Use it only for T8420X rows
+    // that have no explicit non-self parent, and only when the referenced
+    // HomeBase 3 is present in the same inventory, so a stale 40008 value
+    // can never re-parent a different camera model or point at a missing hub.
+    if (model === "T8420X" && (!parentSerial || parentSerial === serial)) {
       if (Array.isArray(value.params)) {
         for (const row of value.params) {
           if (!isRecord(row)) continue;
@@ -194,7 +195,13 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
             : typeof row.param_type === "string" && /^\d{1,5}$/.test(row.param_type) ? Number(row.param_type) : null;
           if (type !== 40008) continue;
           const station = typeof row.param_value === "string" ? row.param_value.trim() : "";
-          if (station.length > 0 && station !== serial) { parentSerial = station; break; }
+          if (station.length > 0 && station !== serial) {
+            if (response.devices.some((d: unknown) =>
+              isRecord(d) && d.device_sn === station && d.device_model === "T8030" && d.device_type === 18)) {
+              parentSerial = station;
+            }
+          }
+          break;
         }
       }
     }

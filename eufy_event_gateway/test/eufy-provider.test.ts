@@ -123,6 +123,41 @@ test("param 40008 is ignored when its value is the camera's own serial", () => {
   assert.equal(devices[0]?.parentSerial, "camera");
 });
 
+test("param 40008 is scoped to T8420X: a standalone S340 keeps its self-parent even when the referenced HomeBase is present", () => {
+  const s340 = "synthetic-s340-camera";
+  const station = "synthetic-s340-station";
+  const devices = parseMegaInventory({ devices: [
+    { device_sn: s340, device_model: "T8170", device_type: 48, parent_sn: s340,
+      device_channel: 3, params: [{ param_type: 40008, param_value: station }] },
+    { device_sn: station, device_model: "T8030", device_type: 18 },
+  ] });
+  const row = devices.find(device => device.serial === s340)!;
+  assert.equal(row.parentSerial, s340);
+  assert.equal(row.channel, 3);
+});
+
+test("param 40008 is ignored when the referenced HomeBase is not in the inventory", () => {
+  const camera = "synthetic-camera-missing-hb";
+  const devices = parseMegaInventory({ devices: [
+    { device_sn: camera, device_model: "T8420X", device_type: 3, parent_sn: camera,
+      device_channel: 0, params: [{ param_type: 40008, param_value: "synthetic-station-missing" }] },
+  ] });
+  const row = devices.find(device => device.serial === camera)!;
+  assert.equal(row.parentSerial, camera);
+});
+
+test("param 40008 is ignored when the referenced station is not a HomeBase 3", () => {
+  const camera = "synthetic-camera-wrong-hb";
+  const station = "synthetic-station-wrong";
+  const devices = parseMegaInventory({ devices: [
+    { device_sn: camera, device_model: "T8420X", device_type: 3, parent_sn: camera,
+      device_channel: 0, params: [{ param_type: 40008, param_value: station }] },
+    { device_sn: station, device_model: "T9030", device_type: 99 },
+  ] });
+  const row = devices.find(device => device.serial === camera)!;
+  assert.equal(row.parentSerial, camera);
+});
+
 test("keeps an established station connected through three isolated refresh failures", () => {
   assert.equal(stationConnectedAfterRefreshFailure(true, 1), true);
   assert.equal(stationConnectedAfterRefreshFailure(true, 2), true);
