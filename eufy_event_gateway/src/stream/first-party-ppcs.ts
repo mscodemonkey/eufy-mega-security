@@ -292,8 +292,9 @@ function usesT8210StationHeartbeatProfile(route: AttachedMediaControlRoute): boo
  * with the camera's channel, level-two encrypted. Its stop is the app's `bare`
  * 1004 (channel only) instead of the default 1350 payload.
  */
-export function usesT8420XAttachedMediaProfile(route: { readonly cameraModel?: string; readonly stationModel?: string; readonly stationDeviceType?: number | null }): boolean {
-  return route.cameraModel === "T8420X" && route.stationModel === "T8030" && route.stationDeviceType === 18;
+export function usesT8420XAttachedMediaProfile(route: { readonly cameraModel?: string; readonly cameraDeviceType?: number | null; readonly stationModel?: string; readonly stationDeviceType?: number | null }): boolean {
+  return route.cameraModel === "T8420X" && route.cameraDeviceType === 3
+    && route.stationModel === "T8030" && route.stationDeviceType === 18;
 }
 
 function usesT8210DirectMediaStop(channel: number, route: AttachedMediaControlRoute): boolean {

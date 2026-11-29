@@ -298,11 +298,24 @@ test("the T8420X live start matches the app's single_no_ext recipe exactly", () 
 });
 
 test("routes only the T8420X behind HomeBase 3 to the attached single_no_ext media profile", () => {
-  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420X", stationModel: "T8030", stationDeviceType: 18 }), true);
-  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420", stationModel: "T8030", stationDeviceType: 18 }), false);
-  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420X", stationModel: "T8010", stationDeviceType: 0 }), false);
+  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420X", cameraDeviceType: 3, stationModel: "T8030", stationDeviceType: 18 }), true);
+  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420", cameraDeviceType: 3, stationModel: "T8030", stationDeviceType: 18 }), false);
+  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420X", cameraDeviceType: 3, stationModel: "T8010", stationDeviceType: 0 }), false);
+  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420X", stationModel: "T8030", stationDeviceType: 18 }), false);
   assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420X" }), false);
   assert.equal(usesT8420XAttachedMediaProfile({}), false);
+});
+
+test("requires camera type 3 for the T8420X attached media profile", () => {
+  const base = { cameraModel: "T8420X", stationModel: "T8030", stationDeviceType: 18 };
+  assert.equal(usesT8420XAttachedMediaProfile({ ...base, cameraDeviceType: 3 }), true);
+  // Missing numeric type.
+  assert.equal(usesT8420XAttachedMediaProfile(base), false);
+  assert.equal(usesT8420XAttachedMediaProfile({ ...base, cameraDeviceType: null }), false);
+  // Mismatched numeric types.
+  for (const type of [0, 45, 46, 48, 88]) {
+    assert.equal(usesT8420XAttachedMediaProfile({ ...base, cameraDeviceType: type }), false);
+  }
 });
 
 test("labels a standalone live start as level-one frame type 11", () => {

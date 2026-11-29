@@ -1147,6 +1147,35 @@ test("a T8420X behind HomeBase 3 opens with the 1700 single_no_ext body", async 
   } finally { f.session.close(); }
 });
 
+test("a T8420X behind HomeBase 3 closes with one bare channel stop and nothing after", async context => {
+  const f = await peer(context, true, "T8420X", "media", "T8030", undefined, 3, 3, { stationDeviceType: 18 });
+  try {
+    await f.negotiate();
+    f.session.close();
+    const stops = f.sent.filter(packet => packet.length >= 24 && packet[1] === 0xd0
+      && packet.readUInt16LE(12) === 1004);
+    assert.equal(stops.length, 1);
+    const stop = stops[0]!;
+    // Level-two frame type 8, the camera's channel, no result flag.
+    assert.equal(stop[20], 3);
+    assert.equal(stop[21], 8);
+    assert.equal(stop[22], 0);
+    // Decrypt the bare body: exactly the selected channel as u32le.
+    const body = stop.subarray(24);
+    assert.equal(body.length, 36);
+    const decipher = createDecipheriv("aes-256-gcm", Buffer.alloc(32, 9), body.subarray(16, 28));
+    decipher.setAAD(Buffer.from("eufy security"));
+    decipher.setAuthTag(body.subarray(0, 16));
+    assert.deepEqual(Buffer.concat([decipher.update(body.subarray(32)), decipher.final()]), Buffer.from([3, 0, 0, 0]));
+    assert.equal(f.session.stats.mediaStopProtocol, "level2-bare-channel");
+    assert.equal(f.session.stats.mediaStopAttempts, 1);
+    const sent = f.sent.length;
+    f.session.close();
+    context.mock.timers.tick(30_000);
+    assert.equal(f.sent.length, sent);
+  } finally { f.session.close(); }
+});
+
 for (const result of [0, -117, -118]) test(`T8442 first-start padded result ${result} survives acknowledgement without changing startup`, async context => {
   const f = await peer(context, true, "T8442", "media", "T8030", undefined, 3, 46);
   try {
