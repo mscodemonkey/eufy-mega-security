@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import { createDecipheriv } from "node:crypto";
 import test from "node:test";
-import { isS340LiveQualityRoute, readS340LiveQuality, s340LiveQualityValue } from "../src/provider/s340-live-quality.js";
+import { isS340LiveQualityRoute, readS340LiveModeEvidence, readS340LiveQuality, s340LiveQualityValue } from "../src/provider/s340-live-quality.js";
+import { parseMegaInventory } from "../src/provider/inventory-normalization.js";
 import { cameraSettingProfile, readCameraSetting } from "../src/provider/camera-settings.js";
 import { safeInventoryReads } from "../src/provider/eufy-provider.js";
 import { buildReviewedCameraSettingPayload } from "../src/stream/first-party-ppcs.js";
@@ -35,14 +36,28 @@ test("S340 mode-zero reads accept scalar and encoded quality without confusing r
   assert.equal(readS340LiveQuality([{ param_type: 6243, param_value: "0" }, { param_type: 2731, param_value: "3" }]), undefined);
 });
 
-test("only an exact HomeBase 3 S340 with fresh mode-zero evidence gains quality authority", () => {
+test("S340 dual view reads only an explicit quality for the dual-view bank", () => {
+  const quality = { mode_0: { quality: 3 }, mode_1: { quality: 1 } };
+  for (const raw of [quality, JSON.stringify(quality), Buffer.from(JSON.stringify(quality)).toString("base64")]) {
+    assert.deepEqual(readS340LiveQuality(params(raw, 12)), { quality: 1, videoMode: 12 });
+  }
+  for (const raw of [1, "1", { mode_0: { quality: 1 } }, { mode_1: { quality: "1" } }]) {
+    assert.equal(readS340LiveQuality(params(raw, 12)), undefined);
+  }
+  const dualRoute = { ...route, liveQualityVideoMode: 12 };
+  assert.equal(cameraSettingProfile(dualRoute, "streamingQuality")?.form, "attached-quality");
+  assert.deepEqual(JSON.parse(s340LiveQualityValue(dualRoute, 3, "synthetic-owner")).payload,
+    { quality: 3, mode: 12, primary_view: 0, channel: 5 });
+});
+
+test("only an exact HomeBase 3 S340 with a confirmed view mode gains quality authority", () => {
   assert.equal(isS340LiveQualityRoute(route), true);
   assert.equal(cameraSettingProfile(route, "streamingQuality")?.form, "attached-quality");
   const { liveQualityVideoMode: _missing, ...missingMode } = route;
   assert.equal(cameraSettingProfile(missingMode, "streamingQuality"), null);
   for (const changed of [{ model: "T8170E" }, { deviceType: 88 }, { peerModel: "T9000" }, { peerDeviceType: 27 },
     { homeBaseAttached: false }, { selfPeer: true }, { channel: -1 }, { channel: 32 }, { channel: 1.5 },
-    { liveQualityVideoMode: 12 }]) {
+    { liveQualityVideoMode: 1 }]) {
     const denied = { ...route, ...changed };
     assert.equal(isS340LiveQualityRoute(denied), false);
     assert.equal(cameraSettingProfile(denied, "streamingQuality"), null);
@@ -66,8 +81,32 @@ test("encrypted S340 live-quality request preserves child, owner and mode withou
 
 test("attached S340 quality ignores legacy telemetry while standalone reads retain it", () => {
   const rows = [{ param_type: 1020, param_value: "2" }, ...params("3")];
-  assert.equal(safeInventoryReads(rows, 48, "T8170", false).streamingQualityTier, 3);
+  const attached = safeInventoryReads(rows, 48, "T8170", false);
+  assert.equal(attached.streamingQualityTier, 3);
+  assert.equal(attached.s340LiveViewMode, 0);
   assert.equal(safeInventoryReads(rows, 48, "T8170", true).streamingQualityTier, 2);
-  assert.equal(safeInventoryReads(rows, 48, "T8170", true).s340LiveQualityMode, undefined);
+  assert.equal(safeInventoryReads(rows, 48, "T8170", true).s340LiveViewMode, undefined);
   assert.equal(safeInventoryReads(rows.slice(0, 1), 48, "T8170", false).streamingQualityTier, undefined);
+});
+
+
+test("mode evidence distinguishes missing, duplicate and invalid reports without exposing values", () => {
+  for (const [rows, evidence] of [
+    [[], "missing"], [params("3"), "single"], [params("3", 12), "dual"],
+    [[...params("3"), { param_type: 6243, param_value: "0" }], "duplicate"],
+    [params("3", 99), "invalid_number"], [params("3", "private text"), "invalid_string"],
+    [params("3", { secret: "private text" }), "invalid_shape"],
+  ] as const) {
+    assert.equal(readS340LiveModeEvidence(rows), evidence);
+    const device = { device_sn: "synthetic-child", device_model: "T8170", device_type: 48,
+      parent_sn: "synthetic-parent", device_channel: 1, params: rows };
+    const [attached] = parseMegaInventory({ devices: [device] });
+    assert.equal(attached?.s340LiveModeEvidence, evidence);
+    assert.ok(!("s340LiveModeEvidence" in attached!.reads));
+    for (const change of [{ parent_sn: "", device_channel: 0 }, { device_model: "T8171", device_type: 88 }]) {
+      assert.equal(parseMegaInventory({ devices: [{ ...device, ...change }] })[0]?.s340LiveModeEvidence, undefined);
+    }
+    assert.ok(!JSON.stringify(attached).includes("private text"));
+  }
+  assert.equal(readS340LiveQuality([{ param_type: 2730, param_value: { cur_mode: 12, mode_1: { quality: 3 } } }]), undefined);
 });

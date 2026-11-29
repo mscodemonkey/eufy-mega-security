@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.1.282
+
+- Add a device decision report to EMS web Diagnostics for all 206 exact model codes in the retained Eufy Android reference library.
+- Test available camera views locally and download a JSON report with the result. The report excludes the preview video, device names and serial numbers.
+
+## 0.1.281
+
+- Fix live video startup with receive audio when buffered video prevents Home Assistant from detecting the incoming AAC format. Preserve video order and media timing for H.264 and H.265. Confirmation on the affected cameras is still pending.
+- Keep a safe failure category when the saved-connection state-check helper receives a refused read, while discarding response contents and retaining its read-only safeguards.
+
+## 0.1.280
+
+- Add an optional planned live-view handover for actively watched E330 Professional and C31 cameras on HomeBase 3. It starts off and preserves recording, preload and shared-source protection. The generated-feed HA checks passed, while the reported hardware and browser freeze still need confirmation.
+- Add read-only C220 (T8506, type 184) reported lock state and battery behind Experimental model controls. This sends no lock commands. Hardware readings remain unconfirmed.
+- Add a saved-connection terminal helper for the S340 separate parameter check. The helper does not display the gateway token or change camera settings. Higher delivered resolution and telephoto selection remain unresolved.
+- Keep the S340 alarm diagnostic's selected and effective modes separate. Shared-account restrictions remain, and no alarm control is added.
+- Retain per-output HA segment and part wait observations with worker counters before and after each wait. This improves timing evidence without changing playback, retries or timeouts.
+- Add a structural receive timeline to optional private S330 (T86P2) diagnostics, separating arrival, ordered delivery, sequence gaps, parser recovery and frames. This does not repair the reported corrupted video.
+- Record the reporter-confirmed S120 motion result separately from tentative person detection.
+- Pinned repository checks, regression tests and hosted checks passed for the included changes. Development Home Assistant fetched real HLS fragments with the new wait observations, and retained gateway and HA image checks passed. Publication and final stable deployment are verified separately.
+- The intermittent zero-video starts, active-view pauses, browser freeze, S330 corruption and unconfirmed model-specific controls remain open. Experimental options stay off by default. No account, encryption or camera security settings need changing for this release.
+
+## 0.1.279
+
+- Prefer each device or station record's app connection servers, retaining the existing legacy fallback when the app field is unavailable. The correction has passed current normal local media checks. Separate intermittent startup failures and video pauses remain unresolved.
+- Add a manual read-only S340 state check for a quality selector withheld by missing view-mode data, without changing settings or enabling controls.
+- Explain failed motion confirmation with fixed response-class counts in the existing timing line, without changing writes, waits or acceptance.
+- Actual S340 resolution and telephoto selection remain unconfirmed.
+
+## 0.1.278
+
+- Correct T8214/type-94 doorbell presses that arrive as message 18, notification style 3, with person metadata. The Doorbell sensor now receives the ring while existing person and motion updates are preserved. Duplicate delivery still emits only one ring.
+- Keep separate human alerts from generating a ring, and preserve the existing classification for other models, device types and message envelopes. The affected E340's behaviour after installation still needs reporter confirmation.
+- The existing intermittent HomeBase 3 startup failures and video pauses remain unresolved.
+
+## 0.1.277
+
+- Enable receive-only live audio for plain T8113/type 8 through HomeBase 2 T8010, using the normal Live audio switch, which starts off. The contributor confirmed audible playback through Home Assistant and Apple Home. Plain T8113 through HomeBase 3 remains excluded.
+- Add a T8111/type 1 live-video route through the original T8001/type 0 HomeBase. One contributor setup is reported working. T8002 keeps its existing route. Fresh snapshots, concurrent cameras and sustained viewing remain unconfirmed. This adds no audio or controls.
+- Retain content-free Home Assistant segment-wait timings after HLS cleanup to help investigate long startup waits and freezes. Return values, cancellation, segment settings and playback behaviour stay unchanged.
+- Add a closed mode-evidence reason to the existing attached S340 quality-admission log. Missing, duplicate and invalid values remain unavailable, with no inferred view mode or quality change.
+- Wait for a current H.265 source before starting its converter, rather than seeding a replacement from cached frames after the source has ended.
+- The existing intermittent HomeBase 3 startup failures and video pauses remain unresolved. This release does not establish a repair for them.
+
+## 0.1.276
+
+- Accept URL-safe notification data within the existing size limits. S120 motion notification delivery still needs a retest.
+- Keep the last media request gap and actual segment settings in Home Assistant's HLS cleanup diagnostics to help investigate freezes and slow starts.
+- Answer the device keepalive in the optional live trial for the original standalone T8420. Playback on the affected hardware still needs confirmation.
+- Clarify how Live Audio affects the C31's ten-second recording preview. Video, sound and seeking are confirmed on the standalone T817L.
+- Temporarily disable the experimental C35 camera switch while a change is pending. The gateway now requires a fresh reading from the same camera and channel before confirming it, even while another camera is connecting.
+- Explain why the S340 streaming quality control may be unavailable. On the optional HomeBase 3 trial, use the camera's current single-view or dual-view preference. Actual capture resolution still needs confirmation.
+- Recover a familiar name for a HomeBase recording when its person crop has a valid match in the HomeBase roster.
+- Document the confirmed 4G LTE Cam S330 discovery, motion and retained snapshots separately from its open live video and event-picture problems.
+- Include a privacy-safe failure reason when automatic HomeBase event-picture recovery cannot retrieve the matching thumbnail. Intermittent missed pictures remain under investigation.
+- Select the standalone LTE S330's existing event entities through the device catalogue. Diagnostics show whether the profile matched, the route differed or the connection could not be resolved.
+- Move inventory normalization and merge rules into a separate module while preserving existing refresh, entity and session behaviour.
+- Add worked catalogue-onboarding examples and repeatable synthetic scaling tests for device inventory and shared media sessions.
+
+- Add opt-in status-only support for the C33 T85L0 on the tested US route, including reported lock state, battery, access context and the last keypad lockout time. Lock, unlock and settings writes remain disabled. Thanks to @feedthedogs for the contribution and hardware checks.
+
+## 0.1.275
+
+- Extend the disabled-by-default C35 camera-enabled trial to exact owner-bound HomeBase 3 child routes, requiring a fresh reported baseline and single-write confirmation. Physical camera behaviour remains unconfirmed.
+- Retain the last HA HLS output-cleanup observation in existing diagnostics without changing timers or reconnects. The reported dashboard freeze remains unresolved.
+- Add content-free notification-body reasons to the existing delivery log, helping distinguish a rejected body from an unrecognised S120 event. This does not fix missing S120 motion notifications.
+- Preserve the first exact T8210/HomeBase 3 startup result in stream diagnostics. Returned timeouts remain separate from transport acknowledgements, with no change to starts, retries or deadlines.
+- Keep the previously published lookup preference while the separate app-connection change remains held for investigation.
+- Record the confirmed E330 light-button result on v0.1.274 and the unresolved standalone S120 motion report in the capability notes.
+
 ## 0.1.274
 
 - Keep an ordinary HomeBase camera's existing HA HLS playlist during a reconnect, while preserving NVR handoff and recording/preload ownership. This addresses a reproduced software failure path. The reported browser freeze still needs confirming.

@@ -425,7 +425,7 @@ test("T8210 audio requires the exact type and a ready owned HB3 child route", ()
   assert.equal(supportsCameraLiveAudio(device, { ...route, peer: { ...peer, model: "T8010" } }, true), false);
 });
 
-test("T8113-Z audio requires the exact type and a ready owned HB2 or HB3 child route", () => {
+test("T8113-Z retains HB2/HB3 audio and plain T8113 requires its tested HB2 route", () => {
   const device = { serial: "fixture-doorbell", model: "T8113-Z", deviceType: 8, channel: 2, adminUserId: "fixture-admin" };
   const peer = { serial: "fixture-station", model: "T8030" } as MegaInventoryDevice;
   const route = { homeBaseAttached: true, peer };
@@ -433,7 +433,12 @@ test("T8113-Z audio requires the exact type and a ready owned HB2 or HB3 child r
   assert.equal(supportsCameraLiveAudio(device, { ...route, peer: { ...peer, model: "T8010" } }, true), true);
   assert.equal(supportsCameraLiveAudio(device, route, false), false);
   assert.equal(supportsCameraLiveAudio(device, null, true), false);
-  for (const changed of [{ model: "T8113-ZX" }, { model: "T8113" }, { deviceType: 7 }, { deviceType: 94 }, { deviceType: null }, { channel: -1 }, { channel: 1.5 }, { channel: null }, { adminUserId: null }]) {
+  assert.equal(supportsCameraLiveAudio({ ...device, model: "T8113" }, route, true), false);
+  assert.equal(supportsCameraLiveAudio({ ...device, model: "T8113" }, { ...route, peer: { ...peer, model: "T8010", deviceType: 0 } }, true), true);
+  for (const deviceType of [null, 18]) {
+    assert.equal(supportsCameraLiveAudio({ ...device, model: "T8113" }, { ...route, peer: { ...peer, model: "T8010", deviceType } }, true), false);
+  }
+  for (const changed of [{ model: "T8113-ZX" }, { model: "T8113-V" }, { model: "T8113-Z", deviceType: 7 }, { model: "T8113", deviceType: 94 }, { deviceType: 7 }, { deviceType: 94 }, { deviceType: null }, { channel: -1 }, { channel: 1.5 }, { channel: null }, { adminUserId: null }]) {
     assert.equal(supportsCameraLiveAudio({ ...device, ...changed }, route, true), false);
   }
   assert.equal(supportsCameraLiveAudio(device, { ...route, homeBaseAttached: false }, true), false);
@@ -1513,7 +1518,7 @@ test("routes a confirmed T8210 press code as a doorbell event", () => {
   assert.match(nonDoorbell, /handling=unhandled/);
 });
 
-test("separates T8214 style-3 detections from doorbell presses", () => {
+test("keeps the legacy detection split unless the exact T8214 ring contract applies", () => {
   assert.equal(doorbellPushKind({ eventType: 3103, notificationStyle: 3, detectionEvidence: ["person"] }), "detection");
   assert.equal(doorbellPushKind({ eventType: 3103, notificationStyle: 3, personName: "Known person" }), "detection");
   assert.equal(doorbellPushKind({ eventType: 3103, notificationStyle: 3, detectionEvidence: [] }), "press");
@@ -1524,7 +1529,7 @@ test("separates T8214 style-3 detections from doorbell presses", () => {
     eventType: 3103, messageType: 18, notificationStyle: 3,
     pictureUrl: null, alarmType: null, detectionEvidence: ["person"],
   }, { model: "T8214", category: "eufy_security", deviceType: 94 }, true, true);
-  assert.match(summary, /event_type=3103 message_type=18 notification_style=3 handling=doorbell_detection/);
+  assert.match(summary, /event_type=3103 message_type=18 notification_style=3 handling=doorbell_press/);
 
   const pressSummary = safePushLogSummary({
     eventType: 3103, messageType: 18, notificationStyle: 3,
@@ -2150,4 +2155,37 @@ test("attached E30 motion does not accept ambiguous native branch or state rows"
       { param_type: duplicate, param_value: 0 }];
     assert.equal(safeInventoryReads(params, 88, "T8171", false).motionDetectionEnabled, undefined);
   }
+});
+
+
+test("plain T8113 audio requires a valid selected HB2 child and ready transport", () => {
+  const device = { serial: "fixture-camera", model: "T8113", deviceType: 8, channel: 2, adminUserId: "fixture-admin" };
+  const peer = { serial: "fixture-station", model: "T8010", deviceType: 0 } as MegaInventoryDevice;
+  const route = { homeBaseAttached: true, peer };
+  assert.equal(supportsCameraLiveAudio(device, route, true), true);
+  assert.equal(supportsCameraLiveAudio(device, route, false), false);
+  for (const change of [{ channel: 32 }, { channel: -1 }, { channel: 1.5 }, { channel: null }, { adminUserId: null }, { deviceType: 7 }]) {
+    assert.equal(supportsCameraLiveAudio({ ...device, ...change }, route, true), false);
+  }
+});
+
+
+test("prefers each record's app connection servers and bounds the legacy fallback", () => {
+  const [station, child] = parseMegaInventory({ devices: [
+    { device_sn: "station", app_conn: " app-servers ", p2p_conn: "legacy-servers" },
+    { device_sn: "child", parent_sn: "station", app_conn: "child-app-servers", p2p_conn: "child-legacy-servers" },
+  ] });
+  assert.equal(station?.p2pConnection, "app-servers");
+  assert.equal(child?.p2pConnection, "child-app-servers");
+
+  for (const app of [undefined, null, "", "   ", 42, {}, "a".repeat(513)]) {
+    const [device] = parseMegaInventory({ devices: [{ device_sn: "station", app_conn: app, p2p_conn: " legacy-servers " }] });
+    assert.equal(device?.p2pConnection, "legacy-servers");
+  }
+  for (const legacy of [undefined, null, "", "  ", 42, {}, "p".repeat(513)]) {
+    const [device] = parseMegaInventory({ devices: [{ device_sn: "station", app_conn: "", p2p_conn: legacy }] });
+    assert.equal(device?.p2pConnection, null);
+  }
+  const [bounded] = parseMegaInventory({ devices: [{ device_sn: "station", app_conn: "a".repeat(512), p2p_conn: "legacy" }] });
+  assert.equal(bounded?.p2pConnection, "a".repeat(512));
 });

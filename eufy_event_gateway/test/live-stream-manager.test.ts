@@ -1775,3 +1775,247 @@ for (const mode of ["transport-start", "fresh-frame"] as const) {
     } finally { await manager.close(); }
   });
 }
+
+test("scaling baseline shares H.265 children and isolates stall, reopen and idle cleanup", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const state = new GatewayState();
+  const other = { ...camera, serial: "camera-2" };
+  state.registerCamera(camera);
+  state.registerCamera(other);
+  const sources = new Map<string, PassThrough>();
+  const starts: string[] = [];
+  const stops: string[] = [];
+  const fakeMediaChild = () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      exitCode: null, signalCode: null as NodeJS.Signals | null,
+      kill(signal: NodeJS.Signals): boolean { child.signalCode = signal; return true; },
+    });
+    return child;
+  };
+  const viewers: ReturnType<typeof fakeMediaChild>[] = [];
+  const snapshots: ReturnType<typeof fakeMediaChild>[] = [];
+  const createChild = (children: ReturnType<typeof fakeMediaChild>[]): ChildProcessWithoutNullStreams => {
+    const child = fakeMediaChild();
+    children.push(child);
+    return child as unknown as ChildProcessWithoutNullStreams;
+  };
+  const active = () => ({
+    sources: sources.size,
+    viewers: viewers.filter(child => child.signalCode === null).length,
+    snapshots: snapshots.filter(child => child.signalCode === null).length,
+  });
+  const manager = new LiveStreamManager(state, {} as never, {
+    async startStream(serial) {
+      starts.push(serial);
+      const source = new PassThrough();
+      sources.set(serial, source);
+      manager.attachSource(serial, source, () => "h265");
+    },
+    async stopStream(serial) {
+      stops.push(serial);
+      sources.get(serial)?.destroy();
+      sources.delete(serial);
+    },
+  }, 5, undefined, () => createChild(viewers), () => createChild(snapshots), 40);
+  const warnings: Error[] = [];
+  manager.on("warning", (error: Error) => warnings.push(error));
+  const hevc = Buffer.concat([
+    annexBNal(0x40, 1, 12), annexBNal(0x42, 1, 1),
+    annexBNal(0x44, 1, 0xc0), annexBNal(0x26, 1, 0x80, 1),
+  ]);
+  const h264 = (marker: number) => Buffer.concat([
+    annexBNal(0x67, 0x42, 0, 0x1f), annexBNal(0x68, 0xce, 6), annexBNal(0x65, marker),
+  ]);
+  const open = async (serial: string) => {
+    const stream = new PassThrough();
+    const response = stream as unknown as ServerResponse;
+    response.writeHead = (() => response) as ServerResponse["writeHead"];
+    const bytes: Buffer[] = [];
+    stream.on("data", (chunk: Buffer) => bytes.push(chunk));
+    await manager.addClient(serial, response);
+    return { stream, bytes };
+  };
+
+  try {
+    const start = performance.now();
+    const first = await open(camera.serial);
+    sources.get(camera.serial)!.write(hevc);
+    viewers[0]!.stdout.write(h264(0xaa));
+    const firstViewerMs = performance.now() - start;
+    assert.ok(Buffer.concat(first.bytes).includes(annexBNal(0x65, 0xaa)));
+    const singleViewer = active();
+    assert.deepEqual(singleViewer, { sources: 1, viewers: 1, snapshots: 1 });
+
+    const joining = performance.now();
+    const second = await open(camera.serial);
+    const third = await open(camera.serial);
+    const joinTwoViewersMs = performance.now() - joining;
+    assert.ok(second.bytes.length > 0 && third.bytes.length > 0);
+    const threeViewers = active();
+    assert.deepEqual(threeViewers, singleViewer);
+    assert.deepEqual(starts, [camera.serial]);
+    second.stream.emit("close");
+    context.mock.timers.tick(6);
+    assert.deepEqual(stops, []);
+
+    const startingOther = performance.now();
+    const independent = await open(other.serial);
+    sources.get(other.serial)!.write(hevc);
+    viewers[1]!.stdout.write(h264(0xbb));
+    const secondCameraMs = performance.now() - startingOther;
+    assert.ok(Buffer.concat(independent.bytes).includes(annexBNal(0x65, 0xbb)));
+    assert.ok(!Buffer.concat(first.bytes).includes(annexBNal(0x65, 0xbb)));
+    const twoCameras = active();
+    assert.deepEqual(twoCameras, { sources: 2, viewers: 2, snapshots: 2 });
+
+    context.mock.timers.tick(25);
+    sources.get(other.serial)!.write(annexBNal(0x26, 1, 0x80, 2));
+    context.mock.timers.tick(10);
+    await Promise.resolve();
+    assert.equal(first.stream.writableEnded, true);
+    assert.equal(third.stream.writableEnded, true);
+    assert.equal(independent.stream.writableEnded, false);
+    assert.deepEqual(stops, [camera.serial]);
+    assert.deepEqual(active(), singleViewer);
+    assert.deepEqual(starts, [camera.serial, other.serial]);
+    viewers[1]!.stdout.write(h264(0xcc));
+    assert.ok(Buffer.concat(independent.bytes).includes(annexBNal(0x65, 0xcc)));
+
+    const beforeReopening = viewers.length;
+    const reopening = performance.now();
+    const retry = await open(camera.serial);
+    assert.equal(viewers.length, beforeReopening, "cached frames from the stopped source must not launch a converter");
+    sources.get(camera.serial)!.write(hevc);
+    assert.deepEqual(active(), twoCameras);
+    const reopenConverterStarts = viewers.length - beforeReopening;
+    assert.equal(reopenConverterStarts, 1);
+    viewers.at(-1)!.stdout.write(h264(0xdd));
+    const reopenMs = performance.now() - reopening;
+    assert.ok(Buffer.concat(retry.bytes).includes(annexBNal(0x65, 0xdd)));
+    assert.deepEqual(starts, [camera.serial, other.serial, camera.serial]);
+
+    const reopenedPeer = await open(camera.serial);
+    assert.ok(Buffer.concat(reopenedPeer.bytes).includes(annexBNal(0x65, 0xdd)));
+    assert.equal(viewers.length, beforeReopening + 1, "a second viewer shares the reopened converter");
+
+    reopenedPeer.stream.emit("close");
+    retry.stream.emit("close");
+    independent.stream.emit("close");
+    context.mock.timers.tick(5);
+    await Promise.resolve();
+    assert.deepEqual(active(), { sources: 0, viewers: 0, snapshots: 0 });
+    assert.deepEqual(stops, [camera.serial, camera.serial, other.serial]);
+    assert.equal(warnings.length, 1);
+    if (process.env.EUFY_SCALING_SAMPLES === "1") {
+      context.diagnostic(`scaling-sample ${JSON.stringify({
+        scenario: "media-h265", firstViewerMs, joinTwoViewersMs, secondCameraMs, reopenMs,
+        singleViewer, threeViewers, twoCameras, reopenConverterStarts, afterCleanup: active(),
+      })}`);
+    }
+  } finally {
+    await manager.close();
+  }
+});
+
+test("planned HLS replacement waits for the exact old call, even after its viewer disconnects", async () => {
+  const state = new GatewayState();
+  state.registerCamera(camera);
+  const events: string[] = [];
+  let source = new PassThrough();
+  let remaining = 120_000;
+  let now = 0;
+  const retirement = Promise.withResolvers<void>();
+  const manager = new LiveStreamManager(state, {} as never, {
+    async startStream(serial) {
+      events.push("start");
+      source = new PassThrough();
+      manager.attachSource(serial, source, () => "h264");
+    },
+    async stopStream() {
+      events.push("stop_requested");
+      await retirement.promise;
+      events.push("retired");
+    },
+    plannedHlsRemainingMilliseconds: () => remaining,
+  }, 10_000, undefined, undefined, undefined, undefined, () => now);
+  const viewer = "hls-view-fixture-001";
+  const other = "hls-view-fixture-002";
+  const first = new PassThrough() as unknown as ServerResponse;
+  const second = new PassThrough() as unknown as ServerResponse;
+  const replacement = new PassThrough() as unknown as ServerResponse;
+  for (const connection of [first, second, replacement]) {
+    connection.writeHead = (() => connection) as ServerResponse["writeHead"];
+    connection.on("data", () => {});
+  }
+  try {
+    await manager.addClient(camera.serial, first, "native", viewer);
+    remaining = 8_000;
+    assert.equal(manager.preparePlannedHls(camera.serial, viewer), null, "wait for media delivery");
+    source.write(Buffer.concat([annexBNal(0x67, 0x42), annexBNal(0x68, 0x11),
+      annexBNal(0x65, 0x80, 1), annexBNal(0x41, 0x22)]));
+    remaining = 16_000;
+    assert.equal(manager.preparePlannedHls(camera.serial, viewer), null, "wait until near the source limit");
+    remaining = 8_000;
+    const ticket = manager.preparePlannedHls(camera.serial, viewer);
+    assert.ok(ticket);
+    assert.deepEqual(events, ["start"], "preparation leaves the old call running");
+    assert.equal(await manager.retirePlannedHls(camera.serial, other, ticket), true);
+    await manager.addClient(camera.serial, second, "native", other);
+    assert.equal(manager.preparePlannedHls(camera.serial, viewer), null);
+    assert.equal(await manager.retirePlannedHls(camera.serial, viewer, ticket), true);
+    assert.deepEqual(events, ["start"], "a new viewer protects the shared call");
+    second.emit("close");
+
+    const expired = manager.preparePlannedHls(camera.serial, viewer);
+    assert.ok(expired);
+    now += 8_000;
+    assert.equal(await manager.retirePlannedHls(camera.serial, viewer, expired), true);
+    assert.deepEqual(events, ["start"], "expiry falls back to the same source");
+
+    const liveTicket = manager.preparePlannedHls(camera.serial, viewer);
+    assert.ok(liveTicket);
+    first.emit("close");
+    const retiring = manager.retirePlannedHls(camera.serial, viewer, liveTicket);
+    const opening = manager.addClient(camera.serial, replacement, "native", viewer);
+    assert.deepEqual(events, ["start", "stop_requested"]);
+    retirement.resolve();
+    assert.equal(await retiring, true);
+    await opening;
+    assert.deepEqual(events, ["start", "stop_requested", "retired", "start"]);
+    assert.equal(await manager.retirePlannedHls(camera.serial, viewer, liveTicket), true);
+    assert.deepEqual(events, ["start", "stop_requested", "retired", "start"], "replay cannot stop the new call");
+  } finally {
+    retirement.resolve();
+    await manager.close();
+  }
+});
+
+test("a recording hold granted after HLS preparation protects the live source", async () => {
+  const state = new GatewayState();
+  state.registerCamera(camera);
+  const source = new PassThrough();
+  let stops = 0;
+  const manager = new LiveStreamManager(state, {} as never, {
+    async startStream(serial) { manager.attachSource(serial, source, () => "h264"); },
+    async stopStream() { stops++; },
+    plannedHlsRemainingMilliseconds: () => 8_000,
+  }, 10_000);
+  const viewer = "hls-view-fixture-001";
+  const response = new PassThrough() as unknown as ServerResponse;
+  response.writeHead = (() => response) as ServerResponse["writeHead"];
+  response.on("data", () => {});
+  try {
+    await manager.addClient(camera.serial, response, "native", viewer);
+    source.write(Buffer.concat([annexBNal(0x67, 0x42), annexBNal(0x68, 0x11),
+      annexBNal(0x65, 0x80, 1), annexBNal(0x41, 0x22)]));
+    const ticket = manager.preparePlannedHls(camera.serial, viewer);
+    assert.ok(ticket);
+    assert.equal(manager.holdView(camera.serial, viewer), true);
+    assert.equal(await manager.retirePlannedHls(camera.serial, viewer, ticket), true);
+    assert.equal(stops, 0);
+    assert.equal(response.writableEnded, false);
+  } finally {
+    await manager.close();
+  }
+});

@@ -8,6 +8,8 @@
  * shape; changing such a field means changing the public gateway API.
  */
 
+import type { PpcsReceiveObservation } from "../stream/ppcs-receive-timeline.js";
+
 /** Connection states reported by the provider and health endpoint. */
 export type ConnectionState =
   | "starting"
@@ -526,7 +528,7 @@ export interface SmartLockState {
   readonly stationSerial?: string;
 
   readonly name: string;
-  readonly model: "T85F1" | "T8520" | "T8520J11" | "T8520S";
+  readonly model: "T85F1" | "T8520" | "T8520J11" | "T8520S" | "T85L0" | "T8506";
 
   /** Lock-owned inventory metadata; it does not refresh the physical state observation. */
   readonly firmware?: string | null;
@@ -535,7 +537,7 @@ export interface SmartLockState {
   readonly readOnly?: true;
 
   /** Receipt of cached cloud facts must never be claimed as a physical device query. */
-  readonly observationSource?: "cloud_inventory";
+  readonly observationSource?: "cloud_inventory" | "device_query";
   readonly state: "locked" | "unlocked" | "unknown";
   readonly available: boolean;
   readonly batteryPercent: number | null;
@@ -544,6 +546,12 @@ export interface SmartLockState {
 
   /** Optional notification context, cleared on binding retirement and independent of query freshness. */
   readonly lastEvent?: SmartLockEvent;
+
+  /**
+   * Receipt time of the last wrong-try lockout notification, null until one
+   * arrives. Present only for profiles that report lockouts; not a lock state.
+   */
+  readonly keypadLockoutAt?: string | null;
 }
 
 /** Normalized state notifications consumed by the authenticated SSE connection. */
@@ -746,13 +754,26 @@ export interface CapabilityMatrixRow {
   readonly note: string | null;
 }
 
+/** Explains whether the reviewed event profile applies to the current connection. */
+export interface CameraEventProfileDecision {
+  /** Project-owned catalogue profile identifier. */
+  readonly profile: string;
+
+  /** A match selects entity exposure and carries no claim about event delivery. */
+  readonly reason: "matched" | "route_mismatch" | "route_unresolved";
+}
+
 /** Shape-only camera support decision, without a current value or write path. */
 export interface CameraCapabilityManifest {
   readonly serial: string;
   readonly model: string;
   readonly deviceType: number | null;
   readonly acceptedAsCamera: boolean;
+
+  /** Present for an exact admitted identity with an explicit catalogue binding. */
+  readonly eventProfile?: CameraEventProfileDecision;
   readonly reviewCandidate: boolean;
+
   /** Peer transport prerequisites, independent of camera-type admission. */
   readonly peerRouteReady: boolean;
   readonly reason: "exact-e21-profile" | "supported-camera-type" | "catalogued-camera-type" | "non-security-category" | "unrecognized-camera-type";
@@ -819,6 +840,15 @@ export interface InventoryDiagnostic {
   readonly name: string;
   readonly model: string;
   readonly sources: readonly ("mega" | "simulated")[];
+  readonly sensorInventory?: import("../provider/sensor-inventory.js").SensorInventory;
+  readonly decisionTopology?: "direct" | "attached" | "unknown";
+  readonly decisionParentModel?: string;
+
+  /** Parent-station firmware tied to the exact inventory binding for this device. */
+  readonly decisionParentFirmware?: string;
+  readonly decisionFirmware?: string;
+  readonly decisionViewMode?: string;
+  readonly referenceStartRequest?: string;
   readonly upstreamIsCamera: boolean;
   readonly acceptedAsCamera: boolean;
   readonly megaDeviceType: number | null;
@@ -879,6 +909,9 @@ export interface StreamDiagnostic {
   readonly sourceAttempt?: number;
   readonly startupBoundary?: StreamStartupBoundary;
   readonly frameKinds?: readonly StreamFrameKind[];
+
+  /** Exact S330 source-local observations, sampled through the consented private capture. */
+  readonly receiveTimeline?: readonly PpcsReceiveObservation[];
   readonly counters: Readonly<Record<"dataDatagrams" | "frameHeaders" | "videoFrames" | "videoOutputFrames"
     | "sequenceGaps" | "sequenceRestarts" | "duplicateDatagrams" | "staleDatagrams"
     | "parserResyncs" | "pendingBytes" | "incompleteAccessUnits" | "incompleteAccessUnitBytes", number>>

@@ -12,9 +12,9 @@
  * forwarding private event fields into the logger. Periodic cloud refreshes admit
  * newly added devices without replacing push receivers or active media sessions.
  */
+import { panTiltDevice, type PanTiltDevice } from "./pan-tilt-registry.js";
+import { safeCameraModel } from "../domain/safe-camera-model.js";
 import { homeBaseLocalAddress, homeBaseLocalAddressSelection, type HomeBaseAddress } from "./homebase-address.js";
-import { homeBaseInventoryAlarmVolume } from "./homebase-inventory-volume.js";
-import { entrySensorHealth } from "./entry-sensor-health.js";
 import { QuickResponseListError, isQuickResponseRoute, validQuickResponseId, type DoorbellQuickResponse } from "./quick-responses.js";
 import { ppcsSourceDiagnostic } from "../diagnostics/ppcs-source-diagnostic.js";
 import { GENERATED_CATALOGUE_DEVICES } from "./devices/generated-catalogue.js";
@@ -26,6 +26,10 @@ import { S120LightTrialError, s120LightFailureDiagnostic, type S120LightFailureS
 import type { NvrEffectiveMode, NvrEffectiveModeObservation } from "../stream/nvr-effective-mode.js";
 import type { NvrLiveSettings } from "../stream/nvr-live-control-protocol.js";
 import { InventoryMotionClock, type InventoryMotionOutcome } from "./inventory-motion.js";
+import {
+  cameraEnableRawValue, integer, inventoryBindingChanged, isDoorbellDevice, isRecord, mergeInventoryMetadata,
+  parseMegaInventory, safeInventoryReads, safeValue, type MegaInventoryDevice, type MegaInventoryReads,
+} from "./inventory-normalization.js";
 
 import { NvrPowerError, runNvrPowerTrial, type NvrPowerRequest, type NvrPowerSummary } from "./nvr-power-trial.js";
 import { NvrGuardError, runNvrGuardTrial, type NvrGuardRequest, type NvrGuardState, type NvrGuardSummary } from "./nvr-guard-trial.js";
@@ -40,7 +44,7 @@ import { runS100SirenTrial, S100SirenTrialError, type S100SirenFailureStage } fr
 import { E30LockProvider } from "./e30-lock-provider.js";
 import { E30LockError } from "./e30-lock-protocol.js";
 import { careMonitorPushKind, careMonitorSensorState } from "./care-monitor.js";
-import { E21ControlError, e21Readings, e21PreferenceContracts, e21PreferenceNames, isE21, validateE21Preference, type E21Readings } from "./e21-profile.js";
+import { E21ControlError, e21Readings, e21PreferenceContracts, e21PreferenceNames, isE21, validateE21Preference } from "./e21-profile.js";
 import { NvrRtcSession, type NvrSwitchTarget } from "../stream/nvr-rtc-session.js";
 import type { NvrLensCall } from "../stream/native-lens-views.js";
 import type { SharedLens } from "../stream/shared-lens-views.js";
@@ -61,7 +65,6 @@ import { createLogger } from "../logging.js";
 import type { CloudHistoryQuery, CloudHistoryRecord } from "../mega/cloud-history.js";
 import { CloudCalendarError, type CloudCalendarQuery, type CloudCalendarResult } from "../mega/cloud-calendar.js";
 import type { MegaInventory } from "../mega/types.js";
-import { guardModeCustomNames, guardModeMetadataShape, guardModeMetadataStructure } from "../mega/guard-mode-metadata.js";
 import { MegaClient } from "../mega/client.js";
 import { decodeEventImage, isJpeg } from "../mega/image.js";
 import { EventImageKeyUnavailableError } from "../mega/event-image-key-error.js";
@@ -76,7 +79,7 @@ import { observeOwnedStartup } from "../stream/owned-startup-recovery.js";
 import { withCameraControlDeadline } from "./camera-control-deadline.js";
 import { HomeBaseCommandAcknowledgementTimeoutError, HomeBasePpcsSession, type HomeBaseChildParam, type HomeBasePpcsState, type HomeBaseStorageDiagnostic } from "../stream/homebase-ppcs.js";
 import type { SensorContactObservation } from "../stream/sensor-status-notification.js";
-import { cameraCapabilityLogSummaries, describeCameraCapabilities, cameraDetectionKinds, isSupportedCameraType, describeDeviceCapabilities, deviceCapabilityLogSummaries } from "./device-capabilities-core.js";
+import { cameraCapabilityLogSummaries, describeCameraCapabilities, cameraDetectionKinds, resolveCameraEventProfile, isSupportedCameraType, describeDeviceCapabilities, deviceCapabilityLogSummaries } from "./device-capabilities-core.js";
 import { generalRtcBinding, GeneralRtcTrial, GeneralRtcPinLimiter, type GeneralRtcTrialLease, type GeneralRtcBinding } from "./general-rtc-trial.js";
 import { GeneralRtcError } from "../stream/general-rtc-protocol.js";
 import { catalogueIntegrationStatus, hasMainsBatterySentinel } from "./camera-capability-core.js";
@@ -85,12 +88,18 @@ import { GeneralRtcPreparation } from "./general-rtc-preparation.js";
 import { T8417ReadShapeTracker } from "./t8417-read-shape.js";
 import { PushEventDeduplicator } from "./push-event-deduplicator.js";
 import { isT8442Camera } from "./t8442-profile.js";
-import { readS340LiveQuality, S340_LIVE_QUALITY_MODES } from "./s340-live-quality.js";
+import { S340_LIVE_QUALITY_MODES } from "./s340-live-quality.js";
 import { isT8171SessionQualityRoute, T8171_SESSION_QUALITY_MODES } from "./t8171-session-quality.js";
 import { resolveDeviceRoute } from "./device-routing.js";
 
 import { CameraSettingError, cameraSettingProfile, cameraSettingWireValue, parseCameraSettingChange, readCameraSetting, runConfirmedCameraSetting, type CameraSettingChange } from "./camera-settings.js";
 import { c31PreferenceNames, c31PreferenceValue, c31PreferenceReadField, validateC31Preference } from "./c31-preferences.js";
+
+/** Retain the provider entry point for existing inventory consumers and fixtures. */
+export {
+  cameraEnableRawValue, isDoorbellDevice, mergeInventoryMetadata, parseMegaInventory, safeInventoryReads,
+  safeParamTypes, type MegaInventoryDevice, type MegaInventoryReads,
+} from "./inventory-normalization.js";
 
 /** Classify a fresh cloud motion advance without retaining a sensor baseline. */
 export { inventoryMotionOutcome } from "./inventory-motion.js";
@@ -144,6 +153,12 @@ export function stationConnectedAfterRefreshFailure(
   consecutiveFailures: number,
 ): boolean {
   return wasConnected && consecutiveFailures < STATION_REFRESH_DISCONNECT_FAILURES;
+}
+
+/** One request owns its fresh rows and the completion of subsequent discovery. */
+interface InventoryRefresh {
+  readonly observed: Promise<readonly MegaInventoryDevice[]>;
+  readonly settled: Promise<readonly MegaInventoryDevice[]>;
 }
 
 /** One accepted camera visit owns cancellable picture/name work and its original inventory binding. */
@@ -230,145 +245,6 @@ export interface EufyProviderConfig {
 
   /** Optional process-owned evidence collector, closed by the composition root. */
   readonly eventImageCapture?: EventImageCapture;
-}
-
-/** Normalized Mega inventory row used to decide camera support and routing. */
-export interface MegaInventoryDevice {
-  readonly serial: string;
-  readonly name: string;
-  readonly model: string;
-  readonly parentSerial: string;
-  readonly deviceType: number | null;
-  readonly category: string | null;
-  readonly channel: number | null;
-  readonly p2pDid: string | null;
-  readonly p2pConnection: string | null;
-  readonly localAddress: string | null;
-  readonly cipherId: number | null;
-  readonly adminUserId: string | null;
-
-  /** Current inventory member identity, kept internal for exact live-control admission. */
-  readonly memberUserId?: string | null;
-
-  /** Strict vendor membership code, never inferred from the administrator identity. */
-  readonly memberType?: number | null;
-  readonly userName: string | null;
-  readonly firmware: string | null;
-
-  /** Camera-reported hardware revision, absent in older inventory responses. */
-  readonly hardwareVersion?: string | null;
-
-  /** Secondary firmware reported by this device, never inherited from its station. */
-  readonly firmwareSubVersion?: string | null;
-
-  /** Explicit cloud update flag. Absent or malformed flags remain unknown. */
-  readonly firmwareUpdateAvailable?: boolean | null;
-
-  /** Privacy-safe shape of custom-mode metadata, never the account labels. */
-  readonly guardModeMetadataShape?: string;
-
-  /** Document-local aliases preserve nesting without retaining private labels or keys. */
-  readonly guardModeMetadataStructure?: string;
-
-  /** Private custom-mode labels retained only for the owner's local Home Assistant UI. */
-  readonly guardModeNames?: Readonly<Record<number, string>>;
-  readonly paramTypes: readonly number[];
-  readonly reads: MegaInventoryReads;
-}
-
-/** Allowlisted, validated current values retained from one Mega inventory row. */
-export interface MegaInventoryReads {
-
-  /** Explicit T8900 connection and low-power observations, never synthesized defaults. */
-  readonly entrySensorConnected?: boolean;
-  readonly entrySensorBatteryLow?: boolean;
-
-  /** Exact standalone T8426 manual override, without inferring physical illumination. */
-  readonly manualFloodlightEnabled?: boolean;
-
-  /** Strict care-profile values, never merged with generic camera parameter interpretations. */
-  readonly e21?: E21Readings;
-  readonly ringtoneVolume?: number;
-  readonly soundDetectionSensitivity?: number;
-  readonly soundDetectionType?: number;
-
-  /** Exact standalone C31 preferences, independent of detection or low-light results. */
-  readonly soundRoundLookEnabled?: boolean;
-  readonly enhanceLightingEnabled?: boolean;
-
-  /** Exact C31 light setting and notification spacing, unrelated to recording intervals. */
-  readonly lightBrightness?: number;
-  readonly notificationIntervalMinutes?: number;
-
-  /** Exact C31 publication and continuous recording switches, independent of active consumers. */
-  readonly rtspPublicationEnabled?: boolean;
-  readonly continuousRecordingEnabled?: boolean;
-  readonly streamingQualityTier?: number;
-
-  /** Present only with a complete mode-zero S340 live-quality snapshot. */
-  readonly s340LiveQualityMode?: 0;
-  readonly recordingQualityTier?: number;
-  readonly solarIntensity?: number;
-  readonly solarConnected24h?: boolean;
-  readonly notificationStyle?: number;
-  readonly watermarkMode?: number;
-  readonly antiTheftDetectionEnabled?: boolean;
-  readonly spotlightEnabled?: boolean;
-  readonly motionSensitivityRaw?: number;
-  readonly motionSensitivityStep?: number;
-  readonly workingMode?: string;
-  readonly recordingDurationSeconds?: number;
-  readonly recordingIntervalSeconds?: number;
-  readonly recordingAutoStop?: boolean;
-  readonly homebaseChimeEnabled?: boolean;
-  readonly mechanicalChimeEnabled?: boolean;
-  readonly wideDynamicRangeEnabled?: boolean;
-  readonly chimeVolume?: number;
-  readonly doorbellVideoQuality?: number;
-  readonly highCompressionEncoding?: boolean;
-
-  /** Native standalone C31 pre-recording preference, independent of clip contents. */
-  readonly preRecordingEnabled?: boolean;
-
-  readonly imageFlipped?: boolean;
-  readonly statusLedEnabled?: boolean;
-  readonly soundDetectionEnabled?: boolean;
-  readonly microphoneEnabled?: boolean;
-  readonly speakerEnabled?: boolean;
-  readonly audioRecordingEnabled?: boolean;
-  readonly speakerVolume?: number;
-  readonly enabled?: boolean;
-
-  /** Privacy-safe shape of parameter 1035 for support diagnostics. */
-  readonly cameraSwitch1035?: "zero" | "one" | "other_number" | "boolean" | "text" | "structured" | "other";
-  readonly motionDetectionEnabled?: boolean;
-
-  /** Exact T8171 routing override. Missing native parameter means the HomeBase branch. */
-  readonly t8171OutdoorMode?: boolean;
-
-  /** Exact SoloCam tracking enable bit, independent of app-side cloud bookkeeping. */
-  readonly aiTrackingEnabled?: boolean;
-  readonly guardMode?: number;
-
-  /** Cached T8030 station volume, never accepted as local command readback. */
-  readonly alarmVolume?: number;
-  readonly autoNightVisionEnabled?: boolean;
-  readonly nightVisionMode?: number;
-
-  /** Raw parameter 6250 value, retained without assigning privacy-mode polarity. */
-  readonly privacy6250Value?: 0 | 1;
-  readonly batteryLevel?: number;
-  readonly backupBatteryLevel?: number;
-  readonly batteryCharging?: boolean;
-  readonly batteryHealth?: number;
-  readonly batteryTemperature?: number;
-  readonly lastChargingDays?: number;
-  readonly contactOpen?: boolean;
-  readonly lastSeen?: string;
-  readonly rssi?: number;
-
-  /** Latest standalone PIR event time in Unix seconds, retained for delayed cloud fallback. */
-  readonly motionEventSeconds?: number;
 }
 
 const COLOUR_NIGHT_VISION_MODELS: ReadonlySet<string> = new Set([
@@ -678,8 +554,9 @@ export function supportsCameraLiveAudio(
       && Number.isSafeInteger(device.channel) && device.channel >= 0 && device.channel <= 31
       && Boolean(device.adminUserId) && route.peer.adminUserId === device.adminUserId;
   }
-  if (device.model === "T8113-Z" && device.deviceType === 8) {
+  if ((device.model === "T8113-Z" || device.model === "T8113") && device.deviceType === 8) {
     return route.homeBaseAttached && ["T8010", "T8030"].includes(route.peer.model)
+      && (device.model !== "T8113" || route.peer.model === "T8010" && route.peer.deviceType === 0 && device.channel !== null && device.channel <= 31)
       && Number.isSafeInteger(device.channel) && device.channel >= 0 && Boolean(device.adminUserId);
   }
   if (device.model === "T8210" && device.deviceType === 7) {
@@ -976,6 +853,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   readonly #dskRefreshes = new Map<string, Promise<{ readonly key: string; readonly expiresAt: number | null } | null>>();
   readonly #cipherKeys = new Map<string, string>();
   readonly #cipherFlights = new Map<string, Promise<PpcsCipherKeyOutcome>>();
+  readonly #originalCipherKeys = new Map<string, readonly string[]>();
+  readonly #originalCipherFlights = new Map<string, Promise<readonly string[]>>();
 
   /** One provider lifetime salts log references without publishing notification or device IDs. */
   readonly #visitLogSecret = randomBytes(32);
@@ -1026,8 +905,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   #stationRefreshTimer: ReturnType<typeof setInterval> | null = null;
   #inventoryRefreshTimer: ReturnType<typeof setInterval> | null = null;
   #inventoryReadyGeneration: number | null = null;
-  #inventoryRefresh: Promise<void> | null = null;
-  #inventoryTrailingRefresh: Promise<void> | null = null;
+  #inventoryRefresh: InventoryRefresh | null = null;
+  #inventoryTrailingRefresh: Promise<InventoryRefresh | null> | null = null;
   #inventoryKeyFailures = 0;
 
   #locks: E30LockProvider | null = null;
@@ -1082,6 +961,53 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   async #resolveCipherKey(cipherId: number, peer: MegaInventoryDevice): Promise<string | undefined> {
     const outcome = await this.#resolveCipherKeyOutcome(cipherId, peer);
     return outcome.kind === "key" ? outcome.value : undefined;
+  }
+
+  /**
+   * Fetch one original HomeBase's RSA candidates, sharing work between its cameras.
+   * The account-only shape used by v4 is tried first. The station-named shape is a fallback,
+   * because the cloud client serializes requests. Keys stay in memory and are never logged.
+   */
+  async #resolveOriginalHomeBaseKeys(cipherId: number, peer: MegaInventoryDevice): Promise<readonly string[]> {
+    const owner = peer.adminUserId;
+    if (!owner) return [];
+    const generation = this.#startupGeneration;
+    const cacheKey = JSON.stringify([generation, peer.serial, peer.p2pDid, owner, cipherId]);
+    const cached = this.#originalCipherKeys.get(cacheKey);
+    if (cached) return cached;
+    let pending = this.#originalCipherFlights.get(cacheKey);
+    if (!pending) {
+      pending = (async (): Promise<readonly string[]> => {
+        let answered = false;
+        for (const field of ["omitted", "sn"] as const) {
+          if (generation !== this.#startupGeneration) break;
+          let rows: readonly Record<string, unknown>[];
+          try {
+            rows = await this.#client.getCiphers([cipherId], owner, peer.serial, field);
+          } catch {
+
+            // The other request shape may still answer.
+            continue;
+          }
+          answered = true;
+          const keys = rows.flatMap((row) => (
+            Number(row.cipher_id) === cipherId && typeof row.private_key === "string" && row.private_key ? [row.private_key] : []
+          ));
+          if (keys.length > 0) {
+            if (generation === this.#startupGeneration) this.#originalCipherKeys.set(cacheKey, keys);
+            return keys;
+          }
+        }
+        if (!answered) throw new Error("Original HomeBase key lookup unavailable");
+        return [];
+      })();
+      this.#originalCipherFlights.set(cacheKey, pending);
+    }
+    try {
+      return await pending;
+    } finally {
+      if (this.#originalCipherFlights.get(cacheKey) === pending) this.#originalCipherFlights.delete(cacheKey);
+    }
   }
 
   /** Classify lookup ownership without returning arbitrary errors or sharing session failure phases. */
@@ -1325,12 +1251,17 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const device = this.#devices.get(serial), generation = this.#startupGeneration;
     if (!device || !((device.model === "T8410" && device.deviceType === 31)
       || (device.model === "T8417" && device.deviceType === 105) || (device.model === "T8030" && device.deviceType === 18)
-      || (device.model === "T8910" && device.deviceType === 10))) throw new ParameterCheckError("unsupported");
+      || (device.model === "T8910" && device.deviceType === 10)
+      || (device.model === "T8170" && device.deviceType === 48))) throw new ParameterCheckError("unsupported");
     if (source !== undefined && (source !== "device_list" || device.model !== "T8910")) throw new ParameterCheckError("unsupported");
     const attached = !!device.parentSerial && device.parentSerial !== serial;
     const parent = attached ? this.#devices.get(device.parentSerial) : undefined;
-    if (device.model === "T8910" && !attached) throw new ParameterCheckError("unsupported");
-    if (attached && ((device.model !== "T8417" && device.model !== "T8910") || !parent
+    if ((device.model === "T8910" || device.model === "T8170") && !attached) throw new ParameterCheckError("unsupported");
+    if (device.model === "T8170" && (!parent || parent.model !== "T8030" || parent.deviceType !== 18
+      || device.channel === null || !Number.isInteger(device.channel) || device.channel < 0 || device.channel > 31)) {
+      throw new ParameterCheckError("unsupported");
+    }
+    if (attached && ((device.model !== "T8417" && device.model !== "T8910" && device.model !== "T8170") || !parent
       || !((parent.model === "T8010" && parent.deviceType === 0) || (parent.model === "T8030" && parent.deviceType === 18))
       || device.channel === null || device.channel < 0 || device.channel > 254 || !Number.isInteger(device.channel))) throw new ParameterCheckError("unsupported");
 
@@ -1812,6 +1743,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     for (const pending of this.#streamStarts.values()) pending.cancelled = true;
     this.#streamStarts.clear();
     this.#cipherFlights.clear();
+    this.#originalCipherFlights.clear();
     this.#recordingClosing = false;
     const generation = ++this.#startupGeneration;
     for (const serial of this.#nvrSettings.keys()) this.#clearNvrSettings(serial);
@@ -3905,6 +3837,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           accountId: device.adminUserId,
           homeBaseAttached: route.homeBaseAttached,
           cipherId: device.cipherId,
+          ...(peer.model === "T8001" ? {
+            accountId: peer.adminUserId ?? device.adminUserId,
+            stationFirmware: peer.firmware,
+            resolveOriginalHomeBaseKeys: (cipherId: number) => this.#resolveOriginalHomeBaseKeys(cipherId, peer),
+          } : {}),
           experimentalT8420Live: this.config.experimentalT8420Live === true && this.config.apiAuthenticationConfigured === true,
           ...(this.config.experimentalT8420Live && this.config.apiAuthenticationConfigured
             ? { resolveCipherKeyOutcome: (cipherId: number) => this.#resolveCipherKeyOutcome(cipherId, peer) } : {}),
@@ -3985,6 +3922,17 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       }
     }
     throw new Error("First-party PPCS camera transport is unavailable for this camera");
+  }
+
+  /** Report the live limit only for the exact HomeBase 3 routes covered by the HLS trial. */
+  plannedHlsRemainingMilliseconds(serial: string): number | null {
+    if (this.#rtcPreparation.gated) return null;
+    const device = this.#devices.get(serial);
+    if (!device || !(device.model === "T8600" && device.deviceType === 24
+      || device.model === "T8223" && (device.deviceType === 95 || device.deviceType === 96))) return null;
+    const route = ppcsStreamRoute(device, this.#devices);
+    return route?.homeBaseAttached && route.peer.model === "T8030" && route.peer.deviceType === 18
+      ? this.#ppcsStreams.get(serial)?.remainingLiveMilliseconds() ?? null : null;
   }
 
   async stopStream(serial: string): Promise<void> {
@@ -4121,9 +4069,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       this.#invalidateLiveReads(serial, supportsStandaloneC31Presets(device, route, true)
         ? ["enabled", "privacy6250Value"] : ["enabled"]);
       for (let attempt = 0; attempt < 12; attempt += 1) {
-        await this.#refreshInventoryReads();
-        const refreshed = this.#devices.get(serial);
-        if (refreshed?.reads.enabled === enabled) {
+        const observed = await this.#refreshInventoryReads(true, false, "observed");
+        const refreshed = this.#confirmedCameraInventoryRead(observed, device, peer, "enabled", enabled);
+        if (refreshed) {
           if (acknowledgementTimedOut) {
             logger.warn("camera_enablement_acknowledgement_missing", "Camera enablement was confirmed by cloud readback after its acknowledgement timed out");
           }
@@ -4227,6 +4175,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   #sameE21Binding(before: MegaInventoryDevice, after: MegaInventoryDevice): boolean {
     return !inventoryBindingChanged(before, after) && before.p2pDid === after.p2pDid
       && before.p2pConnection === after.p2pConnection && before.cipherId === after.cipherId;
+  }
+
+  /** Inventory identity in this provider lifetime; account, endpoint and session checks stay with the operation. */
+  #inventoryRouteCurrent(device: MegaInventoryDevice, peer: MegaInventoryDevice, generation: number): boolean {
+    const child = this.#devices.get(device.serial), parent = this.#devices.get(peer.serial);
+    return generation === this.#startupGeneration && !!child && !!parent
+      && !inventoryBindingChanged(device, child) && !inventoryBindingChanged(peer, parent);
   }
 
   /** Retain complete E21 media routes for the current account; preference writes check ownership separately. */
@@ -4333,12 +4288,15 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const device = this.#devices.get(serial);
     const route = device ? ppcsStreamRoute(device, this.#devices) : null;
     const peer = route?.peer;
-    const profile = device && route ? cameraSettingProfile(this.#modelTrialRoute(device, route), change.setting) : null;
-    if (!device || !route || !peer || !profile || !device.adminUserId || this.#recordingClosing) throw new CameraSettingError("unavailable");
+    const settingRoute = device && route ? this.#modelTrialRoute(device, route) : null;
+    const profile = settingRoute ? cameraSettingProfile(settingRoute, change.setting) : null;
+    if (!device || !route || !peer || !settingRoute || !profile || !device.adminUserId || this.#recordingClosing) throw new CameraSettingError("unavailable");
     const optInSetting = profile.experimental === true || change.setting === "lightBrightness" || change.setting === "manualFloodlight"
       || profile.form === "motion-control" || profile.form === "solo-sensitivity" || profile.form === "solo-quality" || profile.form === "attached-quality" || profile.form === "privacy";
     if (["solo-sensitivity", "solo-quality", "attached-quality", "privacy"].includes(profile.form) && !this.config.apiAuthenticationConfigured) throw new CameraSettingError("unavailable");
     if (profile.experimental && (!this.config.apiAuthenticationConfigured || peer.adminUserId !== device.adminUserId)) throw new CameraSettingError("unavailable");
+    const attachedC35 = device.model === "T8110" && change.setting === "cameraEnabled" && route.homeBaseAttached;
+    if (attachedC35 && !this.#attachedC35EnableAccount(device, peer)) throw new CameraSettingError("unavailable");
     const administratorLight = change.setting === "manualFloodlight" && profile.experimental === true
       && this.#manual2cLightMember(device, peer);
     const administratorSensitivity = change.setting === "motionSensitivity" && profile.experimental === true
@@ -4350,7 +4308,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (optInSetting && (!this.config.experimentalModelControls
       || (!this.#client.isAuthenticatedUser(device.adminUserId) && !administratorLight && !administratorSensitivity && !administratorAttached)
       || !settingBinding)) throw new CameraSettingError("unavailable");
-    if (profile.form === "attached-quality" && peer.adminUserId !== device.adminUserId) throw new CameraSettingError("unavailable");
+    if (profile.form === "attached-quality" && (peer.adminUserId !== device.adminUserId
+      || device.reads.streamingQualityTier === undefined)) throw new CameraSettingError("unavailable");
     cameraSettingWireValue(profile, change);
     const lightWakeSource = profile.form === "attached-light" ? this.#ppcsStreams.get(serial) : undefined;
     const lightWakeReady = lightWakeSource?.hasAttached2CLightWakeBinding(peer.serial, device.channel, device.adminUserId) === true;
@@ -4360,7 +4319,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const related = [...this.#devices.values()].filter(row => (row.parentSerial || row.serial) === peer.serial || row.serial === peer.serial);
     if (this.#trialPeers.has(peer.serial) || this.#recordingPeerReserved(serial) || this.#stationOperations.has(peer.serial)
       || related.some(row => (this.#ppcsStreams.has(row.serial) && !(row.serial === serial && lightWakeReady)) || controlMaps.some(map => map.has(row.serial))
-        || ["attached-quality", "privacy"].includes(profile.form) && this.#streamStarts.has(row.serial))) throw new CameraSettingError("busy");
+        || (attachedC35 || ["attached-quality", "privacy"].includes(profile.form)) && this.#streamStarts.has(row.serial))) throw new CameraSettingError("busy");
     const releaseTrialPeer = this.#reserveTrialPeer(peer.serial);
     const generation = this.#startupGeneration;
     const deadline = Date.now() + 90_000;
@@ -4378,14 +4337,15 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           || !lightWakeSource.hasAttached2CLightWakeBinding(peer.serial, current?.channel ?? null, current?.adminUserId ?? null)))
         || (administratorLight && !this.#manual2cLightMember(current, currentPeer))
         || (administratorSensitivity && !this.#hb2SensitivityMember(current, currentPeer))
+        || (attachedC35 && !this.#attachedC35EnableAccount(current, currentPeer))
         || (attachedSetting && !this.#attachedT8171SettingAccount(current, currentPeer))) throw new CameraSettingError("unavailable");
     };
     const clear = (): void => {
-      this.#invalidateLiveReads(serial, profile.form === "attached-quality" ? [field, "s340LiveQualityMode"] : [field]);
+      this.#invalidateLiveReads(serial, profile.form === "attached-quality" ? [field, "s340LiveViewMode"] : [field]);
       const current = this.#devices.get(serial);
       if (current && !inventoryBindingChanged(device, current)) {
         const reads = { ...current.reads }; delete reads[field];
-        if (profile.form === "attached-quality") delete reads.s340LiveQualityMode;
+        if (profile.form === "attached-quality") delete reads.s340LiveViewMode;
         this.#devices.set(serial, { ...current, reads });
       }
     };
@@ -4431,14 +4391,16 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
             }
           }
           clear(); await this.#refreshInventoryReads(); check();
-          if (profile.form === "attached-quality" && this.#devices.get(serial)?.reads.s340LiveQualityMode !== 0) throw new CameraSettingError("unavailable");
+          if (profile.form === "attached-quality"
+            && this.#devices.get(serial)?.reads.s340LiveViewMode !== settingRoute.liveQualityVideoMode) throw new CameraSettingError("unavailable");
           return this.#devices.get(serial)?.reads[field];
         },
         write: async onDispatch => {
           const owned = await open(); check();
-          const observed = await owned.writeReviewedCameraSetting(change, this.#modelTrialRoute(device, route), () => {
+          const observed = await owned.writeReviewedCameraSetting(change, settingRoute, () => {
             check();
-            if (profile.form === "attached-quality" && this.#devices.get(serial)?.reads.s340LiveQualityMode !== 0) throw new CameraSettingError("unavailable");
+            if (profile.form === "attached-quality"
+              && this.#devices.get(serial)?.reads.s340LiveViewMode !== settingRoute.liveQualityVideoMode) throw new CameraSettingError("unavailable");
             onDispatch(); dispatched = true;
           });
           if (profile.form === "attached-light") {
@@ -5002,7 +4964,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   #modelTrialRoute(device: MegaInventoryDevice, route: NonNullable<ReturnType<typeof ppcsStreamRoute>>): ModelControlRoute {
     return { model: device.model, deviceType: device.deviceType, channel: device.channel,
       homeBaseAttached: route.homeBaseAttached, peerModel: route.peer.model,
-      ...(device.reads.s340LiveQualityMode === 0 ? { liveQualityVideoMode: 0 } : {}),
+      ...(device.reads.s340LiveViewMode === undefined ? {} : { liveQualityVideoMode: device.reads.s340LiveViewMode }),
       ...(route.homeBaseAttached ? { peerDeviceType: route.peer.deviceType } : {}), selfPeer: route.peer.serial === device.serial };
   }
 
@@ -5028,6 +4990,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     let phase: keyof typeof elapsed = "queue", phaseAt = startedAt;
     let failurePhase: keyof typeof elapsed | "none" = "none";
     let confirmed = false, readbackAttempts = 0, connections = 0;
+    const readbackEvidence = { missingCamera: 0, missingValue: 0, differentValue: 0, bindingChanged: 0, unreconciled: 0 };
     const enterPhase = (next: keyof typeof elapsed): void => {
       const now = performance.now();
       elapsed[phase] += now - phaseAt;
@@ -5133,10 +5096,17 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         for (let attempt = 0; attempt < 12; attempt++) {
           current();
           enterPhase("readback"); readbackAttempts++;
-          await scope.wait(() => this.#refreshInventoryReads());
+          const observed = await scope.wait(() => this.#refreshInventoryReads(true, false, "observed"));
           current();
-          const refreshed = this.#devices.get(serial);
-          if (refreshed?.reads.motionDetectionEnabled === enabled) {
+          const row = observed.find(item => item.serial === serial);
+          if (!row) readbackEvidence.missingCamera++;
+          else if (inventoryBindingChanged(device, row)) readbackEvidence.bindingChanged++;
+          else if (row.reads.motionDetectionEnabled === undefined) readbackEvidence.missingValue++;
+          else if (row.reads.motionDetectionEnabled !== enabled) readbackEvidence.differentValue++;
+          const refreshed = this.#confirmedCameraInventoryRead(observed, device, peer, "motionDetectionEnabled", enabled);
+          if (!refreshed && row && !inventoryBindingChanged(device, row)
+            && row.reads.motionDetectionEnabled === enabled) readbackEvidence.unreconciled++;
+          if (refreshed) {
             if (acknowledgementTimedOut) logger.warn("camera_motion_acknowledgement_missing", "Camera motion detection was confirmed by fresh inventory after its acknowledgement was unavailable");
             confirmed = true;
             return this.#cameraIdentity(refreshed);
@@ -5157,7 +5127,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       logger.info("camera_motion_control_timings",
         `model=${safeLogModel(requested?.model ?? "unknown")} outcome=${confirmed ? "confirmed" : "failed"} failure_phase=${failurePhase}`
         + ` total_ms=${Math.round(performance.now() - startedAt)} ${Object.entries(elapsed).map(([name, value]) => `${name}_ms=${Math.round(value)}`).join(" ")}`
-        + ` connections=${connections} readback_attempts=${readbackAttempts}`);
+        + ` connections=${connections} readback_attempts=${readbackAttempts}`
+        + ` readback_missing_camera=${readbackEvidence.missingCamera} readback_missing_value=${readbackEvidence.missingValue}`
+        + ` readback_different_value=${readbackEvidence.differentValue} readback_binding_changed=${readbackEvidence.bindingChanged}`
+        + ` readback_unreconciled=${readbackEvidence.unreconciled}`);
       this.#motionAborters.delete(controller);
     });
 
@@ -5378,8 +5351,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const release = this.#reserveTrialPeer(peer.serial);
     const current = (): void => {
       const fresh = this.#devices.get(serial), parent = this.#devices.get(peer.serial);
-      if (signal.aborted || this.#recordingClosing || generation !== this.#startupGeneration || !account?.()
-        || !fresh || !parent || inventoryBindingChanged(device, fresh) || inventoryBindingChanged(peer, parent)
+      if (signal.aborted || this.#recordingClosing || !account?.()
+        || !fresh || !parent || !this.#inventoryRouteCurrent(device, peer, generation)
         || fresh.memberUserId !== device.memberUserId || fresh.memberType !== device.memberType
         || parent.memberUserId !== peer.memberUserId || parent.memberType !== peer.memberType
         || this.#ppcsStreams.get(serial) !== session || !session.attachedQualityReady || !this.#attachedQualityAdmitted(fresh)) {
@@ -5727,7 +5700,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     for (const pending of this.#streamStarts.values()) pending.cancelled = true;
     this.#streamStarts.clear();
     this.#cipherFlights.clear();
+    this.#originalCipherFlights.clear();
     this.#cipherKeys.clear();
+    this.#originalCipherKeys.clear();
     for (const [peer, session] of this.#trialSessions) {
       if (!this.#trialSirenStops.has(peer)) session.close();
     }
@@ -5965,6 +5940,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
     this.#dskKeys.clear();
     this.#cipherKeys.clear();
+    this.#originalCipherKeys.clear();
     const peers = [...new Map(devices
       .filter((device) => (!device.parentSerial || device.parentSerial === device.serial) && device.p2pDid)
       .map((device) => [device.serial, device] as const)).values()];
@@ -5982,14 +5958,19 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       }
     }
     const dskPeerSerials = new Set(this.#dskKeys.keys());
+    const eventProfiles = new Map<string, ReturnType<typeof resolveCameraEventProfile>>();
     for (const device of devices) {
       const normalNvr = this.#normalNvrIdentity(device);
       if (normalNvr) events.camera(normalNvr);
       else if (isSupportedMegaCamera(device)) {
-        const identity = this.#cameraIdentity(device);
+        const eventProfile = resolveCameraEventProfile(device, ppcsStreamRoute(device, this.#devices)?.homeBaseAttached);
+        eventProfiles.set(device.serial, eventProfile);
+        const identity = this.#cameraIdentity(device, eventProfile);
         events.camera(identity);
         if (device.model === "T8170" && device.deviceType === 48) {
-          logger.info("camera_s340_quality_admission", `model=T8170 reason=${identity.streamingQualityControlReason}`);
+          const modeEvidence = identity.streamingQualityControlReason === "live_mode_unconfirmed"
+            ? ` mode_evidence=${device.s340LiveModeEvidence ?? "missing"}` : "";
+          logger.info("camera_s340_quality_admission", `model=T8170 reason=${identity.streamingQualityControlReason}${modeEvidence}`);
         }
       }
       else { const trial = this.#nvrTrialIdentity(device); if (trial) events.camera(trial); }
@@ -5999,6 +5980,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (sensor) events.sensor(sensor);
     }
     const manifests = devices.map((device) => describeCameraCapabilities(device, {
+      eventProfile: eventProfiles.get(device.serial) ?? null,
       doorbellSupported: isDoorbellDevice(device),
       streamSupported: isPpcsStreamSupported(device, this.#devices, dskPeerSerials) || this.#doorbellRtcBinding(device),
       routeReady: isPpcsRouteReady(device, this.#devices, dskPeerSerials) || this.#doorbellRtcBinding(device),
@@ -6170,35 +6152,57 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     this.#dskRefreshes.clear();
   }
 
-  /** Join timer reads, but keep unrelated charging history outside post-command confirmation. */
-  async #refreshInventoryReads(requireFresh = true, includeChargingDays = !requireFresh): Promise<void> {
-    if (this.#rtcPreparation.gated) return;
+  /**
+   * Join timer reads and queue fresh requests behind the previous flight.
+   * Switch confirmation can consume the current camera row after reconciliation.
+   * Other callers wait for discovery and publication as well.
+   */
+  async #refreshInventoryReads(
+    requireFresh = true, includeChargingDays = !requireFresh, phase: keyof InventoryRefresh = "settled",
+  ): Promise<readonly MegaInventoryDevice[]> {
+    if (this.#rtcPreparation.gated) return [];
     const generation = this.#startupGeneration;
     const events = this.#events;
-    if (this.#inventoryReadyGeneration !== generation || !events) return;
+    if (this.#inventoryReadyGeneration !== generation || !events) return [];
     const pending = this.#inventoryRefresh;
-    if (pending) {
-      if (!requireFresh) return pending;
-      if (this.#inventoryTrailingRefresh) return this.#inventoryTrailingRefresh;
-      const trailing = pending.catch(() => undefined).then(() => {
+    if (!pending) return this.#startInventoryRefresh(events, generation, includeChargingDays)[phase];
+    if (!requireFresh) return pending[phase];
+    if (!this.#inventoryTrailingRefresh) {
+      const trailing = pending.settled.catch(() => undefined).then(() => {
         if (generation !== this.#startupGeneration) throw new Error("Inventory refresh cancelled");
         if (this.#inventoryTrailingRefresh === trailing) this.#inventoryTrailingRefresh = null;
-        return this.#refreshInventoryReads(false, includeChargingDays);
+        if (this.#rtcPreparation.gated || this.#inventoryReadyGeneration !== generation) return null;
+        return this.#inventoryRefresh ?? this.#startInventoryRefresh(events, generation, includeChargingDays);
       }).finally(() => {
         if (this.#inventoryTrailingRefresh === trailing) this.#inventoryTrailingRefresh = null;
       });
       this.#inventoryTrailingRefresh = trailing;
-      return trailing;
     }
-    const refresh = this.#runInventoryRefresh(events, generation, includeChargingDays).finally(() => {
+    const refresh = await this.#inventoryTrailingRefresh;
+    return refresh ? refresh[phase] : [];
+  }
+
+  /** Own both milestones from a single inventory request in this provider generation. */
+  #startInventoryRefresh(events: ProviderEvents, generation: number, includeChargingDays: boolean): InventoryRefresh {
+    const observation = Promise.withResolvers<readonly MegaInventoryDevice[]>();
+    const settled = this.#runInventoryRefresh(events, generation, includeChargingDays, observation.resolve).catch((error: unknown) => {
+      observation.reject(error);
+      throw error;
+    }).finally(() => {
       if (this.#inventoryRefresh === refresh) this.#inventoryRefresh = null;
     });
+    const refresh = { observed: observation.promise, settled };
+    void refresh.observed.catch(() => undefined);
+    void refresh.settled.catch(() => undefined);
     this.#inventoryRefresh = refresh;
     return refresh;
   }
 
-  /** Merge routing peers before publishing additive discovery through the captured generation. */
-  async #runInventoryRefresh(events: ProviderEvents, generation: number, includeChargingDays: boolean): Promise<void> {
+  /** Reconcile current rows and publish discovery when newly found peers are ready. */
+  async #runInventoryRefresh(
+    events: ProviderEvents, generation: number, includeChargingDays: boolean,
+    observe: (devices: readonly MegaInventoryDevice[]) => void,
+  ): Promise<readonly MegaInventoryDevice[]> {
     const sequence = ++this.#e21FetchSequence;
     this.#e21Inventory.clear();
     for (const [serial, device] of this.#devices) {
@@ -6221,7 +6225,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     this.#observeE21Inventory(refreshed, generation, sequence);
     this.#nvrObserveOwners(inventory);
     this.#observeLockInventory(inventory.devices);
-    if (refreshed.length === 0) { this.#syncNvrModeObserver(); return; }
+    if (refreshed.length === 0) {
+      observe(refreshed);
+      this.#syncNvrModeObserver();
+      return refreshed;
+    }
     try {
       for (const message of this.#t8417ReadShapes.observe(inventory.devices, generation, performance.now(), false)) {
         logger.info("camera_t8417_read_shape_observed", message);
@@ -6265,6 +6273,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         reads: liveReads ? { ...observed.reads, ...liveReads } : observed.reads,
       });
     }
+    observe(refreshed);
     const missingPeers = [...this.#devices.values()].filter((device) =>
       (!device.parentSerial || device.parentSerial === device.serial)
       && device.p2pDid && device.p2pConnection && !this.#dskKeys.has(device.serial)
@@ -6291,10 +6300,15 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
     const devices = [...this.#devices.values()];
     const dskPeers = new Set(this.#dskKeys.keys());
+    const eventProfiles = new Map<string, ReturnType<typeof resolveCameraEventProfile>>();
     for (const device of devices) {
       const normalNvr = this.#normalNvrIdentity(device);
       if (normalNvr) events.camera(normalNvr);
-      else if (isSupportedMegaCamera(device)) events.camera(this.#cameraIdentity(device));
+      else if (isSupportedMegaCamera(device)) {
+        const eventProfile = resolveCameraEventProfile(device, ppcsStreamRoute(device, this.#devices)?.homeBaseAttached);
+        eventProfiles.set(device.serial, eventProfile);
+        events.camera(this.#cameraIdentity(device, eventProfile));
+      }
       else { const trial = this.#nvrTrialIdentity(device); if (trial) events.camera(trial); }
     }
     for (const device of devices) {
@@ -6315,6 +6329,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     events.inventory(inventoryDiagnostics(devices));
     this.#syncNvrModeObserver();
     events.cameraCapabilities(devices.map((device) => describeCameraCapabilities(device, {
+      eventProfile: eventProfiles.get(device.serial) ?? null,
       doorbellSupported: isDoorbellDevice(device),
       streamSupported: isPpcsStreamSupported(device, this.#devices, dskPeers) || this.#doorbellRtcBinding(device),
       routeReady: isPpcsRouteReady(device, this.#devices, dskPeers) || this.#doorbellRtcBinding(device),
@@ -6350,6 +6365,26 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         `model=${safeLogModel(device.model)} outcome=${motionOutcome}`);
       if (motionOutcome === "cloud-motion") events.sensorMotion(device.serial, true);
     }
+    return refreshed;
+  }
+
+  /**
+   * Confirm the setting from this response and publish the reconciled identity.
+   * A retained camera row can outlive the response that last contained it.
+   * A camera or parent rebinding ends confirmation for the original command.
+   */
+  #confirmedCameraInventoryRead(
+    observed: readonly MegaInventoryDevice[], device: MegaInventoryDevice, peer: MegaInventoryDevice,
+    field: "enabled" | "motionDetectionEnabled", value: boolean,
+  ): MegaInventoryDevice | undefined {
+    const current = this.#devices.get(device.serial);
+    const currentPeer = this.#devices.get(peer.serial);
+    if (!current || !currentPeer || inventoryBindingChanged(device, current) || inventoryBindingChanged(peer, currentPeer)) {
+      throw new Error("Camera binding changed before setting confirmation");
+    }
+    const fresh = observed.find(item => item.serial === device.serial);
+    return fresh && !inventoryBindingChanged(device, fresh) && fresh.reads[field] === value && current.reads[field] === value
+      ? current : undefined;
   }
 
   #inventoryMotionClock(device: MegaInventoryDevice, previous: MegaInventoryDevice | undefined,
@@ -6428,6 +6463,20 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (device && isE21(device)) throw new E21ControlError("admission");
   }
 
+  /** Admission is current permission to execute, independent of controller selection. */
+  #panTiltAdmitted(device: MegaInventoryDevice, Controller: PanTiltDevice): boolean {
+    const controlsEnabled = !this.#recordingClosing && this.config.experimentalModelControls === true
+      && this.config.apiAuthenticationConfigured === true;
+    const accountAllowed = !!device.adminUserId && this.#client.isAuthenticated
+      && (!Controller.requiresOwnerAccount || this.#client.isAuthenticatedUser(device.adminUserId));
+    const routeReady = isPpcsRouteReady(device, this.#devices, new Set(this.#dskKeys.keys()));
+    if (!controlsEnabled || !accountAllowed || !routeReady) return false;
+    const route = ppcsStreamRoute(device, this.#devices);
+    return route?.homeBaseAttached !== true || ![...this.#devices.values()].some(other =>
+      other.serial !== device.serial && other.serial !== route.peer.serial
+      && other.parentSerial === route.peer.serial && other.channel === device.channel);
+  }
+
   /** Require opt-in, API authentication and the current owner's exact direct C37 route. */
   #c37ControlRouteReady(device: MegaInventoryDevice): boolean {
     const route = ppcsStreamRoute(device, this.#devices);
@@ -6450,6 +6499,16 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       && route?.homeBaseAttached === false && route.peer.serial === device.serial
       && route.peer.adminUserId === device.adminUserId
       && isPpcsRouteReady(device, this.#devices, new Set(this.#dskKeys.keys()));
+  }
+
+  /** Bind the attached C35 trial to its owner's unique positive HB3 child channel. */
+  #attachedC35EnableAccount(device: MegaInventoryDevice, peer: MegaInventoryDevice | undefined): boolean {
+    return device.model === "T8110" && device.deviceType === 10035 && device.category === "eufy_security"
+      && peer?.model === "T8030" && peer.deviceType === 18 && device.parentSerial === peer.serial
+      && device.serial !== peer.serial && device.channel !== null && device.channel >= 1 && device.channel <= 255
+      && !!device.adminUserId && peer.adminUserId === device.adminUserId
+      && this.#client.isAuthenticatedUser(device.adminUserId)
+      && [...this.#devices.values()].filter(row => row.parentSerial === peer.serial && row.channel === device.channel).length === 1;
   }
 
   /** Admit tracking only after this model reports a strict current boolean preference. */
@@ -6511,9 +6570,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       && isPpcsRouteReady(device, this.#devices, new Set(this.#dskKeys.keys()));
   }
 
-  #cameraIdentity(device: MegaInventoryDevice): CameraIdentity {
+  #cameraIdentity(device: MegaInventoryDevice, eventProfile?: ReturnType<typeof resolveCameraEventProfile>): CameraIdentity {
     const dskPeerSerials = new Set(this.#dskKeys.keys());
     const route = ppcsStreamRoute(device, this.#devices);
+    const PanTiltController = panTiltDevice(device, route);
     const settingRoute = route ? this.#modelTrialRoute(device, route) : null;
     const sensitivityProfile = settingRoute ? cameraSettingProfile(settingRoute, "motionSensitivity") : null;
     const manualLightProfile = settingRoute ? cameraSettingProfile(settingRoute, "manualFloodlight") : null;
@@ -6540,7 +6600,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       : manualLightProfile.experimental && this.#client.authenticatedBinding() === null ? "account_binding_unavailable"
       : manualLightProfile.experimental && route?.peer.adminUserId !== device.adminUserId ? "parent_owner_mismatch"
       : device.reads.manualFloodlightEnabled === undefined ? "state_unavailable" : "ready";
-    const supportedDetections = cameraDetectionKinds(device, route?.homeBaseAttached);
+    const supportedDetections = cameraDetectionKinds(device, route?.homeBaseAttached, eventProfile);
     const s220Quality = device.model === "T8134" && experimentalSettingsReady && settingRouteReady && this.config.apiAuthenticationConfigured === true
       && this.#client.authenticatedBinding() !== null && settingRoute !== null
       && cameraSettingProfile(settingRoute, "streamingQuality") !== null
@@ -6551,7 +6611,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       : this.#client.authenticatedBinding() === null ? "account_binding_unavailable"
       : !settingRouteReady || settingRoute === null ? "route_unavailable"
       : route?.peer.adminUserId !== device.adminUserId ? "parent_owner_mismatch"
-      : device.reads.s340LiveQualityMode !== 0 ? "live_mode_unconfirmed"
+      : device.reads.s340LiveViewMode === undefined ? "live_mode_unconfirmed"
       : cameraSettingProfile(settingRoute, "streamingQuality")?.form !== "attached-quality" ? "route_unsupported"
       : device.reads.streamingQualityTier === undefined ? "quality_unconfirmed" : "ready";
     const s340Quality = s340QualityReason === "ready";
@@ -6653,6 +6713,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         ? this.#attachedT8171SettingReady(device, "cameraEnabled") : device.model === "T8110" && device.deviceType === 10035
         ? experimentalSettingsReady && this.config.apiAuthenticationConfigured === true
           && this.#client.authenticatedBinding() !== null && settingRouteReady && settingRoute !== null
+          && (!route?.homeBaseAttached || this.#attachedC35EnableAccount(device, route.peer))
           && cameraSettingProfile(settingRoute, "cameraEnabled") !== null && typeof device.reads.enabled === "boolean"
         : supportsCameraEnablement(
         device,
@@ -6717,7 +6778,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         && device.adminUserId !== null
         && ppcsStreamRoute(device, this.#devices)?.homeBaseAttached === true
         && isPpcsRouteReady(device, this.#devices, dskPeerSerials),
-      directionalPanControlSupported: this.#c37ControlRouteReady(device),
+      directionalPanControlSupported: this.#c37ControlRouteReady(device)
+        || PanTiltController !== null && this.#panTiltAdmitted(device, PanTiltController),
       experimentalQuickResponseSupported: this.config.experimentalModelControls === true
         && this.config.apiAuthenticationConfigured === true && this.#client.authenticatedBinding() !== null
         && route !== null && isQuickResponseRoute(this.#modelTrialRoute(device, route)) && isPpcsRouteReady(device, this.#devices, dskPeerSerials),
@@ -6940,12 +7002,98 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
   }
 
-  /** Send one exact C37 direction through the same owned path as its diagnostic trial. */
+  /** Movement must not overlap another operation on any child sharing this HomeBase. */
+  #assertNoPanTiltConflict(device: MegaInventoryDevice): void {
+    const peer = ppcsStreamRoute(device, this.#devices)!.peer;
+    const related = [...this.#devices.values()].filter(row => (row.parentSerial || row.serial) === peer.serial || row.serial === peer.serial);
+    const controls = [this.#cameraOperations, this.#cameraCapabilityOperations, this.#streamingQualityOperations,
+      this.#audioRecordingOperations, this.#motionOperations, this.#nightVisionOperations, this.#guardModeOperations,
+      this.#lightOperations, this.#cameraSirenOperations];
+    const peerBusy = this.#recordingPeerReserved(device.serial) || this.#stationOperations.has(peer.serial);
+    const cameraBusy = related.some(row => this.#streamStarts.has(row.serial) || controls.some(map => map.has(row.serial))
+      || this.#panControlOperations.has(row.serial));
+    if (this.#localMotionAborters.size || peerBusy || cameraBusy) throw new Error("Wait for camera operations before moving the camera");
+  }
+
+  /** Select only: null means no open viewer; an unready viewer must not authorize another connection. */
+  #homeBaseViewerForPanTilt(device: MegaInventoryDevice) {
+    const route = ppcsStreamRoute(device, this.#devices)!;
+    const peer = route.peer;
+    const related = [...this.#devices.values()].filter(row => (row.parentSerial || row.serial) === peer.serial || row.serial === peer.serial);
+    const viewers = related.flatMap(source => {
+      const session = this.#ppcsStreams.get(source.serial);
+      if (!session || session.stats.closeReason !== "open") return [];
+      const binding = { stationSerial: peer.serial, p2pDid: peer.p2pDid!, appConnection: peer.p2pConnection!,
+        channel: source.channel!, accountId: source.adminUserId };
+      return [{ source, session, binding }];
+    });
+    if (!viewers.length) return null;
+    const viewer = viewers.find(({ session, binding }) => session.hasHomeBaseViewerBinding(binding));
+    if (!viewer) throw new Error("Wait for the HomeBase viewer to become ready");
+    return viewer;
+  }
+
+  /** Borrow a ready HomeBase viewer, or use the existing isolated-control lifecycle. */
+  #panTiltThroughHomeBase(device: MegaInventoryDevice, direction: "left" | "right" | "up" | "down", Controller: PanTiltDevice): Promise<void> {
+    const peer = ppcsStreamRoute(device, this.#devices)!.peer;
+    const generation = this.#startupGeneration, account = this.#client.authenticatedBinding();
+    const checkRequest = (): void => {
+      if (!account?.()) throw new Error("Pan request changed or retired");
+      const live = this.#devices.get(device.serial), livePeer = this.#devices.get(peer.serial);
+      if (!live || !livePeer || !this.#inventoryRouteCurrent(device, peer, generation)) throw new Error("Pan route changed or retired");
+      const endpointUnchanged = peer.p2pDid === livePeer.p2pDid && peer.p2pConnection === livePeer.p2pConnection;
+      const controllerUnchanged = panTiltDevice(live, ppcsStreamRoute(live, this.#devices)) === Controller;
+      if (!endpointUnchanged || !controllerUnchanged || !this.#panTiltAdmitted(live, Controller)) throw new Error("Pan route changed or retired");
+    };
+    checkRequest();
+    this.#assertNoPanTiltConflict(device);
+    const release = this.#reserveTrialPeer(peer.serial);
+    return (async () => {
+      let ownedSession: FirstPartyPpcsSession | undefined;
+      try {
+        const viewer = this.#homeBaseViewerForPanTilt(device);
+        const activeViewer = [...this.#ppcsStreams.keys()].some(serial =>
+          (this.#devices.get(serial)?.parentSerial || serial) === peer.serial);
+        if (!viewer && activeViewer) throw new Error("Close live view before using pan controls");
+        const current = (): void => {
+          checkRequest();
+          if (!viewer) return;
+          const liveSource = this.#devices.get(viewer.source.serial);
+          const sourceUnchanged = liveSource && !inventoryBindingChanged(viewer.source, liveSource);
+          const viewerStillOwned = this.#ppcsStreams.get(viewer.source.serial) === viewer.session
+            && viewer.session.hasHomeBaseViewerBinding(viewer.binding);
+          if (!sourceUnchanged || !viewerStillOwned) throw new Error("HomeBase viewer control route changed or retired");
+        };
+        if (!viewer) {
+          ownedSession = await this.#panControlSession(device);
+          current();
+          this.#trialSessions.set(peer.serial, ownedSession);
+          await ownedSession.start();
+        }
+        const session = viewer?.session ?? ownedSession!;
+        current();
+        await session.movePanTilt(direction, current, transport => new Controller(transport, device.channel!), device.channel!);
+        current();
+      } finally {
+        try { ownedSession?.close(); await ownedSession?.waitUntilClosed(); }
+        finally {
+          if (ownedSession && this.#trialSessions.get(peer.serial) === ownedSession) this.#trialSessions.delete(peer.serial);
+          release();
+        }
+      }
+    })();
+  }
+
+  /** Select a registered controller; legacy unregistered controls retain their original path. */
   panCamera(serial: string, direction: "left" | "right" | "up" | "down"): Promise<void> {
     this.#assertRtcPreparationIdle();
     this.#assertLegacyCamera(serial);
     this.#assertNoModelTrial(serial);
     const selected = this.#devices.get(serial);
+    const Controller = selected && panTiltDevice(selected, ppcsStreamRoute(selected, this.#devices));
+    if (selected && Controller && this.#panTiltAdmitted(selected, Controller) && ["left", "right", "up", "down"].includes(direction)) {
+      return this.#panTiltThroughHomeBase(selected, direction, Controller);
+    }
     if (!["left", "right", "up", "down"].includes(direction) || !selected || !this.#c37ControlRouteReady(selected)) {
       return Promise.reject(new Error("Direct camera movement is unavailable"));
     }
@@ -7169,9 +7317,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const route = ppcsStreamRoute(device, this.#devices);
     const peer = route?.peer;
     const dsk = peer ? await this.#dskKey(peer.serial) : null;
+    const PanTiltController = panTiltDevice(device, route);
     if (!route || !peer?.p2pDid || !peer.p2pConnection || !dsk || device.channel === null || !device.adminUserId
       || (route.homeBaseAttached
         ? !device.model.toUpperCase().startsWith("T817L") && !supportsSoloCamPresetControl(device, route, true)
+          && !(PanTiltController && this.#panTiltAdmitted(device, PanTiltController))
         : !supportsStandalonePanControl(device, route, true) && !supportsStandaloneC31Presets(device, route, true)
           && !this.#c37ControlRouteReady(device))) {
       throw new Error("Camera pan controls require a verified ready route");
@@ -7184,6 +7334,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       dskKey: dsk.key,
       channel: device.channel,
       cameraModel: device.model,
+      cameraDeviceType: device.deviceType,
+      stationModel: peer.model,
+      stationDeviceType: peer.deviceType,
       accountId: device.adminUserId,
       homeBaseAttached: route.homeBaseAttached,
       purpose: "control",
@@ -7392,6 +7545,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const device = this.#devices.get(event.cameraSerial);
     if (device && isT8442Camera(device) && event.stationSerial !== (device.parentSerial || device.serial)) return;
     if (!device) return;
+    const doorbellPush = doorbellPushKind(event, device);
+    const ringCarriesDetection = doorbellPush === "press" && doorbellPushKind(event) === "detection";
     const delivery = this.#pushDeduplicator.observe(
       event.cameraSerial,
       event.eventId,
@@ -7406,7 +7561,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (delivery.handleState && isSupportedMegaCamera(device) && pictureEventAccepted
       && (delivery.retainPicture || cameraDetectionKind(event.eventType) !== null
         || event.eventType === 1 && genericSecurityDetectionKinds(event).length > 0
-        || (this.config.experimentalHomeBaseEventNames || historyOnlyPicture) && isDoorbellDevice(device) && doorbellPushKind(event) === "press")) {
+        || (this.config.experimentalHomeBaseEventNames || historyOnlyPicture) && isDoorbellDevice(device) && doorbellPush === "press")) {
       const previous = this.#pictureOwners.get(device.serial);
       const olderVisit = previous && this.#pictureOwnerCurrent(previous) && previous.event.recording && event.recording
         && event.recording.triggerMilliseconds < previous.event.recording.triggerMilliseconds;
@@ -7438,8 +7593,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       ? JSON.stringify([this.#startupGeneration, event.eventId, event.eventType, event.stationSerial]) : null;
     const personDelivery = cameraDetectionKind(event.eventType) === "person"
       || event.eventType === 1 && genericSecurityDetectionKinds(event).includes("person")
-      || isDoorbellDevice(device) && doorbellPushKind(event) === "detection";
-    const pressDelivery = isDoorbellDevice(device) && doorbellPushKind(event) === "press";
+      || isDoorbellDevice(device) && (doorbellPush === "detection" || ringCarriesDetection);
+    const pressDelivery = isDoorbellDevice(device) && doorbellPush === "press";
     const nameOwner = this.#pictureOwners.get(device.serial);
     if (personName !== null && nameOwner && event.eventId !== null && nameOwner.event.eventId === event.eventId
       && nameOwner.event.eventType === event.eventType && nameOwner.event.stationSerial === event.stationSerial) nameOwner.nameRecoveryStopped = true;
@@ -7453,7 +7608,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       this.#queueHistoryName(events, event, detectionEventIdentity, pressDelivery ? "doorbell" : "person");
     }
     if (!delivery.handleState) {
-      if (isSupportedMegaCamera(device) && isDoorbellDevice(device) && doorbellPushKind(event) === "press"
+      if (isSupportedMegaCamera(device) && isDoorbellDevice(device) && doorbellPush === "press"
         && detectionEventIdentity && personName !== null) {
         events.doorbellName?.(event.cameraSerial, detectionEventIdentity, personName);
       }
@@ -7471,11 +7626,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       events.sensorMotion(event.cameraSerial, true);
       return;
     }
-    const doorbellPush = doorbellPushKind(event);
     if (doorbellPush !== null && isDoorbellDevice(device)) {
       if (doorbellPush === "press") {
         events.doorbell(event.cameraSerial, true, personName, detectionEventIdentity);
-        return;
+        if (!ringCarriesDetection) return;
       }
       const kinds = new Set(event.detectionEvidence);
       if (personName !== null) kinds.add("person");
@@ -7938,6 +8092,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         ...(camera.parentSerial ? { topology: camera.parentSerial !== camera.serial ? "attached" : "direct" } : {}),
       } : {};
       let picture: { data: Buffer } | null, recovered = false;
+
+      /** Retain only closed failure categories, never exception messages or returned history. */
+      const recoveryUnavailable = (error: unknown): void => {
+        const codes = ["unavailable", "invalid_request", "invalid_response", "cancelled", "timeout", "busy"];
+        const result = error instanceof EventNameHistoryError && codes.includes(error.code) ? error.code : "unknown";
+        logger.info("push_snapshot_recovery_unavailable", `The matching recording thumbnail could not be recovered reason=${!event.eventId ? "visit_identity_unavailable" : !event.recording ? "notification_reference_unavailable" : "matching_thumbnail_unavailable"}${!event.recording ? pushRecordingReferenceDiagnostic(event.recordingReferenceProblem, event.recordingReferenceShape) : ""} recovery_result=${result}`);
+      };
       const recover = async (): Promise<{ data: Buffer }> => {
         if (!event.recording) {
           throw new EventNameHistoryError("unavailable");
@@ -7953,15 +8114,15 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           || !this.config.experimentalHomeBaseEventImages) throw error;
         try {
           picture = await recover();
-        } catch {
-          logger.info("push_snapshot_recovery_unavailable", `The matching recording thumbnail could not be recovered reason=${!event.eventId ? "visit_identity_unavailable" : !event.recording ? "notification_reference_unavailable" : "matching_thumbnail_unavailable"}${!event.recording ? pushRecordingReferenceDiagnostic(event.recordingReferenceProblem, event.recordingReferenceShape) : ""}`);
+        } catch (recoveryError) {
+          recoveryUnavailable(recoveryError);
           throw error;
         }
       }
       if (picture === null && owner?.historyEligible && this.config.experimentalHomeBaseEventImages) {
         try { picture = await recover(); }
-        catch {
-          logger.info("push_snapshot_recovery_unavailable", `The matching recording thumbnail could not be recovered reason=${!event.eventId ? "visit_identity_unavailable" : !event.recording ? "notification_reference_unavailable" : "matching_thumbnail_unavailable"}${!event.recording ? pushRecordingReferenceDiagnostic(event.recordingReferenceProblem, event.recordingReferenceShape) : ""}`);
+        catch (error) {
+          recoveryUnavailable(error);
           return;
         }
       }
@@ -8103,426 +8264,8 @@ function jpegBoundaryResult(data: Buffer): "missing_both" | "missing_end" | "mis
   return "missing_both";
 }
 
-/** Parse and normalize the untrusted device list returned by Mega. */
-export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
-  if (!isRecord(response) || !Array.isArray(response.devices)) return [];
-  const devices: MegaInventoryDevice[] = [];
-  const seen = new Set<string>();
-  for (const value of response.devices) {
-    if (!isRecord(value)) continue;
-    const serial = safeValue(value.device_sn, 128);
-    if (!serial || seen.has(serial)) continue;
-    if (value.device_model === "T8354" && response.devices.filter((row: unknown) => isRecord(row) && row.device_sn === serial).length !== 1) continue;
-    seen.add(serial);
-    const model = safeValue(value.device_model, 100) ?? "Unknown Eufy device";
-    const deviceType = integer(value.device_type);
-    const parentSerial = safeValue(value.parent_sn, 128) ?? safeValue(value.station_sn, 128) ?? "";
-    const channel = integer(value.device_channel) ?? integer(value.channel);
-    const reads = safeInventoryReads(value.params, deviceType, model, (!parentSerial || parentSerial === serial) && channel === 0);
-    const lastChargingDays = safeLastChargingDays(value.charging_days);
-    devices.push({
-      serial,
-      name: safeValue(value.device_name, 100) ?? model,
-      model,
-      parentSerial,
-      deviceType,
-      category: safeValue(value.category, 100),
-      channel,
-      p2pDid: safeValue(value.p2p_did, 128),
-      p2pConnection: safeValue(value.p2p_conn, 512) ?? safeValue(value.app_conn, 512),
-      localAddress: freshestLanAddress(value),
-      cipherId: integer(value.cipher_id),
-      adminUserId: isRecord(value.member) ? safeValue(value.member.admin_user_id, 128) : null,
-      ...(isRecord(value.member) && safeValue(value.member.member_user_id, 128)
-        ? { memberUserId: safeValue(value.member.member_user_id, 128) } : {}),
-      ...(isRecord(value.member) && typeof value.member.member_type === "number" && Number.isInteger(value.member.member_type)
-        ? { memberType: value.member.member_type } : {}),
-      userName: isRecord(value.member) ? safeValue(value.member.nick_name, 128) : null,
-      firmware: safeValue(value.main_sw_version, 100),
-      hardwareVersion: safeValue(value.main_hw_version, 100),
-      firmwareSubVersion: safeValue(value.sec_sw_version, 100),
-      firmwareUpdateAvailable: value.needUpdate === true || value.needUpdate === 1 || value.needUpdate === "1"
-        ? true : value.needUpdate === false || value.needUpdate === 0 || value.needUpdate === "0" ? false : null,
-      ...(safeParamTypes(value.params).includes(1256) ? (() => {
-        const metadata = Array.isArray(value.params)
-          ? value.params.find((row: unknown) => isRecord(row) && integer(row.param_type) === 1256)?.param_value
-          : undefined;
-        const guardModeNames = guardModeCustomNames(metadata);
-        return {
-          guardModeMetadataShape: guardModeMetadataShape(metadata),
-          guardModeMetadataStructure: guardModeMetadataStructure(metadata),
-          ...(guardModeNames === undefined ? {} : { guardModeNames }),
-        };
-      })() : {}),
-      paramTypes: safeParamTypes(value.params),
-      reads: lastChargingDays === undefined ? reads : { ...reads, lastChargingDays },
-    });
-  }
-  const adminUserIds = new Map(
-    devices.filter((device) => device.adminUserId).map((device) => [device.serial, device.adminUserId!]),
-  );
-  return devices.map((device) => device.adminUserId || !device.parentSerial
-    ? device
-    : { ...device, adminUserId: adminUserIds.get(device.parentSerial) ?? null });
-}
-
-/**
- * Refresh complete cloud device rows, including renamed cameras and new station bindings.
- * Clearly partial metadata rows retain their prior routing identity. The provider
- * retires sessions and route-local overlays before publishing a changed binding.
- * A primary-only confirmation may retain an existing charging-days value for
- * the same binding because that optional metadata was deliberately not queried.
- */
-export function mergeInventoryMetadata(existing: MegaInventoryDevice, fresh: MegaInventoryDevice, preserveChargingDays = false): MegaInventoryDevice {
-  if (existing.serial !== fresh.serial) throw new Error("Inventory metadata ownership changed");
-  const complete = fresh.model !== "Unknown Eufy device" && fresh.deviceType !== null && fresh.category !== null;
-  const merged = {
-    ...(complete ? fresh : existing),
-    firmware: fresh.firmware,
-    hardwareVersion: fresh.hardwareVersion ?? null,
-    firmwareSubVersion: fresh.firmwareSubVersion ?? null,
-    firmwareUpdateAvailable: fresh.firmwareUpdateAvailable ?? null,
-  };
-  return preserveChargingDays && !inventoryBindingChanged(existing, merged) && existing.reads.lastChargingDays !== undefined
-    ? { ...merged, reads: { ...merged.reads, lastChargingDays: existing.reads.lastChargingDays } } : merged;
-}
-
-/** Identify changes that invalidate an already owned camera session or local parameter overlay. */
-function inventoryBindingChanged(existing: MegaInventoryDevice, fresh: MegaInventoryDevice): boolean {
-  return existing.parentSerial !== fresh.parentSerial || existing.channel !== fresh.channel
-    || existing.model !== fresh.model || existing.deviceType !== fresh.deviceType
-    || existing.category !== fresh.category || existing.adminUserId !== fresh.adminUserId;
-}
-
-function safeLastChargingDays(value: unknown): number | undefined {
-  const parsed = finiteNumber(value);
-  return parsed !== null && Number.isInteger(parsed) && parsed >= 0 && parsed <= 36_500
-    ? parsed
-    : undefined;
-}
-
-function freshestLanAddress(value: Record<string, unknown>): string | null {
-  let freshest: { readonly address: string; readonly updatedAt: number } | null = null;
-  if (Array.isArray(value.params)) {
-    for (const raw of value.params) {
-      if (!isRecord(raw)) continue;
-      const address = safeValue(raw.param_value, 45);
-      if (!address || !isPrivateIpv4(address)) continue;
-      const updatedAt = finiteNumber(raw.update_time) ?? 0;
-      if (!freshest || updatedAt > freshest.updatedAt) freshest = { address, updatedAt };
-    }
-  }
-  if (freshest) return freshest.address;
-  for (const raw of [value.local_ip, value.ip_addr]) {
-    const address = safeValue(raw, 45);
-    if (address && isPrivateIpv4(address)) return address;
-  }
-  return null;
-}
-
-function isPrivateIpv4(value: string): boolean {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
-  if (!match) return false;
-  const octets = match.slice(1).map(Number);
-  if (octets.some((octet) => octet > 255)) return false;
-  return octets[0] === 10
-    || (octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31)
-    || (octets[0] === 192 && octets[1] === 168);
-}
-
-/**
- * Decode only capability-backed inventory reads; arbitrary values are discarded.
- *
- * The caller explicitly identifies standalone channel-zero inventory before
- * model-specific fields can override legacy HomeBase meanings. Reported state
- * does not authorize a write or establish the physical effect of a control.
- */
-export function safeInventoryReads(value: unknown, deviceType: number | null = null, model?: string, standaloneChannelZero = false): MegaInventoryReads {
-  if (deviceType === 86 && model === "T8354") return { e21: e21Readings(value) };
-  if (!Array.isArray(value)) return {};
-  const alarmVolume = homeBaseInventoryAlarmVolume(value, model, deviceType);
-  const sensorHealth = entrySensorHealth(value, model, deviceType);
-  const params = new Map<number, unknown>();
-  for (const row of value) {
-    if (!isRecord(row)) continue;
-    const type = integer(row.param_type);
-    if (type !== null) params.set(type, row.param_value);
-  }
-  const settingRows = value.flatMap(row => {
-    if (!isRecord(row)) return [];
-    const type = integer(row.param_type);
-    return type === null ? [] : [{ param_type: type, param_value: row.param_value }];
-  });
-  const motionStep = readCameraSetting(settingRows, model ?? "", deviceType, standaloneChannelZero, "motionSensitivity");
-  const manualFloodlight = readCameraSetting(settingRows, model ?? "", deviceType, standaloneChannelZero, "manualFloodlight");
-  const reviewedChime = readCameraSetting(settingRows, model ?? "", deviceType, standaloneChannelZero, "homebaseChime");
-  const percentage = (type: number): number | undefined => {
-    const parsed = finiteNumber(params.get(type));
-    return parsed !== null && parsed >= 0 && parsed <= 100 ? parsed : undefined;
-  };
-  const temperature = finiteNumber(params.get(1138));
-  const batteryStatus = finiteNumber(params.get(2111));
-  const contact = finiteNumber(params.get(1550));
-  const rssi = finiteNumber(params.get(1141));
-  const contactLastSeen = validUnixSeconds(params.get(1551));
-  const motionValue = params.get(1605);
-  const milliseconds = deviceType === 10 && model === "T8910"
-    && (typeof motionValue === "number" || typeof motionValue === "string" && /^\d+$/.test(motionValue))
-    && Number.isSafeInteger(Number(motionValue)) && Number(motionValue) >= 946_684_800_000
-    ? Number(motionValue) / 1_000 : undefined;
-  const motionEventSeconds = deviceType === 10 || deviceType === 127
-    ? validUnixSeconds(milliseconds ?? motionValue)
-    : undefined;
-  const lastSeen = contactLastSeen ?? motionEventSeconds;
-  const batteryLevel = percentage(1101);
-  const backupRows = deviceType === 203 && model === "T85V0"
-    ? value.filter(row => isRecord(row) && (row.param_type === 6485 || row.param_type === "6485")) : [];
-  const backupValue = backupRows.length === 1 && isRecord(backupRows[0]) ? backupRows[0].param_value : undefined;
-  const backupNumber = typeof backupValue === "number" ? backupValue
-    : typeof backupValue === "string" && /^(?:[1-9]\d?|100)$/.test(backupValue) ? Number(backupValue) : NaN;
-  const backupBatteryLevel = Number.isInteger(backupNumber) && backupNumber >= 1 && backupNumber <= 100
-    ? backupNumber : undefined;
-  const imageFlipped = finiteNumber(params.get(1207));
-  const doorbell = isDoorbellDevice({ deviceType, category: "eufy_security" });
-  const soundDetection = finiteNumber(params.get(6043));
-  const microphone = finiteNumber(params.get(1240));
-  const speaker = finiteNumber(params.get(1241));
-  const recordMute = finiteNumber(params.get(1288));
-  const soloE30 = deviceType === 88 && model === "T8171";
-  const c31 = standaloneChannelZero && deviceType === 10_031 && model === "T817L";
-  const statusLed = finiteNumber(params.get(c31 ? 6014 : doorbell ? 1716 : 1045));
-  const preRecording = c31 ? finiteNumber(params.get(6257)) : null;
-  const soloAudioRecording = soloE30 || c31 ? finiteNumber(params.get(6012)) : null;
-  const c37Tracking = standaloneChannelZero && deviceType === 10_037 && model === "T814X";
-  const soloAiTracking = soloE30 || (deviceType === 10_031 && model === "T817L") || c37Tracking
-    ? finiteNumber(params.get(6016)) : null;
-  const speakerVolume = percentage(1230);
-
-  // These reads have model-specific evidence. Shared parameter IDs alone do not
-  // establish their meaning for every device that reports them.
-  const verifiedDoorbell = deviceType === 5 || deviceType === 94;
-  const homebaseChime = reviewedChime !== undefined ? (reviewedChime ? 1 : 0) : verifiedDoorbell ? finiteNumber(params.get(1702)) : null;
-  const mechanicalChime = verifiedDoorbell ? finiteNumber(params.get(1703)) : null;
-  const wideDynamicRange = verifiedDoorbell ? finiteNumber(params.get(1704)) : null;
-  const chimeVolume = verifiedDoorbell ? percentage(1717) : undefined;
-  const ringtoneVolume = deviceType === 94 ? percentage(1708) : undefined;
-  const soundFamily = deviceType === 31 && /^T8410(?:$|[A-Z0-9-])/.test(model ?? "");
-  const soundSensitivity = soundFamily || c31 ? finiteNumber(params.get(6044)) : null;
-  const soundType = soundFamily || c31 ? finiteNumber(params.get(6046)) : null;
-  const soundRoundLook = c31 ? finiteNumber(params.get(6208)) : null;
-  const reviewedBrightness = readCameraSetting(settingRows, model ?? "", deviceType, standaloneChannelZero, "lightBrightness");
-  const lightBrightness = typeof reviewedBrightness === "number" ? reviewedBrightness : c31 ? percentage(1401) : undefined;
-  const notificationInterval = c31 ? finiteNumber(params.get(1250)) : null;
-  const rtspPublication = c31 ? finiteNumber(params.get(1145)) : null;
-  const continuousRecording = c31 ? finiteNumber(params.get(6010)) : null;
-  const enhanceLighting = c31 ? finiteNumber(params.get(6484)) : null;
-  const qualityFamily = deviceType === 48 && /^T8170(?:$|[A-Z0-9-])/.test(model ?? "");
-  const t8171 = deviceType === 88 && /^T8171(?:$|[A-Z0-9-])/.test(model ?? "");
-  const t8425 = deviceType === 47 && /^T8425(?:$|[A-Z0-9-])/.test(model ?? "");
-  const s340LiveQuality = model === "T8170" && deviceType === 48 && !standaloneChannelZero ? readS340LiveQuality(settingRows) : undefined;
-  const reviewedStreamingQuality = readCameraSetting(settingRows, model ?? "", deviceType, standaloneChannelZero, "streamingQuality");
-  const streamingQuality = model === "T8170" && deviceType === 48 && !standaloneChannelZero ? s340LiveQuality?.quality ?? null
-    : c31 ? activeRecordingQuality(params.get(2730), 0) ?? null
-    : typeof reviewedStreamingQuality === "number" ? reviewedStreamingQuality
-      : qualityFamily || t8171 ? finiteNumber(params.get(1020)) : null;
-  const recordingQuality = c31 ? activeRecordingQuality(params.get(2731), 2)
-    : qualityFamily || soloE30 ? activeRecordingQuality(params.get(2731)) : undefined;
-  const solarIntensity = qualityFamily ? finiteNumber(params.get(1309)) : null;
-  const solarConnected = qualityFamily ? finiteNumber(params.get(6482)) : null;
-  const notificationStyle = t8171 ? finiteNumber(params.get(6020)) : null;
-  const watermark = t8425 || c31 ? finiteNumber(params.get(1214)) : null;
-  const antiTheft = t8425 ? finiteNumber(params.get(1015)) : null;
-  const nativeLightProfile = (deviceType === 38 && model === "T8423")
-    || (deviceType === 105 && model === "T8417")
-    || (deviceType === 151 && model === "T84A1");
-  const c35ManualLight = deviceType === 10035 && model === "T8110" && standaloneChannelZero;
-  const spotlight = c37Tracking || c35ManualLight ? finiteNumber(params.get(1400))
-    : qualityFamily || nativeLightProfile ? finiteNumber(params.get(1403)) : null;
-  const sensitivity = qualityFamily ? finiteNumber(params.get(1276)) : null;
-  const compositeQuality = deviceType === 5 ? finiteNumber(params.get(1705)) : null;
-  const validComposite = compositeQuality !== null && Number.isInteger(compositeQuality)
-    && [0, 1, 2, 3, 5, 6, 7, 8].includes(compositeQuality);
-  const recordingPolicy = deviceType === 48 && /^T8170(?:$|[A-Z0-9-])/.test(model ?? "");
-  const mode = recordingPolicy ? finiteNumber(params.get(1246)) : null;
-  const modeNames = ["Optimal Battery Life", "Optimal Surveillance", "Customize Recording"] as const;
-  const autoStop = recordingPolicy ? finiteNumber(params.get(1251)) : null;
-  const recordingSeconds = (type: number): number | undefined => {
-    const seconds = recordingPolicy ? finiteNumber(params.get(type)) : null;
-    return seconds !== null && Number.isInteger(seconds) && seconds >= 0 && seconds <= 0xffff_ffff
-      ? seconds : undefined;
-  };
-  const duration = recordingSeconds(1249);
-  const interval = recordingSeconds(1250);
-  const batteryHealth = percentage(1198);
-  const openDevice = finiteNumber(params.get(2001));
-  const cameraSwitch = finiteNumber(params.get(1035));
-  const cameraSwitch1035 = params.has(1035) ? diagnosticCameraSwitch(params.get(1035)) : undefined;
-
-  // The selected standalone profiles report detection through their native switch.
-  // A conflicting legacy bit must not override that model-specific read.
-  const nativeLightMotion = standaloneChannelZero && nativeLightProfile;
-  const floodlight = model === "T8425" || model === "T8426";
-  const reviewedMotion = readCameraSetting(settingRows, model ?? "", deviceType, standaloneChannelZero, "motionDetection");
-  const outdoorRows = settingRows.filter(row => row.param_type === 6271);
-  const outdoorModeValue = outdoorRows.length > 1 ? null : params.has(6271) ? finiteNumber(params.get(6271)) : 0;
-  const t8171OutdoorMode = soloE30 && !standaloneChannelZero
-    ? outdoorModeValue === 0 ? false : outdoorModeValue === 1 ? true : undefined : undefined;
-  const e30NativeMotion = soloE30 && (standaloneChannelZero || t8171OutdoorMode === true);
-  const attachedMotionAmbiguous = soloE30 && !standaloneChannelZero
-    && (t8171OutdoorMode === undefined || settingRows.filter(row => row.param_type === (e30NativeMotion ? 6040 : 1011)).length > 1);
-  const motionSwitch = attachedMotionAmbiguous ? null : floodlight ? (typeof reviewedMotion === "boolean" ? Number(reviewedMotion) : null)
-    : finiteNumber(params.get(e30NativeMotion || c31 || nativeLightMotion ? 6040 : 1011));
-  const guardMode = finiteNumber(params.get(1224));
-  const autoNightVision = finiteNumber(params.get(1013));
-  const nightVisionMode = finiteNumber(params.get(1277));
-  const privacy6250 = finiteNumber(params.get(6250));
-  const attachedT8171Settings = soloE30 && !standaloneChannelZero && t8171OutdoorMode === false;
-  const attachedAudio = attachedT8171Settings ? readCameraSetting(settingRows, model, deviceType, false, "audioRecording") : undefined;
-  const attachedTracking = attachedT8171Settings ? readCameraSetting(settingRows, model, deviceType, false, "aiTracking") : undefined;
-  const c35Enabled = model === "T8110" && deviceType === 10035 && standaloneChannelZero;
-  const enabled = attachedT8171Settings ? readCameraSetting(settingRows, model, deviceType, false, "cameraEnabled") as boolean | undefined
-    : c35Enabled ? readCameraSetting(settingRows, model, deviceType, true, "cameraEnabled") as boolean | undefined : c31
-    ? privacy6250 === 0 || privacy6250 === 1 ? privacy6250 === 0 : undefined
-    : openDevice === 0 || openDevice === 1
-    ? openDevice === 1
-    : cameraSwitch === 0 || cameraSwitch === 1
-      ? cameraSwitch === cameraEnableRawValue(deviceType, true)
-      : undefined;
-  return {
-    ...sensorHealth,
-    ...(ringtoneVolume !== undefined && Number.isInteger(ringtoneVolume) ? { ringtoneVolume } : {}),
-    ...(alarmVolume !== undefined ? { alarmVolume } : {}),
-    ...(soundSensitivity !== null && Number.isInteger(soundSensitivity) && (c31 ? soundSensitivity >= 1 && soundSensitivity <= 5 : [1, 3, 5].includes(soundSensitivity))
-      ? { soundDetectionSensitivity: soundSensitivity } : {}),
-    ...((c31 ? soundType === 128 || soundType === 256 : soundType === 1 || soundType === 2) ? { soundDetectionType: soundType! } : {}),
-    ...(typeof lightBrightness === "number" && Number.isInteger(lightBrightness) ? { lightBrightness } : {}),
-    ...(rtspPublication === 0 || rtspPublication === 1 ? { rtspPublicationEnabled: rtspPublication === 1 } : {}),
-    ...(continuousRecording === 0 || continuousRecording === 1 ? { continuousRecordingEnabled: continuousRecording === 1 } : {}),
-    ...(notificationInterval !== null && Number.isInteger(notificationInterval) && notificationInterval >= 0 && notificationInterval <= 300 && notificationInterval % 60 === 0 ? { notificationIntervalMinutes: notificationInterval / 60 } : {}),
-    ...(soundRoundLook === 0 || soundRoundLook === 1 ? { soundRoundLookEnabled: soundRoundLook === 1 } : {}),
-    ...(enhanceLighting === 0 || enhanceLighting === 1 ? { enhanceLightingEnabled: enhanceLighting === 0 } : {}),
-    ...(streamingQuality !== null && Number.isInteger(streamingQuality) && streamingQuality >= 0 && streamingQuality <= 3
-      ? { streamingQualityTier: streamingQuality } : {}),
-    ...(s340LiveQuality ? { s340LiveQualityMode: s340LiveQuality.videoMode } : {}),
-    ...(recordingQuality !== undefined ? { recordingQualityTier: recordingQuality } : {}),
-    ...(solarIntensity !== null && solarIntensity >= 0 && solarIntensity <= Number.MAX_SAFE_INTEGER
-      ? { solarIntensity } : {}),
-    ...(solarConnected === 0 || solarConnected === 1 ? { solarConnected24h: solarConnected === 1 } : {}),
-    ...(notificationStyle !== null && [1, 2, 3].includes(notificationStyle) ? { notificationStyle } : {}),
-    ...(watermark !== null && [0, 1, 2].includes(watermark) ? { watermarkMode: watermark } : {}),
-    ...(antiTheft === 0 || antiTheft === 1 ? { antiTheftDetectionEnabled: antiTheft === 1 } : {}),
-    ...(spotlight === 0 || spotlight === 1 ? { spotlightEnabled: spotlight === 1 } : {}),
-    ...(typeof manualFloodlight === "boolean" ? { manualFloodlightEnabled: manualFloodlight } : {}),
-    ...(typeof motionStep === "number" ? { motionSensitivityStep: motionStep } : {}),
-    ...(sensitivity !== null && Number.isInteger(sensitivity) && sensitivity >= 1 && sensitivity <= 7
-      ? { motionSensitivityRaw: sensitivity } : {}),
-    ...(mode !== null && Number.isInteger(mode) && mode >= 0 && mode <= 2 ? { workingMode: modeNames[mode]! } : {}),
-    ...(duration !== undefined ? { recordingDurationSeconds: duration } : {}),
-    ...(interval !== undefined ? { recordingIntervalSeconds: interval } : {}),
-
-    // This setting reports a disable bit: zero means stop early when motion ends.
-    ...(autoStop === 0 || autoStop === 1 ? { recordingAutoStop: autoStop === 0 } : {}),
-    ...(homebaseChime === 0 || homebaseChime === 1 ? { homebaseChimeEnabled: homebaseChime === 1 } : {}),
-    ...(mechanicalChime === 0 || mechanicalChime === 1 ? { mechanicalChimeEnabled: mechanicalChime === 1 } : {}),
-    ...(wideDynamicRange === 0 || wideDynamicRange === 1 ? { wideDynamicRangeEnabled: wideDynamicRange === 1 } : {}),
-    ...(chimeVolume !== undefined && Number.isInteger(chimeVolume) ? { chimeVolume } : {}),
-    ...(validComposite ? {
-      doorbellVideoQuality: compositeQuality! % 5,
-      highCompressionEncoding: compositeQuality! >= 5,
-    } : {}),
-    ...(preRecording === 0 || preRecording === 1 ? { preRecordingEnabled: preRecording === 1 } : {}),
-    ...(imageFlipped === 0 || imageFlipped === 1 ? { imageFlipped: imageFlipped === 1 } : {}),
-    ...(statusLed === 0 || statusLed === 1 ? { statusLedEnabled: statusLed === 1 } : {}),
-    ...(soundDetection === 0 || soundDetection === 1 ? { soundDetectionEnabled: soundDetection === 1 } : {}),
-    ...(microphone === 0 || microphone === 1 ? { microphoneEnabled: microphone === 1 } : {}),
-    ...(speaker === 0 || speaker === 1 ? { speakerEnabled: speaker === 1 } : {}),
-
-    // Verified standalone profiles report an enable bit. Other models retain
-    // the inverted mute field. Missing native state cannot use the legacy bit.
-    ...(attachedT8171Settings ? typeof attachedAudio === "boolean" ? { audioRecordingEnabled: attachedAudio } : {} : soloE30 || c31
-      ? soloAudioRecording === 0 || soloAudioRecording === 1 ? { audioRecordingEnabled: soloAudioRecording === 1 } : {}
-      : recordMute === 0 || recordMute === 1 ? { audioRecordingEnabled: recordMute === 0 } : {}),
-    ...(speakerVolume !== undefined ? { speakerVolume } : {}),
-    ...(enabled !== undefined ? { enabled } : {}),
-    ...(cameraSwitch1035 !== undefined ? { cameraSwitch1035 } : {}),
-    ...(soloE30 && !standaloneChannelZero && t8171OutdoorMode !== undefined ? { t8171OutdoorMode } : {}),
-    ...(motionSwitch === 0 || motionSwitch === 1 ? { motionDetectionEnabled: motionSwitch === 1 } : {}),
-    ...(attachedT8171Settings ? typeof attachedTracking === "boolean" ? { aiTrackingEnabled: attachedTracking } : {}
-      : soloAiTracking === 0 || soloAiTracking === 1 ? { aiTrackingEnabled: soloAiTracking === 1 } : {}),
-    ...(guardMode !== null && [0, 1, 2, 3, 4, 5, 6, 47, 63].includes(guardMode) ? { guardMode } : {}),
-    ...(autoNightVision === 0 || autoNightVision === 1 ? { autoNightVisionEnabled: autoNightVision === 1 } : {}),
-    ...(nightVisionMode === 0 || nightVisionMode === 1 || nightVisionMode === 2
-      || (deviceType === 88 && model === "T8171" && nightVisionMode === 3) ? { nightVisionMode } : {}),
-    ...(privacy6250 === 0 || privacy6250 === 1 ? { privacy6250Value: privacy6250 } : {}),
-    ...(batteryLevel !== undefined ? { batteryLevel } : {}),
-    ...(backupBatteryLevel !== undefined ? { backupBatteryLevel } : {}),
-    ...(batteryStatus !== null ? { batteryCharging: batteryStatus !== 0 && batteryStatus !== 2 } : {}),
-    ...(batteryHealth !== undefined ? { batteryHealth } : {}),
-    ...(temperature !== null && temperature >= -50 && temperature <= 100 ? { batteryTemperature: temperature } : {}),
-    ...(contact === 0 || contact === 1 ? { contactOpen: contact === 1 } : {}),
-    ...(rssi !== null && rssi >= -150 && rssi <= -1 ? { rssi } : {}),
-    ...(lastSeen !== undefined
-      ? { lastSeen: new Date(lastSeen * 1_000).toISOString() }
-      : {}),
-    ...(motionEventSeconds !== undefined ? { motionEventSeconds } : {}),
-  };
-}
-
-/** Classify parameter 1035 without retaining untrusted text or structured values. */
-function diagnosticCameraSwitch(value: unknown): NonNullable<MegaInventoryReads["cameraSwitch1035"]> {
-  const numeric = finiteNumber(value);
-  if (numeric === 0) return "zero";
-  if (numeric === 1) return "one";
-  if (numeric !== null) return "other_number";
-  if (typeof value === "boolean") return "boolean";
-  if (typeof value === "string") return "text";
-  if (Array.isArray(value) || isRecord(value)) return "structured";
-  return "other";
-}
-
-/** Decode plain or canonical base64 JSON and require an explicitly selected recording mode. */
-function activeRecordingQuality(value: unknown, minimum = 1): number | undefined {
-  let parsed: unknown = value;
-  if (typeof value === "string") {
-    if (value.length > 4096) return undefined;
-    try { parsed = JSON.parse(value); } catch {
-      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return undefined;
-      const decoded = Buffer.from(value, "base64");
-      if (decoded.toString("base64") !== value) return undefined;
-      try { parsed = JSON.parse(decoded.toString("utf8")); } catch { return undefined; }
-    }
-  }
-  if (!isRecord(parsed)) return undefined;
-  const mode = parsed.cur_mode;
-  if (typeof mode !== "number" || !Number.isSafeInteger(mode) || mode < 0 || mode > 255) return undefined;
-  const selected = parsed[`mode_${mode}`];
-  if (!isRecord(selected)) return undefined;
-  const tier = selected.quality;
-  return typeof tier === "number" && Number.isInteger(tier) && tier >= minimum && tier <= 3 ? tier : undefined;
-}
-
-/** Resolve the family-specific raw 1035 value for a desired camera state. */
-export function cameraEnableRawValue(deviceType: number | null, enabled: boolean): number {
-  const directPolarity = deviceType === 31;
-  return directPolarity ? (enabled ? 1 : 0) : enabled ? 0 : 1;
-}
-
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-function finiteNumber(value: unknown): number | null {
-  if (typeof value !== "number" && typeof value !== "string") return null;
-  if (typeof value === "string" && !/^-?\d+(?:\.\d+)?$/.test(value.trim())) return null;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function validUnixSeconds(value: unknown): number | undefined {
-  const parsed = finiteNumber(value);
-  return parsed !== null && parsed >= 946_684_800 && parsed <= Date.now() / 1_000 + 86_400
-    ? parsed
-    : undefined;
 }
 
 /**
@@ -8852,10 +8595,19 @@ function compareFirmware(value: string, minimum: readonly number[]): number {
 
 /** Explain camera filtering decisions without exposing raw cloud payloads. */
 export function inventoryDiagnostics(devices: readonly MegaInventoryDevice[]): InventoryDiagnostic[] {
+  const models = new Map(devices.map(device => [device.serial, device.model]));
   return devices.map((device) => ({
     serial: device.serial,
     name: device.name,
     model: device.model,
+    ...(device.sensorInventory ? { sensorInventory: device.sensorInventory } : {}),
+    decisionTopology: !device.parentSerial ? "unknown" : device.parentSerial === device.serial ? "direct" : "attached",
+    ...(device.parentSerial && device.parentSerial !== device.serial
+      ? { decisionParentModel: safeCameraModel(models.get(device.parentSerial) ?? "") } : {}),
+    ...(device.firmware && /^\d+(?:\.\d+){1,4}$/.test(device.firmware) ? { decisionFirmware: device.firmware } : {}),
+    ...(device.referenceParentFirmware ? { decisionParentFirmware: device.referenceParentFirmware } : {}),
+    ...(device.referenceStartRequest ? { referenceStartRequest: device.referenceStartRequest } : {}),
+    ...(device.s340LiveModeEvidence ? { decisionViewMode: device.s340LiveModeEvidence } : {}),
     sources: ["mega"],
     upstreamIsCamera: false,
     acceptedAsCamera: isSupportedMegaCamera(device),
@@ -8910,20 +8662,6 @@ export function inventoryLogSummaries(
 /** Return whether Mega metadata identifies a device as a supported camera. */
 export function isSupportedMegaCamera(device: Pick<MegaInventoryDevice, "category" | "deviceType"> & Partial<Pick<MegaInventoryDevice, "model">>): boolean {
   return isE21({ ...device, model: device.model ?? "" }) || isSupportedCameraType({ ...device, model: device.model ?? "" });
-}
-
-/** Retain only bounded numeric parameter IDs, never provider values or blobs. */
-export function safeParamTypes(value: unknown): number[] {
-  if (!Array.isArray(value)) return [];
-  const types = new Set<number>();
-  for (const row of value.slice(0, 512)) {
-    if (!isRecord(row)) continue;
-    const rawType = row.param_type;
-    const type = typeof rawType === "number" && Number.isSafeInteger(rawType) ? rawType
-      : typeof rawType === "string" && /^\d{1,5}$/.test(rawType) ? Number(rawType) : null;
-    if (type !== null && type >= 0 && type <= 65_535) types.add(type);
-  }
-  return [...types].sort((left, right) => left - right);
 }
 
 /**
@@ -8982,7 +8720,7 @@ export function isPpcsRouteReady(
 export function ppcsStreamLogSummary(
   model: string,
   route: PpcsStreamRoute | null,
-  stats: Pick<FirstPartyPpcsSession["stats"], "camId" | "dataDatagrams" | "frameHeaders" | "videoFrames"> & Partial<Pick<FirstPartyPpcsSession["stats"], "audioFrames" | "audioClearFrames" | "audioAdtsFrames" | "audioProtectedFrames" | "foreignAudioFrames" | "alternateLookupCandidates" | "batteryHistory" | "closeReason" | "commands" | "directLookupCandidates" | "duplicateDatagrams" | "foreignVideoFrames" | "gatewayInfoAcknowledged" | "gatewayInfoRetransmitted" | "gatewayInfoExpired" | "frameShapes" | "incompleteAccessUnitBytes" | "incompleteAccessUnits" | "localLookupCandidates" | "mediaStartAttempts" | "mediaStartResult" | "mediaStartLowPower" | "mediaStartAcknowledged" | "mediaStartRetransmitted" | "mediaStartExpired" | "mediaStartProtocols" | "mediaStopAttempts" | "mediaStopProtocol" | "parserBlocked" | "parserResyncs" | "pendingBytes" | "sequenceGaps" | "sequenceRestarts" | "sequenceChannels" | "staleDatagrams" | "types" | "videoCodec" | "videoNalTypes" | "videoOutputFrames" | "videoResults">>,
+  stats: Pick<FirstPartyPpcsSession["stats"], "camId" | "dataDatagrams" | "frameHeaders" | "videoFrames"> & Partial<Pick<FirstPartyPpcsSession["stats"], "audioFrames" | "audioClearFrames" | "audioAdtsFrames" | "audioProtectedFrames" | "foreignAudioFrames" | "alternateLookupCandidates" | "batteryHistory" | "closeReason" | "commands" | "directLookupCandidates" | "duplicateDatagrams" | "foreignVideoFrames" | "gatewayInfoAcknowledged" | "gatewayInfoRetransmitted" | "gatewayInfoExpired" | "frameShapes" | "incompleteAccessUnitBytes" | "incompleteAccessUnits" | "localLookupCandidates" | "mediaStartAttempts" | "mediaStartResult" | "mediaStartLowPower" | "mediaStartAcknowledged" | "mediaStartRetransmitted" | "mediaStartExpired" | "mediaStartProtocols" | "originalHomeBaseGatewaySign" | "originalHomeBaseKey" | "mediaStopAttempts" | "mediaStopProtocol" | "parserBlocked" | "parserResyncs" | "pendingBytes" | "sequenceGaps" | "sequenceRestarts" | "sequenceChannels" | "staleDatagrams" | "types" | "videoCodec" | "videoNalTypes" | "videoOutputFrames" | "videoResults">>,
   error?: unknown,
 ): string {
   const stage = stats.camId === 0 ? "lookup" : stats.videoFrames === 0 ? "first_frame" : "media";
@@ -9046,6 +8784,10 @@ export function ppcsStreamLogSummary(
     `audio_protected_frames=${stats.audioProtectedFrames ?? 0}`,
     `foreign_audio_frames=${stats.foreignAudioFrames ?? 0}`,
     `battery_history=${stats.batteryHistory ?? "not-reported"}`,
+    ...(stats.originalHomeBaseGatewaySign === undefined ? [] : [
+      `original_gateway_sign=${stats.originalHomeBaseGatewaySign}`,
+      `original_key=${stats.originalHomeBaseKey ?? "pending"}`,
+    ]),
     ...(stats.sequenceChannels === undefined ? [] : [`sequence_channels=${stats.sequenceChannels}`]),
     ...(error === undefined ? [] : [`error=${safeError(error)}`]),
   ].join(" ");
@@ -9083,9 +8825,9 @@ export function safePushLogSummary(
     cameraAccepted
     && device !== null
     && isDoorbellDevice(device)
-    && doorbellPushKind(event) !== null
+    && doorbellPushKind(event, device) !== null
   ) {
-    const doorbellPush = doorbellPushKind(event);
+    const doorbellPush = doorbellPushKind(event, device);
     if (doorbellPush === "press") handling = "doorbell_press";
     else if (doorbellPush === "detection") handling = "doorbell_detection";
   }
@@ -9113,12 +8855,21 @@ export function safePushLogSummary(
   ].join(" ");
 }
 
-/** Distinguish a doorbell press from style-3 detection pushes that reuse event type 3103. */
+/**
+ * Give the exact T8214/type-94 ring envelope priority over accompanying AI metadata.
+ *
+ * Its Android adapter preserves event 3103 as a ring, including message-18/style-3
+ * pushes. Unknown identities and other models retain the legacy detection split.
+ * The provider separately retains detection updates carried with a qualified ring.
+ */
 export function doorbellPushKind(
   event: Pick<MegaPushEvent, "eventType" | "notificationStyle">
-    & Partial<Pick<MegaPushEvent, "detectionEvidence" | "personName">>,
+    & Partial<Pick<MegaPushEvent, "messageType" | "detectionEvidence" | "personName">>,
+  device?: Pick<MegaInventoryDevice, "model" | "category" | "deviceType"> | null,
 ): "press" | "detection" | null {
   if (event.eventType !== 3103) return null;
+  if (device?.model === "T8214" && device.deviceType === 94 && device.category === "eufy_security"
+    && event.messageType === 18 && event.notificationStyle === 3) return "press";
   if (event.notificationStyle !== 3) return "press";
   const hasStructuredDetection = (event.detectionEvidence?.length ?? 0) > 0
     || (typeof event.personName === "string" && event.personName.trim().length > 0);
@@ -9179,11 +8930,6 @@ export function cameraDetectionKind(eventType: number | null): "motion" | "perso
   return null;
 }
 
-/** Identify supported Mega doorbells that should expose a press sensor. */
-export function isDoorbellDevice(device: Pick<MegaInventoryDevice, "deviceType" | "category">): boolean {
-  return device.category === "eufy_security" && [5, 7, 16, 91, 94, 95, 96, 97, 203].includes(device.deviceType ?? -1);
-}
-
 function isGenericPersonLabel(value: string): boolean {
   return /^(someone|stranger|unknown|unknown person|person)$/i.test(value);
 }
@@ -9192,27 +8938,12 @@ function safeError(error: unknown): string {
   return error instanceof Error ? error.message || error.name : "Unknown error";
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function safeLogModel(value: string): string {
   return /^T[0-9A-Z-]{3,12}$/.test(value) ? value : "unknown";
 }
 
-function safeValue(value: unknown, maxLength: number): string | null {
-  if (typeof value !== "string") return null;
-  const candidate = value.trim();
-  return candidate.length > 0 && candidate.length <= maxLength ? candidate : null;
-}
-
 function safeLabel(value: string | null | undefined): string | null {
   return safeValue(value, 100);
-}
-
-function integer(value: unknown): number | null {
-  const parsed = typeof value === "number" ? value : typeof value === "string" ? Number.parseInt(value, 10) : NaN;
-  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 /** Keep diagnostic counters independent of wire or account content. */

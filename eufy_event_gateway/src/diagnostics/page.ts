@@ -18,8 +18,17 @@ export function diagnosticsPage(): string {
 <label>Gateway API token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
 <button id="load">Load devices</button>
 <label>Device <select id="device"><option value="">All devices</option></select></label>
+<details><summary>Device decisions and view tests</summary>
+<p>Select a device and inspect its current EMS capabilities and the Android model reference. Available views use the gateway’s existing live routes.</p>
+<button id="inspect-device">Inspect selected device</button>
+<label>View <select id="decision-view" disabled></select></label>
+<button id="test-view" disabled>Test selected view</button>
+<button id="export-decision" disabled>Download device report</button>
+<p>The default test opens a three-second local video preview. Other admitted views check for stream data. The report contains test results only.</p>
+<video id="decision-preview" controls muted playsinline hidden style="max-width:100%"></video>
+<pre id="decision-status" role="status">Select a device to begin.</pre></details>
 <details><summary>Read-only state check</summary>
-<p>For T8410, T8417, HomeBase 3 (T8030) and T8910 sensors through HomeBase 2 or 3 only. Experimental model controls can stay off. This asks Eufy to authorise one cloud read using your existing account. It leaves settings unchanged and does not enable controls. Cloud readings may lag. The 6250 candidate is not a lens-position readback.</p>
+<p>For T8410, T8417, HomeBase 3 (T8030) T8910 sensors through HomeBase 2 or 3, and S340 (T8170) cameras through HomeBase 3 only. Experimental model controls can stay off. This asks Eufy to authorise one cloud read using your existing account. It leaves settings unchanged and does not enable controls. Cloud readings may lag. The 6250 candidate is not a lens-position readback. The S340 check only reports whether Eufy supplies a usable view-mode candidate. It does not enable the quality selector.</p>
 <p>For a T8910, this checks whether a separate cloud read reports a cached motion time. Recent means within one minute of the gateway clock. It does not confirm motion delivery or enable a polling receiver. Keep your current notification and security settings.</p>
 <label>Read source <select id="parameter-source"><option value="">Separate parameter API</option><option value="device_list">T8910 device-list comparison</option></select></label>
 <p>The T8910 device-list check uses your current account and compares two cloud lists ten seconds apart. It reports only a time band and whether the timestamp advances. An unchanged value in this short window does not rule out later updates. It does not change settings or feed its results into HA.</p>
@@ -118,12 +127,13 @@ export function diagnosticsPage(): string {
 <button id="motion-start">Listen for local motion</button><button id="motion-cancel">Cancel motion test</button>
 <pre id="motion-status" role="status">No local motion test started. No observations is inconclusive.</pre></details>
 <details><summary>Experimental C31 continuous-recording index test</summary>
-<p>Enable experimental model controls first, then select a standalone C31. Use this only if the camera already has continuous recordings. Stop its live viewers first. This experimental test asks the camera for its recent recording periods. We have not confirmed its behaviour on hardware. It sends no commands to change recording settings or download footage.</p>
+<p>Enable experimental model controls first, then select a standalone C31. Use this only if the camera already has continuous recordings. Stop its live viewers first. This experimental test asks the camera for its recent recording periods. The index query has been verified on a standalone T817L, device type 10031. Other C31 variants and HomeBase connections remain unconfirmed. It sends no commands to change recording settings or download footage.</p>
 <label><input id="index-consent" type="checkbox"> I agree to one experimental index query for the last thirty minutes. I understand that hardware behaviour is unconfirmed.</label>
 <button id="index-start">Check recording index once</button><button id="index-cancel">Cancel index test</button>
 <pre id="index-status" role="status">No index test started. A timeout is inconclusive.</pre></details>
 <details><summary>Experimental C31 continuous-recording preview</summary>
 <p>Select a standalone C31 and a time with existing continuous footage. Close its live viewers first. This retrieves ten seconds after that time, checks that the clip decodes, then stops the camera connection. It does not enable recording or change your camera settings.</p>
+<p>The player includes audio when the camera supplies it. If sound is missing, check the existing Live Audio selection in the device controls before reporting an audio fault. Leave microphone and recording settings unchanged.</p>
 <label>Recording time (your browser's local time) <input id="continuous-time" type="datetime-local" step="1"></label>
 <label><input id="continuous-consent" type="checkbox"> I agree to retrieve private footage from this camera.</label>
 <button id="continuous-start">Load ten-second preview</button><button id="continuous-cancel">Cancel preview</button>
@@ -239,6 +249,114 @@ action('load', async () => {
   clearTrialAdmission();
   await status();
 });
+let decisionTarget = null, decisionGeneration = 0, decisionReport = null, viewJob = null, decisionPreviewUrl = null;
+function clearDecisionPreview() {
+  const preview = el('decision-preview');
+  preview.hidden = true;
+  if(decisionPreviewUrl) {
+    preview.onloadedmetadata = null;
+    preview.removeAttribute('src'); preview.load();
+    URL.revokeObjectURL(decisionPreviewUrl); decisionPreviewUrl = null;
+  }
+}
+function resetDecisions() {
+  clearDecisionPreview();
+  ++decisionGeneration;
+  if(viewJob) viewJob.abort();
+  decisionReport = null;
+  decisionTarget = null;
+  el('decision-view').replaceChildren();
+  for(const id of ['decision-view','test-view','export-decision']) el(id).disabled = true;
+  el('decision-status').textContent = 'Select a device to begin.';
+}
+el('device').addEventListener('change', resetDecisions);
+el('token').addEventListener('input', resetDecisions);
+el('load').addEventListener('click', resetDecisions);
+window.addEventListener('pagehide', resetDecisions);
+function displayDecisions() {
+  const r = decisionReport;
+  const operations = r.operations.map(op => op.id + ' (' + op.family + '): ' + (op.offerable ? 'available' : op.deviceEvidence));
+  const ref = r.androidReference;
+  const lines = [
+    r.model + ' · ' + r.catalogue, 'Connection: ' + r.topology + (r.parentModel ? ' via ' + r.parentModel : ''),
+    'Android model library (' + r.referenceSnapshot + '): ' + (ref ? 'exact match' : 'no exact match'),
+    ...(ref ? ['Model declarations: ' + ref.properties.length + ' properties, ' + ref.actions.length + ' actions, ' + ref.events.length + ' events',
+      'Handler bindings: ' + (ref.bindingRoot ? ref.resolvedOperations.length + ' operations identified' : 'model root unresolved')] : []),
+    ...(ref ? ['Live view in model declaration: ' + (ref.actions.includes('open_live_stream') ? 'listed' : 'unlisted')] : []),
+    ...(r.parentFirmware ? ['Parent firmware: ' + r.parentFirmware] : []),
+    'Live handler (' + r.referenceBuild + '): ' + r.liveHandler, 'Predicted start request: ' + r.predictedStartRequest, 'Reviewed app operations: ' + (r.referenceOperations.join(', ') || 'none identified'), 'Sensor list: ' + (r.sensorInventory.sensors?.map(s => 'type ' + s.type + ', ID ' + s.id).join(' / ') || r.sensorInventory.status),
+    'Reported view mode: ' + r.viewMode, 'Platform V2 startup layout: ' + r.platformPlayerLayout,
+    'EMS views: ' + (r.views.join(', ') || 'none admitted'),
+    ...operations, ...Object.entries(r.tests).map(([view, result]) => view + ': ' + result)
+  ];
+  el('decision-status').textContent = lines.join('\\n');
+}
+action('inspect-device', async () => {
+  resetDecisions();
+  const generation = decisionGeneration, target = el('device').value;
+  if(!target) throw Error('Select one device first.');
+  const report = await (await api('bundle/device-decisions', 'POST', { target })).json();
+  if(generation !== decisionGeneration || el('device').value !== target) return;
+  decisionTarget = target;
+  decisionReport = { ...report, tests: {} };
+  for(const view of report.views) el('decision-view').add(new Option(view, view));
+  el('decision-view').disabled = el('test-view').disabled = !report.views.length;
+  el('export-decision').disabled = false;
+  displayDecisions();
+});
+action('test-view', async () => {
+  const generation = decisionGeneration, target = el('device').value, view = el('decision-view').value;
+  if(decisionTarget !== target || !decisionReport?.views.includes(view)) return;
+  const controller = new AbortController();
+  viewJob = controller;
+  el('test-view').disabled = true;
+  clearDecisionPreview();
+  const timeout = setTimeout(() => controller.abort(), 35000);
+  let outcome = 'request failed';
+  try {
+    const route = view === 'default' ? 'record.mp4' : 'live-' + view + '.h264';
+    const result = await fetch('api/cameras/' + encodeURIComponent(target) + '/' + route, {
+      headers: { Authorization: 'Bearer ' + el('token').value, 'Content-Type': 'application/json' },
+      method: view === 'default' ? 'POST' : 'GET', ...(view === 'default' ? { body: JSON.stringify({duration:3}) } : {}),
+      signal: controller.signal, cache: 'no-store'
+    });
+    if(result.ok && view === 'default') {
+      const blob = await result.blob();
+      if(generation !== decisionGeneration) return;
+      decisionPreviewUrl = URL.createObjectURL(blob);
+      const preview = el('decision-preview');
+      preview.onloadedmetadata = () => {
+        if(generation === decisionGeneration && preview.videoWidth && preview.videoHeight) {
+          decisionReport.tests.default = 'Preview dimensions ' + preview.videoWidth + ' × ' + preview.videoHeight;
+          displayDecisions();
+        }
+      };
+      preview.src = decisionPreviewUrl; preview.hidden = false;
+      outcome = 'Preview received. Play it to check the image.';
+    } else if(result.ok && result.body) {
+      const first = await result.body.getReader().read();
+      outcome = first.value?.length ? 'Received stream bytes. Lens and resolution unverified.' : 'Stream ended before video data.';
+    } else outcome = 'HTTP ' + result.status;
+  } catch {
+    outcome = controller.signal.aborted ? 'Timed out waiting for video data.' : 'Request failed.';
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    if(viewJob === controller) viewJob = null;
+    if(generation === decisionGeneration) {
+      decisionReport.tests[view] = outcome;
+      el('test-view').disabled = false;
+      displayDecisions();
+    }
+  }
+});
+action('export-decision', () => {
+  if(!decisionReport || decisionTarget !== el('device').value) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(decisionReport, null, 2)], {type:'application/json'}));
+  const link = document.createElement('a');
+  link.href = url; link.download = 'ems-device-decisions.json'; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 async function trialApi(method, body, serial = el('device').value, signal) {
   if(!serial) throw Error('Select one camera first.');
   const result = await fetch('api/cameras/' + encodeURIComponent(serial) + '/model-control-trial', {
@@ -265,11 +383,15 @@ function alarmReadText(row) {
   const invalid = 'Read unavailable. The attempt is inconclusive.';
   if(!row || typeof row !== 'object' || Array.isArray(row)) return invalid;
   const keys = Object.keys(row), count = n => Number.isInteger(n) && n >= 0 && n <= 65535 && !Object.is(n,-0);
-  if(row.outcome === 'decoded' && keys.length === (Object.hasOwn(row,'guardMode') ? 3 : 2)
-    && keys.every(k => ['outcome','parameterCount','guardMode'].includes(k)) && count(row.parameterCount)
-    && (!Object.hasOwn(row,'guardMode') || (!Object.is(row.guardMode,-0) && [0,1,2,3,4,5,6,47,63].includes(row.guardMode)))) {
+  const modeFields = ['guardMode','workingMode'];
+  const reported = modeFields.filter(key => Object.hasOwn(row,key));
+  if(row.outcome === 'decoded' && keys.length === 2 + reported.length
+    && keys.every(k => ['outcome','parameterCount',...modeFields].includes(k)) && count(row.parameterCount)
+    && reported.every(key => !Object.is(row[key],-0) && [0,1,2,3,4,5,6,47,63].includes(row[key]))) {
     return 'Decoded ' + row.parameterCount + ' parameter types. This is uncorrelated and does not prove the query was answered.'
-      + (Object.hasOwn(row,'guardMode') ? ' Guard mode ' + row.guardMode + ' (mapping unconfirmed).' : '') + ' Share the comparison privately.';
+      + (Object.hasOwn(row,'guardMode') ? ' Selected mode ' + row.guardMode + ' (mapping unconfirmed).' : '')
+      + (Object.hasOwn(row,'workingMode') ? ' Mode in effect ' + row.workingMode + ' (mapping unconfirmed).' : '')
+      + ' Share the comparison privately.';
   }
   if(!['timeout','unavailable'].includes(row.outcome) || keys.length !== 4
     || !keys.every(k => ['outcome','frames','parseStage','keyReady'].includes(k)) || !count(row.frames)

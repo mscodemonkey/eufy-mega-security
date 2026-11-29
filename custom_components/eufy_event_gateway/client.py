@@ -62,6 +62,7 @@ class GatewayClient:
         """Create a client from HA's shared HTTP session and gateway settings."""
         self.live_view_handover_supported = False
         self.hls_view_idle_supported = False
+        self.planned_hls_handover_supported = False
         self._session = session
         self.base_url = base_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
@@ -138,6 +139,7 @@ class GatewayClient:
             raise GatewayClientError("Gateway returned an invalid camera list")
         self.live_view_handover_supported = payload.get("liveViewHandoverSupported") is True
         self.hls_view_idle_supported = payload.get("hlsViewIdleSupported") is True
+        self.planned_hls_handover_supported = payload.get("plannedHlsHandoverSupported") is True
         return [
             camera
             for camera in cameras
@@ -227,7 +229,7 @@ class GatewayClient:
     def _lock_state(value: Any) -> dict[str, Any]:
         """Project only normalized public facts, rejecting ambiguous command results."""
         if (not isinstance(value, dict) or not isinstance(value.get("serial"), str)
-                or value.get("model") not in ("T85F1", "T8520", "T8520J11", "T8520S")
+                or value.get("model") not in ("T85F1", "T8520", "T8520J11", "T8520S", "T85L0", "T8506")
                 or value.get("state") not in ("locked", "unlocked", "unknown")
                 or not isinstance(value.get("available"), bool)):
             raise GatewayClientError("Gateway returned invalid lock state")
@@ -241,7 +243,9 @@ class GatewayClient:
             version = value["firmware"]
             state["firmware"] = version.strip() if isinstance(version, str) and len(version) <= 100 and version.strip() else None
         if value["model"] != "T85F1":
-            if value.get("readOnly") is not True or value.get("observationSource") != "cloud_inventory":
+            source = value.get("observationSource")
+            expected_source = "device_query" if value["model"] == "T85L0" else "cloud_inventory"
+            if value.get("readOnly") is not True or source != expected_source:
                 raise GatewayClientError("Gateway returned an invalid read-only lock profile")
             battery = state["batteryPercent"]
             if battery is not None and (type(battery) is not int or not 0 <= battery <= 100):
@@ -249,9 +253,10 @@ class GatewayClient:
             if state["stateObservedAt"] is not None and not isinstance(state["stateObservedAt"], str):
                 raise GatewayClientError("Gateway returned an invalid lock observation time")
             state["readOnly"] = True
-            state["observationSource"] = "cloud_inventory"
-            return state
-        if value.get("readOnly") is not None or value.get("observationSource") is not None:
+            state["observationSource"] = source
+            if source == "cloud_inventory":
+                return state
+        elif value.get("readOnly") is not None or value.get("observationSource") is not None:
             raise GatewayClientError("Gateway returned an invalid E30 lock profile")
         event = value.get("lastEvent")
         if (isinstance(event, dict) and set(event) == {"action", "method", "userName", "receivedAt"}
@@ -271,6 +276,15 @@ class GatewayClient:
                 state["lastEvent"] = {"action": event["action"], "method": event["method"],
                                       "userName": None if event["method"] in ("manual", "automatic", "keypad") else name,
                                       "receivedAt": stamp}
+        if state.get("readOnly"):
+            if "keypadLockoutAt" in value:
+                stamp = value["keypadLockoutAt"]
+                try:
+                    valid_time = datetime.fromisoformat(stamp.replace("Z", "+00:00")).tzinfo is not None
+                except (TypeError, ValueError, AttributeError):
+                    valid_time = False
+                state["keypadLockoutAt"] = stamp if valid_time else None
+            return state
         settings = value.get("settings")
         if isinstance(settings, dict):
             booleans = ("autoLock", "notifications", "lockedNotifications", "unlockedNotifications")
@@ -571,6 +585,15 @@ class GatewayClient:
         except (ValueError, TypeError, AttributeError, GatewayClientError):
             raise GatewayClientError("Gateway returned an invalid native stream response") from None
         return self._url(path)
+
+    async def prepare_planned_hls(self, serial: str, view: str) -> str | None:
+        """Request a short-lived replacement ticket for the current view."""
+        payload = await self._json(
+            f"/api/cameras/{quote(serial, safe='')}/planned-hls", method="POST",
+            payload={"view": view}, timeout=3,
+        )
+        ticket = payload.get("handover")
+        return ticket if isinstance(ticket, str) and re.fullmatch(r"[A-Za-z0-9_-]{24}", ticket) else None
 
     async def hold_live_view(self, serial: str, view: str) -> bool:
         """Keep an NVR call with a marked view that Home Assistant now records from."""

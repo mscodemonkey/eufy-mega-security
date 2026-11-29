@@ -13,6 +13,7 @@ import { MegaClient } from "../src/mega/client.js";
 import { MegaPushReceiver } from "../src/mega/push.js";
 import { HomeBasePpcsSession } from "../src/stream/homebase-ppcs.js";
 import { CameraControlAcknowledgementTimeoutError, FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
+import type { CameraCapabilityManifest } from "../src/domain/types.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
 import { observeLogEvents } from "../src/logging.js";
 
@@ -58,10 +59,18 @@ async function fixture(context: TestContext, standalone = false, stationModel = 
   context.mock.method(globalThis, "setTimeout", (callback: () => void, milliseconds?: number) => schedule(callback, milliseconds === 2000 ? 0 : milliseconds));
   const provider = new EufyProvider({ username: "synthetic", password: "redacted", country: "AU", persistentDirectory: directory, maxStreamSeconds: 120 });
   const published: unknown[][] = [];
-  const events = new Proxy({}, { get: (_target, property) => property === "streamStarted"
-    ? (...arguments_: unknown[]) => { published.push(arguments_); } : () => undefined }) as ProviderEvents;
+  const inventoryPublications: { readonly milliseconds: number; readonly manifests: readonly CameraCapabilityManifest[] }[] = [];
+  const callbacks = {
+    streamStarted: (...arguments_: unknown[]) => { published.push(arguments_); },
+    cameraCapabilities: (manifests: readonly CameraCapabilityManifest[]) => {
+      inventoryPublications.push({ milliseconds: performance.now(), manifests });
+    },
+  };
+  const events = new Proxy(callbacks, {
+    get: (target, property) => target[property as keyof typeof callbacks] ?? (() => undefined),
+  }) as unknown as ProviderEvents;
   await provider.start(events); await new Promise(resolve => setImmediate(resolve));
-  return { provider, sessions, closes, start, write, inventory, published, setMotion: (value: boolean) => { motion = value; }, setEnabled: (value: boolean | undefined) => { enabled = value; },
+  return { provider, sessions, closes, start, write, inventory, published, inventoryPublications, setMotion: (value: boolean) => { motion = value; }, setEnabled: (value: boolean | undefined) => { enabled = value; },
     dispose: async () => { await provider.close(); assert.equal(network.mock.callCount(), 0); await rm(directory, { recursive: true, force: true }); } };
 }
 
@@ -83,6 +92,99 @@ test("HB2 stops live media before its owned motion session and confirms fresh in
     assert.ok(f.inventory.mock.callCount() > reads);
   } finally { await f.dispose(); }
 });
+
+for (const setting of ["motion", "enablement"] as const) {
+  for (const responseShape of ["camera omitted", "channel changed"] as const) {
+    test(`camera ${setting} refuses confirmation when inventory has ${responseShape}`, async context => {
+      const missing = responseShape === "camera omitted";
+      const f = await fixture(context, false, "T8010", false, "synthetic-base", 1, undefined, 1035);
+      const originalInventory = MegaClient.prototype.inventory;
+      const readback = context.mock.method(MegaClient.prototype, "inventory", async function (
+        this: MegaClient, ...args: Parameters<typeof originalInventory>
+      ) {
+        const response = await originalInventory.apply(this, args);
+        const devices = missing ? response.devices.filter(device => device.device_sn !== "camera")
+          : response.devices.map(device => device.device_sn === "camera" ? { ...device, device_channel: 2 } : device);
+        return { ...response, devices };
+      });
+      const writeEnablement = context.mock.method(FirstPartyPpcsSession.prototype, "writeCameraEnabled", async () => undefined);
+      try {
+        const operation = setting === "motion" ? f.provider.setCameraMotionDetection("camera", true)
+          : f.provider.setCameraEnabled("camera", true);
+        await assert.rejects(operation, missing ? /not confirmed by readback/ : /Camera binding changed before setting confirmation/);
+        assert.equal(readback.mock.callCount(), missing ? 12 : 1);
+        assert.equal(setting === "motion" ? f.write.mock.callCount() : writeEnablement.mock.callCount(), 1);
+      } finally { await f.dispose(); }
+    });
+  }
+}
+
+for (const [setting, cameraCount] of [
+  ["motion", 1], ["motion", 10], ["motion", 50], ["enablement", 1],
+] as const) {
+  test(`camera ${setting} confirms without waiting for a different HomeBase's connection key at ${cameraCount} cameras`, async context => {
+    const f = await fixture(context, false, "T8010", false, "synthetic-base", 1, undefined, 1035);
+    const originalInventory = MegaClient.prototype.inventory;
+    const inventory = context.mock.method(MegaClient.prototype, "inventory", async function (this: MegaClient, ...args: Parameters<typeof originalInventory>) {
+      const response = await originalInventory.apply(this, args);
+      const cameras = Array.from({ length: cameraCount - 1 }, (_, i) => ({
+        device_sn: `fixture-camera-${i + 1}`, device_model: "T86P2", device_type: 111,
+        device_channel: 0, category: "eufy_security", params: [],
+      }));
+      return { ...response, devices: [...response.devices, ...cameras, {
+        device_sn: "different-base", device_model: "T8030", device_type: 18, category: "eufy_security",
+        p2p_did: "TEST-12345678-TEST", p2p_conn: "different-route", member: { admin_user_id: "owner" },
+      }] };
+    });
+    const discovery = Promise.withResolvers<{ "different-base": { key: string; expiresAt: null } }>();
+    const keys = context.mock.method(MegaClient.prototype, "dskKeys", () => discovery.promise);
+    const writeEnablement = context.mock.method(FirstPartyPpcsSession.prototype, "writeCameraEnabled", async () => { f.setEnabled(false); });
+    let completedAt: number | undefined;
+    const publicationIndex = f.inventoryPublications.length;
+    const startedAt = performance.now();
+    const setSwitch = () => setting === "motion" ? f.provider.setCameraMotionDetection("camera", false)
+      : f.provider.setCameraEnabled("camera", false);
+    const confirmation = setSwitch().then(identity => {
+        assert.equal(setting === "motion" ? identity.motionDetectionEnabled : identity.enabled, false);
+        completedAt = performance.now();
+      });
+    void confirmation.catch(() => undefined);
+    let nextConfirmation: Promise<unknown> | undefined;
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(keys.mock.callCount(), 1);
+      assert.notEqual(completedAt, undefined);
+      assert.equal(f.inventoryPublications.length, publicationIndex);
+      assert.equal(inventory.mock.callCount(), 1);
+
+      let nextCompleted = false;
+      nextConfirmation = setSwitch().then(() => { nextCompleted = true; });
+      void nextConfirmation.catch(() => undefined);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(setting === "motion" ? f.write.mock.callCount() : writeEnablement.mock.callCount(), 2);
+      assert.equal(inventory.mock.callCount(), 1);
+      assert.equal(nextCompleted, false);
+      discovery.resolve({ "different-base": { key: "synthetic", expiresAt: null } });
+      await nextConfirmation;
+      assert.equal(inventory.mock.callCount(), 2);
+      assert.equal(keys.mock.callCount(), 1);
+      const settled = f.inventoryPublications[publicationIndex];
+      assert.ok(settled && completedAt !== undefined);
+      assert.deepEqual(settled.manifests.filter(row => row.acceptedAsCamera).map(row => row.serial), [
+        "camera", ...Array.from({ length: cameraCount - 1 }, (_, i) => `fixture-camera-${i + 1}`),
+      ]);
+      if (process.env.EUFY_SCALING_SAMPLES === "1") {
+        context.diagnostic(`scaling-sample ${JSON.stringify({
+          scenario: `inventory-${setting}-${cameraCount}`,
+          confirmationMs: completedAt - startedAt, publicationMs: settled.milliseconds - startedAt,
+        })}`);
+      }
+    } finally {
+      discovery.resolve({ "different-base": { key: "synthetic", expiresAt: null } });
+      try { await Promise.all([confirmation, nextConfirmation]); } finally { await f.dispose(); }
+    }
+  });
+}
 
 for (const stationModel of ["T8010", "T8030"]) {
   for (const acknowledgementLost of [false, true]) {
@@ -127,6 +229,7 @@ for (const stationModel of ["T8010", "T8030"]) {
       assert.equal(timingLines.length, 1);
       assert.match(timingLines[0]!, /outcome=failed failure_phase=readback/);
       assert.match(timingLines[0]!, /connections=1 readback_attempts=12/);
+      assert.match(timingLines[0]!, /readback_missing_camera=0 readback_missing_value=0 readback_different_value=12 readback_binding_changed=0 readback_unreconciled=0/);
     } finally { await f.dispose(); }
   });
 }
@@ -629,7 +732,7 @@ test("motion timings account for the owned phases without exposing identities or
     await f.provider.setCameraMotionDetection("camera", false);
     assert.equal(lines.length, 1);
     assert.match(lines[0]!, /model=T8113-Z outcome=confirmed failure_phase=none total_ms=88 queue_ms=0 prepare_ms=0 connect_ms=11 write_ms=23 retire_ms=17 readback_ms=37 backoff_ms=0 connections=1 readback_attempts=1/);
-    assert.doesNotMatch(lines[0]!, /synthetic|owner|camera=|serial|enabled|false|true/);
+    assert.doesNotMatch(lines[0]!, /synthetic|owner|(?:^|\s)(?:camera|serial|enabled)=|false|true/);
   } finally { await f.dispose(); }
 });
 
@@ -685,6 +788,33 @@ for (const lost of [false, true]) {
       assert.ok(f.closes.includes(f.sessions[0]!));
       assert.equal((await f.provider.setCameraMotionDetection("camera", true)).motionDetectionEnabled, true);
       assert.equal(write.mock.callCount(), 2);
+    } finally { await f.dispose(); }
+  });
+}
+
+
+for (const shape of ["missing-camera", "missing-setting", "rebound-camera"] as const) {
+  test(`motion readback diagnostics preserve failed confirmation for ${shape}`, async context => {
+    const f = await fixture(context, false, "T8030");
+    const lines = motionTimingLines(context);
+    const inventory = MegaClient.prototype.inventory;
+    context.mock.method(MegaClient.prototype, "inventory", async function (this: MegaClient, ...args: Parameters<typeof inventory>) {
+      const result = await inventory.apply(this, args);
+      return { devices: result.devices.flatMap(row => {
+        if (row.device_sn !== "camera") return [row];
+        if (shape === "missing-camera") return [];
+        if (shape === "rebound-camera") return [{ ...row, device_channel: 2 }];
+        return [{ ...row, params: [] }];
+      }) };
+    });
+    try {
+      await assert.rejects(f.provider.setCameraMotionDetection("camera", false));
+      assert.equal(f.write.mock.callCount(), 1);
+      assert.equal(lines.length, 1);
+      if (shape === "missing-camera") assert.match(lines[0]!, /readback_missing_camera=12 readback_missing_value=0 readback_different_value=0/);
+      if (shape === "missing-setting") assert.match(lines[0]!, /readback_missing_camera=0 readback_missing_value=12 readback_different_value=0/);
+      if (shape === "rebound-camera") assert.match(lines[0]!, /readback_missing_camera=0 readback_missing_value=0 readback_different_value=0 readback_binding_changed=1/);
+      assert.doesNotMatch(lines[0]!, /synthetic|owner|(?:^|\s)(?:camera|serial|enabled)=|false|true/);
     } finally { await f.dispose(); }
   });
 }

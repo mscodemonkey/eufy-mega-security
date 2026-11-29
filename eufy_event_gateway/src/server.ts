@@ -35,9 +35,10 @@ import { recordGeneralRtcClip } from "./stream/general-rtc-recording.js";
 import type { GeneralRtcTrialLease } from "./provider/general-rtc-trial.js";
 import { validateStoredMedia } from "./stream/stored-recordings.js";
 import { isE30LockSettingChange } from "./domain/types.js";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { CameraControlDeadlineError } from "./provider/camera-control-deadline.js";
+import { deviceDecisions } from "./diagnostics/device-decisions.js";
 import { BundleCapture, diagnosticTargets, type DiagnosticMedia } from "./diagnostics/bundle-capture.js";
 import { diagnosticsPage } from "./diagnostics/page.js";
 import type { EventImageCapture } from "./diagnostics/event-image-capture.js";
@@ -45,7 +46,7 @@ import { safeCameraModel } from "./domain/safe-camera-model.js";
 
 import type { GatewayConfig } from "./config.js";
 import { GatewayState } from "./domain/gateway-state.js";
-import type { GatewayEvent } from "./domain/types.js";
+import type { GatewayEvent, SmartLockState } from "./domain/types.js";
 import { createLogger, observeLogEvents } from "./logging.js";
 import { S100SirenTrialError, type S100SirenFailureStage } from "./provider/s100-siren-trial.js";
 import { parseModelControlTrial, closedAlarmStateResult, closedSpotlightStateResult } from "./provider/model-control-trials.js";
@@ -82,6 +83,8 @@ export class GatewayServer {
   #rawHistoryExports = 0;
   #server: Server | null = null;
   #verificationSubmission: Promise<void> | null = null;
+  readonly #captchaFormKey = randomBytes(32);
+  #captchaSubmission: Promise<void> | null = null;
   #bundle: BundleCapture | null = null;
   #bundleCleanup: (() => void) | null = null;
   #sampleBundleTransport: (() => void) | null = null;
@@ -186,6 +189,17 @@ export class GatewayServer {
   }
 
   async #diagnosticBundle(request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
+    if (path === "/api/diagnostics/bundle/device-decisions" && request.method === "POST") {
+      const body = await readJson(request);
+      const serial = typeof body.target === "string" ? body.target : "";
+      const report = deviceDecisions(this.state, serial);
+      if (!report) return json(response, 404, { error: "Select a discovered device" });
+      return json(response, 200, { ...report, views: [
+        ...(report.streamAvailable ? ["default"] : []),
+        ...(this.provider.mainLensViewAdmitted?.(serial) ? ["main"] : []),
+        ...(this.provider.nvrSharedLensViewsAdmitted?.(serial) ? ["fixed", "movable"] : []),
+      ] });
+    }
     if (path === "/api/diagnostics/bundle/targets" && request.method === "GET") {
       return json(response, 200, { devices: diagnosticTargets(this.state) });
     }
@@ -573,7 +587,7 @@ export class GatewayServer {
         });
       }
       if (request.method === "GET" && url.pathname === "/api/cameras") {
-        return json(response, 200, { cameras: this.state.listCameras(), liveViewHandoverSupported: true, hlsViewIdleSupported: true });
+        return json(response, 200, { cameras: this.state.listCameras(), liveViewHandoverSupported: true, hlsViewIdleSupported: true, plannedHlsHandoverSupported: Boolean(this.config.apiToken) });
       }
       if (request.method === "GET" && url.pathname === "/api/locks") {
         return json(response, 200, { locks: this.#visibleLocks() });
@@ -1402,6 +1416,9 @@ export class GatewayServer {
       ) {
         return await this.#eventImage(segments[2]!, response);
       }
+      if (request.method === "POST" && segments[0] === "api" && segments[1] === "cameras" && segments[3] === "planned-hls" && segments.length === 4) {
+        return await this.#preparePlannedHls(request, segments[2]!, response);
+      }
       if (request.method === "POST" && segments[0] === "api" && segments[1] === "cameras" && segments[3] === "live-view-hold" && segments.length === 4) {
         return await this.#holdLiveView(request, segments[2]!, response);
       }
@@ -1411,7 +1428,8 @@ export class GatewayServer {
         && (segments[3] === "live.h264" || segments[3] === "live.ts" || segments[3] === "live-native.annexb" || segments[3] === "live-native.ts") && segments.length === 4
       ) {
         return await this.#live(segments[2]!, response, segments[3] === "live.ts" || segments[3] === "live-native.ts",
-          segments[3].startsWith("live-native.") ? "native" : "compatible", liveViewMark(url));
+          segments[3].startsWith("live-native.") ? "native" : "compatible", liveViewMark(url),
+          url.searchParams.getAll("handover").length === 1 ? url.searchParams.get("handover") ?? undefined : undefined);
       }
       if (request.method === "GET" && segments[0] === "api" && segments[1] === "cameras" && segments.length === 4
         && ["live-main.h264", "snapshot-main"].includes(segments[3]!)) {
@@ -1482,11 +1500,18 @@ export class GatewayServer {
     }
   }
 
+  /** Bind the form to the displayed image without sending the upstream challenge ID. */
+  #captchaFormVersion(challenge: { id: string; image: string }): string {
+    return createHmac("sha256", this.#captchaFormKey)
+      .update(JSON.stringify([challenge.id, challenge.image]))
+      .digest("base64url");
+  }
+
   #authenticationPage(response: ServerResponse, message = ""): void {
     const challenge = this.captchaProvider?.getCaptchaChallenge() ?? null;
     const connection = this.state.getConnection();
     const content = challenge
-      ? `<p>Eufy needs you to solve this one-time challenge.</p><img src="${captchaDataUri(challenge.image)}" alt="Eufy CAPTCHA"><form method="post" action=""><label for="answer">Characters shown</label><input id="answer" name="answer" required maxlength="32" autocomplete="off" autocapitalize="none"><button type="submit">Connect to Eufy</button></form>`
+      ? `<p>Eufy needs you to solve this one-time challenge.</p><img src="${captchaDataUri(challenge.image)}" alt="Eufy CAPTCHA"><form method="post" action=""><input type="hidden" name="challenge_version" value="${this.#captchaFormVersion(challenge)}"><label for="answer">Characters shown</label><input id="answer" name="answer" required maxlength="32" autocomplete="off" autocapitalize="none"><button type="submit">Connect to Eufy</button></form>`
       : this.captchaProvider?.isVerificationRequired()
         ? `<p>Eufy sent a six-digit verification code to your account email.</p><form id="verification-form" method="post" action=""><label for="code">Verification code</label><input id="code" name="code" required minlength="6" maxlength="6" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code"><button id="verification-submit" type="submit">Verify and connect</button></form><script>document.getElementById("verification-form").addEventListener("submit",()=>{const button=document.getElementById("verification-submit");button.disabled=true;button.textContent="Checking code...";});</script>`
       : connection.state === "connected"
@@ -1504,8 +1529,14 @@ export class GatewayServer {
     if (!this.captchaProvider) return this.#authenticationPage(response, "CAPTCHA authentication is unavailable.");
     const answer = values.get("answer")?.trim() ?? "";
     if (!answer || answer.length > 32) return this.#authenticationPage(response, "Enter the characters shown in the image.");
+    const current = this.captchaProvider.getCaptchaChallenge();
+    if (!current || values.get("challenge_version") !== this.#captchaFormVersion(current)) {
+      return this.#authenticationPage(response, "The sign-in challenge changed. Use the current image if one is shown.");
+    }
+    if (this.#captchaSubmission) return this.#authenticationPage(response, "A CAPTCHA answer is already being checked.");
     try {
-      await this.captchaProvider.submitCaptcha(answer);
+      this.#captchaSubmission = this.captchaProvider.submitCaptcha(answer);
+      await this.#captchaSubmission;
       const nextChallenge = this.captchaProvider.getCaptchaChallenge();
       return this.#authenticationPage(
         response,
@@ -1513,6 +1544,8 @@ export class GatewayServer {
       );
     } catch (error) {
       return this.#authenticationPage(response, `Eufy could not complete sign-in: ${safeError(error)}`);
+    } finally {
+      this.#captchaSubmission = null;
     }
   }
 
@@ -1846,7 +1879,8 @@ export class GatewayServer {
     response.end(image);
   }
 
-  async #live(serial: string, response: ServerResponse, transport = false, profile: ViewerProfile = "compatible", view?: string): Promise<void> {
+  async #live(serial: string, response: ServerResponse, transport = false, profile: ViewerProfile = "compatible", view?: string,
+    handover?: string): Promise<void> {
     if (!this.state.hasCamera(serial)) return json(response, 404, { error: "Camera not found" });
     if (!this.state.getCamera(serial).streamSupported) {
       return json(response, 409, { error: "This camera was discovered through push events only; livestream control is unavailable" });
@@ -1855,8 +1889,26 @@ export class GatewayServer {
       return json(response, 409, { error: "Live audio transport is unavailable for this camera" });
     }
     logger.info("camera_media_request", `model=${safeCameraModel(this.state.getCamera(serial).model)} operation=${profile === "native" ? "live_view_native" : "live_view"}`);
+    if (view && handover && !response.destroyed && !await this.streams.retirePlannedHls(serial, view, handover)) {
+      if (!response.destroyed) return json(response, 503, { error: "Previous camera stream is still retiring" });
+      return;
+    }
     if (transport) await this.streams.addTransportClient(serial, response, profile, view);
     else await this.streams.addClient(serial, response, profile, view);
+  }
+
+  /** Prepare a single-use replacement for a live HA viewer. A media URL alone cannot issue one. */
+  async #preparePlannedHls(request: IncomingMessage, serial: string, response: ServerResponse): Promise<void> {
+    response.setHeader("Cache-Control", "no-store");
+    if (!this.config.apiToken) return json(response, 401, { error: "Unauthorized" });
+    if (!this.state.hasCamera(serial)) return json(response, 404, { error: "Camera not found" });
+    let body: Record<string, unknown>;
+    try { body = await readJson(request); }
+    catch { return json(response, 400, { error: "Invalid planned HLS request" }); }
+    if (typeof body.view !== "string" || !LIVE_VIEW_PATTERN.test(body.view)) {
+      return json(response, 400, { error: "Invalid planned HLS request" });
+    }
+    return json(response, 200, { handover: this.streams.preparePlannedHls(serial, body.view) });
   }
 
   /** Keep an NVR call with a marked view that Home Assistant has started recording from. */
@@ -1951,10 +2003,16 @@ export class GatewayServer {
     }
   }
 
-  /** Keep read-only observations independent from E30's motor opt-in at every HTTP boundary. */
+  /** Select the opt-in that owns each observation without granting write authority. */
+  #lockVisible(lock: SmartLockState): boolean {
+    return lock.model === "T85L0" && lock.readOnly === true && lock.observationSource === "device_query"
+      ? this.config.experimentalE30Locks === true
+      : lock.readOnly === true ? this.config.experimentalModelControls === true : this.config.experimentalE30Locks === true;
+  }
+
+  /** Apply identical profile visibility to HTTP snapshots and SSE inventories. */
   #visibleLocks() {
-    return this.state.listLocks().filter(lock => lock.readOnly === true
-      ? this.config.experimentalModelControls : this.config.experimentalE30Locks);
+    return this.state.listLocks().filter(lock => this.#lockVisible(lock));
   }
 
   #events(request: IncomingMessage, response: ServerResponse): void {
@@ -1970,7 +2028,7 @@ export class GatewayServer {
       locks: this.#visibleLocks(),
     })}\n\n`);
     const listener = (event: GatewayEvent): void => {
-      if (event.type === "lock" && !(event.lock.readOnly === true ? this.config.experimentalModelControls : this.config.experimentalE30Locks)) return;
+      if (event.type === "lock" && !this.#lockVisible(event.lock)) return;
       const visible = event.type === "locks" ? { ...event, locks: this.#visibleLocks() } : event;
       response.write(`event: ${event.type}\ndata: ${JSON.stringify(visible)}\n\n`);
     };

@@ -44,6 +44,55 @@ def encoded(value: dict) -> bytes:
 class DiagnosticBundleTests(unittest.TestCase):
     """Exercise local transfers and private-file boundaries with isolated fixtures."""
 
+    def test_device_view_uses_the_saved_connection_and_keeps_the_preview_separate(self):
+        """Only the selected device is tested, with media in an exclusive private file."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / ".storage").mkdir()
+            config = root / ".storage/core.config_entries"
+            report = root / "report.json"
+            clip = root / "preview.mp4"
+            gateway = "http://gateway.invalid"
+            response = {"model": "T8170", "views": ["default"]}
+            args = ["--config", str(config), "device-view", "--target-index", "1",
+                    "--output", str(report), "--clip", str(clip)]
+            with patch.object(TOOL.HELPERS, "gateway_connection", return_value=(gateway, "test-token")):
+                with patch.object(TOOL, "request") as request, redirect_stderr(io.StringIO()):
+                    self.assertEqual(TOOL.main(args), 1)
+                    request.assert_not_called()
+                with patch.object(TOOL, "request", side_effect=[
+                    json.dumps({"devices": [{"model": "T8170", "serial": "fixture/camera"}]}).encode(),
+                    json.dumps(response).encode(), b"\x00\x00\x00\x0cftypisom",
+                ]) as request, redirect_stdout(io.StringIO()):
+                    self.assertEqual(TOOL.main(args + ["--consent-private-media"]), 0)
+                    self.assertEqual(request.call_args_list[1].args[3], {"target": "fixture/camera"})
+                    self.assertEqual(request.call_args_list[2].args, (
+                        gateway + "/api/cameras/fixture%2Fcamera/record.mp4", "test-token", "POST", {"duration": 3}
+                    ))
+            self.assertEqual(json.loads(report.read_text())["tests"], {"default": "preview saved privately"})
+            self.assertNotIn("fixture/camera", report.read_text())
+            self.assertNotIn("test-token", report.read_text())
+            self.assertEqual(report.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(clip.stat().st_mode & 0o777, 0o600)
+
+    def test_device_view_records_a_refused_preview_without_creating_a_clip(self):
+        """An authenticated gateway failure still leaves a report for support."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / ".storage").mkdir()
+            clip = root / "preview.mp4"
+            report = root / "report.json"
+            target = {"model": "T8170", "serial": "fixture"}
+            with patch.object(TOOL, "request", side_effect=[
+                b'{"model":"T8170","views":["default"]}', TOOL.DiagnosticRequestError(409),
+            ]) as request:
+                result = TOOL.device_view_report("http://gateway.invalid", "test-token", target,
+                                                 root / ".storage/core.config_entries", report, clip)
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(result["defaultView"], "HTTP 409")
+            self.assertEqual(json.loads(report.read_text())["tests"]["default"], "HTTP 409")
+            self.assertFalse(clip.exists())
+
     def test_e10_go2rtc_source_saves_only_the_admitted_private_connection(self):
         """Generate a private producer connection without creating a media session."""
         with tempfile.TemporaryDirectory() as folder:
@@ -343,6 +392,51 @@ class DiagnosticBundleTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), summary)
         self.assertNotIn("private", output.getvalue())
 
+    def test_s340_state_check_uses_the_saved_connection_and_closed_summary(self):
+        """Make the S340 probe accessible without printing a token or lens value."""
+        target = {"serial": "private-camera", "model": "T8170"}
+        for observation in ["missing", "valid", "invalid", "conflicting"]:
+            summary = {"model": "T8170", "profile": "s340_view_mode_candidate",
+                       "observations": {"6243": observation}}
+
+            def reply(url, token, method="GET", value=None, **kwargs):
+                if url.endswith("/targets"):
+                    return json.dumps({"devices": [target]}).encode()
+                self.assertEqual(token, "private-token")
+                self.assertTrue(url.endswith("/api/diagnostics/parameter-check"))
+                self.assertEqual((method, value, kwargs),
+                                 ("POST", {"serial": "private-camera", "consent": True}, {"timeout": 35}))
+                return json.dumps(summary).encode()
+
+            output = io.StringIO()
+            with patch.object(TOOL.HELPERS, "gateway_connection", return_value=("http://private.invalid", "private-token")), patch.object(TOOL, "request", side_effect=reply) as request, redirect_stdout(output):
+                self.assertEqual(TOOL.main(["state-check", "--target-index", "1", "--consent-read"]), 0)
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(json.loads(output.getvalue()), summary)
+            self.assertNotIn("private", output.getvalue())
+
+    def test_s340_state_check_refuses_other_profiles_and_private_values(self):
+        """Keep raw lens values, unrelated fields and device-list reads excluded."""
+        target = {"serial": "private-camera", "model": "T8170"}
+        summary = {"model": "T8170", "profile": "s340_view_mode_candidate",
+                   "observations": {"6243": "valid"}}
+        invalid = [dict(summary, profile="power_candidates"), dict(summary, model="T8417"),
+                   dict(summary, token="private-token"),
+                   *[dict(summary, observations={"6243": value}) for value in [0, 12, "zero", "one", "private"]],
+                   dict(summary, observations={"6243": "valid", "2730": "valid"})]
+        for result in invalid:
+            with patch.object(TOOL, "request", return_value=json.dumps(result).encode()):
+                with self.assertRaisesRegex(TOOL.DiagnosticError, "unsupported summary"):
+                    TOOL.parameter_check("http://private.invalid", "private-token", target)
+        with patch.object(TOOL, "request") as request:
+            with self.assertRaises(TOOL.DiagnosticError):
+                TOOL.parameter_check("http://private.invalid", "private-token", target, True)
+            request.assert_not_called()
+        with patch.object(TOOL, "request", side_effect=TOOL.DiagnosticRequestError(409)) as request:
+            with self.assertRaises(TOOL.DiagnosticError):
+                TOOL.parameter_check("http://private.invalid", "private-token", target)
+            self.assertEqual(request.call_count, 1)
+
     def test_state_check_requires_consent_before_loading_the_connection(self):
         """An omitted consent flag sends no read and accesses no stored credential."""
         with patch.object(TOOL.HELPERS, "gateway_connection") as connection, patch.object(TOOL, "request") as request, redirect_stderr(io.StringIO()):
@@ -371,6 +465,37 @@ class DiagnosticBundleTests(unittest.TestCase):
             with self.assertRaisesRegex(TOOL.DiagnosticError, "HTTP 409"):
                 TOOL.parameter_check("http://private.invalid", "private-token", {"model": "T8030", "serial": "private-station"})
             self.assertEqual(request.call_count, 1)
+
+    def test_parameter_refusal_prints_only_an_exact_closed_stage(self):
+        """Distinguish a refused read without exposing arbitrary gateway content."""
+        url = "http://private.invalid/api/diagnostics/parameter-check"
+        for stage in TOOL.PARAMETER_CHECK_STAGES:
+            error = HTTPError(url, 409, "private-message", {}, io.BytesIO(json.dumps({"stage": stage}).encode()))
+            with patch.object(TOOL, "build_opener") as opener:
+                opener.return_value.open.side_effect = error
+                with self.assertRaises(TOOL.DiagnosticRequestError) as caught:
+                    TOOL.request(url, "private-token", "POST", {"consent": True})
+            self.assertEqual(str(caught.exception), f"Gateway request failed (HTTP 409, state_check_stage={stage}).")
+            self.assertEqual(opener.return_value.open.call_count, 1)
+            self.assertTrue(error.closed)
+
+    def test_parameter_refusal_rejects_private_malformed_and_other_route_bodies(self):
+        """Malformed, oversized and unrelated HTTP errors keep only their status."""
+        endpoint = "http://private.invalid/api/diagnostics/parameter-check"
+        cases = [(endpoint, 409, value) for value in (
+            b'{"stage":"private-token"}', b'{"stage":"busy","token":"private-token"}',
+            b'{"stage":"busy","stage":"request"}', b'{"stage":["busy"]}',
+            b'[["stage","busy"]]', b'{', b'x' * 1025,
+        )] + [("http://private.invalid/other", 409, b'{"stage":"busy"}'),
+             (endpoint, 503, b'{"stage":"busy"}')]
+        for url, status, body in cases:
+            error = HTTPError(url, status, "private-message", {}, io.BytesIO(body))
+            with patch.object(TOOL, "build_opener") as opener:
+                opener.return_value.open.side_effect = error
+                with self.assertRaisesRegex(TOOL.DiagnosticRequestError, rf"^Gateway request failed \(HTTP {status}\)\.$"):
+                    TOOL.request(url, "private-token", "POST", {"consent": True})
+            self.assertEqual(opener.return_value.open.call_count, 1)
+            self.assertTrue(error.closed)
     """Exercise integrity, resource and private-file boundaries offline."""
 
     def test_valid_and_corrupt_media(self):

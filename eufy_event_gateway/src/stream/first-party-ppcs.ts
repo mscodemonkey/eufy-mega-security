@@ -10,7 +10,9 @@
  * stream plus safe counters, so the rest of the gateway never handles PPCS
  * packet layout or camera encryption directly.
  */
+import { PpcsReceiveTimeline, type PpcsReceiveObservation } from "./ppcs-receive-timeline.js";
 import { PpcsQueryTrace, type PpcsControlDecodeOutcome } from "./ppcs-query-trace.js";
+import { PanTiltAcknowledgementTimeout, type PanTiltController, type PpcsControlTransport, type PanTiltDirection } from "./pan-tilt-controller.js";
 import { mergeReplyProtection, PpcsControlReceiptTrace, type PpcsControlReceiptEvidence, type PpcsReplyProtection } from "./ppcs-reply-evidence.js";
 import { s340LiveQualityValue } from "../provider/s340-live-quality.js";
 import { T8171SessionQuality } from "../provider/t8171-session-quality.js";
@@ -48,12 +50,26 @@ import { decodePpcsAac } from "./ppcs-audio.js";
 import { ppcsCandidatePorts, ppcsLocalLookupTargets } from "./ppcs-lookup.js";
 import { PpcsLookupSocketPool } from "./ppcs-lookup-sockets.js";
 import { PpcsMediaStart } from "./ppcs-media-start.js";
+import {
+  buildOriginalHomeBaseStart, buildOriginalHomeBaseStop, decodeOriginalHomeBaseResult, originalHomeBaseStartCommand,
+  selectOriginalHomeBaseSeal, usesOriginalHomeBaseLive, type OriginalHomeBaseKeyReason, type OriginalHomeBaseSeal,
+} from "./original-homebase-live.js";
 import { decodeSensorContactNotification, decodeSensorMotionNotification, type SensorContactObservation, type SensorMotionObservation } from "./sensor-status-notification.js";
 
 // PPCS wraps command payloads in an XZYH header. The outer F1 D0 UDP envelope,
 // the inner D1 data channel, and the XZYH command frame have separate sequence
 // fields. Their numeric fields also use different byte orders.
 const MAGIC = Buffer.from("XZYH", "ascii");
+
+// An original HomeBase returns 503 when it could not accept a start request yet.
+const ORIGINAL_HOMEBASE_BUSY = 503;
+const ORIGINAL_HOMEBASE_START_RETRIES = 10;
+const ORIGINAL_HOMEBASE_RETRY_MILLISECONDS = 1000;
+const ORIGINAL_HOMEBASE_STOP_DRAIN_MILLISECONDS = 300;
+
+// The shared cloud client spaces requests three seconds apart. This leaves time for
+// two queued requests and still reserves half the first-frame deadline for the camera.
+const ORIGINAL_HOMEBASE_LOOKUP_MILLISECONDS = 10_000;
 
 // These request and response values are observed PPCS wire opcodes. Keeping
 // them grouped by direction avoids confusing identical values that have
@@ -172,6 +188,7 @@ export function acceptsAttachedCameraMedia(command: number, frameChannel: number
  * T8210 requires type 7 and its HomeBase 3 parent, or the receive-only HB2 trial.
  * The HB2 trial also admits exact T8140-Z/type 14 through T8010/type 0.
  * T8113-Z requires type 8 and its observed HomeBase 2 or 3 parent.
+ * Plain T8113 requires type 8, HomeBase 2/type 0 and child channel 0..31.
  * The E210 trial requires exact type 46, an HB3/type-18 parent and channel 0..31.
  * Payload validation and protection checks remain with the owning session.
  */
@@ -186,7 +203,8 @@ export function acceptsSoloCamAudio(cameraModel: string, homeBaseAttached: boole
     || (homeBaseAttached && stationModel === "T8010" && stationDeviceType === 0 && requestedChannel <= 31
       && ((cameraModel === "T8210" && cameraDeviceType === 7) || (cameraModel === "T8140-Z" && cameraDeviceType === 14))
       && (purpose === undefined || purpose === "media"))
-    || (cameraModel === "T8113-Z" && cameraDeviceType === 8 && homeBaseAttached
+    || ((cameraModel === "T8113-Z" || cameraModel === "T8113") && cameraDeviceType === 8 && homeBaseAttached
+      && (cameraModel !== "T8113" || stationModel === "T8010" && stationDeviceType === 0 && requestedChannel <= 31)
       && (stationModel === "T8010" || stationModel === "T8030")))
     && Number.isSafeInteger(requestedChannel) && requestedChannel >= 0
     && frameChannel === requestedChannel && (homeBaseAttached || requestedChannel === 0) && purpose !== "control" && purpose !== "passive";
@@ -369,16 +387,23 @@ export class PpcsDatagramReorderBuffer {
    * source-qualified media route. Control channels always retain 250 ms.
    */
   constructor(
-    private readonly deliver: (data: Buffer, type: number) => void,
+    private readonly deliver: (data: Buffer, type: number, sequence: number) => void,
     private readonly onSkip: (type: number, reason: "gap" | "restart") => void,
     private readonly onRepeat: (reason: "duplicate" | "stale") => void,
     private readonly videoRepairWaitMilliseconds: 250 | 1000 | 2000 = 250,
+    private readonly startsAtZero = false,
   ) {}
 
   /** Accept an acknowledged packet, retaining successors until missing data arrives or expires. */
   push(data: Buffer, sequence: number, type: number): void {
     if (this.#closed) return;
     let channel = this.#channels.get(type);
+    if (!channel && this.startsAtZero) {
+
+      // Seeding just before zero holds an early successor until the first datagram arrives.
+      channel = { last: 0xffff, held: new Map(), bytes: 0 };
+      this.#channels.set(type, channel);
+    }
     this.#recordArrival(type, sequence, channel?.last ?? null);
     if (!channel) {
       channel = { last: sequence, held: new Map(), bytes: 0 };
@@ -493,7 +518,7 @@ export class PpcsDatagramReorderBuffer {
       evidence.acceptedLast = sequence;
       evidence.acceptedCount++;
     }
-    this.deliver(data, type);
+    this.deliver(data, type, sequence);
   }
 
   #clearTimer(channel: PpcsReorderChannel): void {
@@ -659,8 +684,16 @@ export class PpcsVideoFrameDecoder {
    * frames remain authenticated-only because they cannot carry the legacy
    * 128-byte encrypted prefix.
    */
-  decode(frame: Buffer, signCode: number): DecodedPpcsVideoFrame | undefined {
+  decode(frame: Buffer, signCode: number, legacyOnly = false): DecodedPpcsVideoFrame | undefined {
     this.#lastFailure = null;
+    if (legacyOnly) {
+
+      // Original HomeBases have no GCM media. Their signed frames under 128 bytes are clear.
+      const result = decodeLegacyPpcsVideoFrame(frame, signCode, this.unwrapLegacyKey);
+      this.#lastFailure = result.failure ?? null;
+      const clear = signCode <= 0 || frame.readUInt32LE(0) < 128;
+      return result.data ? { data: result.data, protection: clear ? "clear" : "rsa-ecb" } : undefined;
+    }
     if (signCode <= 0) {
       const result = decodeLegacyPpcsVideoFrame(frame, signCode, this.unwrapLegacyKey);
       this.#lastFailure = result.failure ?? null;
@@ -1462,6 +1495,12 @@ export interface PpcsCameraOptions {
   /** Parent peer model used only where HomeBase generations have different media lifecycle commands. */
   readonly stationModel?: string;
 
+  /** Parent firmware, used only to choose an original HomeBase's start generation. */
+  readonly stationFirmware?: string | null;
+
+  /** Resolve RSA candidates for an original HomeBase. Failure selects its derived command key. */
+  readonly resolveOriginalHomeBaseKeys?: (cipherId: number) => Promise<readonly string[]>;
+
   /** Exact parent type required by attached live-session quality control. */
   readonly stationDeviceType?: number | null;
 
@@ -1733,6 +1772,9 @@ export class FirstPartyPpcsSession {
     localLookupCandidates: 0,
     directLookupCandidates: 0,
     alternateLookupCandidates: 0,
+
+    /** Detached source-local observations, enabled only for exact standalone S330 media. */
+    receiveTimeline: undefined as readonly PpcsReceiveObservation[] | undefined,
     dataDatagrams: 0,
     frameHeaders: 0,
     gatewayInfo: 0,
@@ -1789,9 +1831,14 @@ export class FirstPartyPpcsSession {
     mediaStartResult: null as number | null,
     mediaStartRetransmitted: 0,
     mediaStartExpired: 0,
-    mediaStartProtocols: [] as ("level1" | "level2" | "t8200-clear" | "t8420-clear")[],
+    mediaStartProtocols: [] as ("level1" | "level2" | "t8200-clear" | "t8420-clear"
+      | "original-1003-clear" | "original-1350-clear" | "original-1350-level1" | "original-1350-rsa")[],
     mediaStopAttempts: 0,
-    mediaStopProtocol: "none" as "none" | "level1-direct" | "level2-direct" | "level2-payload" | "clear-direct",
+    mediaStopProtocol: "none" as "none" | "level1-direct" | "level2-direct" | "level2-payload" | "clear-direct" | "rsa-direct",
+
+    /** Original HomeBase negotiation outcome. Neither field contains key material. */
+    originalHomeBaseKey: undefined as OriginalHomeBaseKeyReason | undefined,
+    originalHomeBaseGatewaySign: undefined as number | undefined,
     closeReason: "open" as PpcsStreamCloseReason | "open",
   };
   readonly #options: PpcsCameraOptions;
@@ -1821,6 +1868,16 @@ export class FirstPartyPpcsSession {
   #t8200MediaStartSent = false;
   #t8420ClearEligible = false;
   #t8420ClearSent = false;
+  readonly #originalHomeBase: boolean;
+  #originalSeal: OriginalHomeBaseSeal | null = null;
+  #originalStart: { readonly command: 1003 | 1350; readonly payload: Buffer; retries: number; settled: boolean } | null = null;
+  #originalNegotiating = false;
+  #originalLookupTimer: ReturnType<typeof setTimeout> | null = null;
+  #originalRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  #originalVideoBegun = false;
+  #originalStopRepeats: ReturnType<typeof setTimeout>[] = [];
+  #lastPingReplyAt = Number.NEGATIVE_INFINITY;
+  readonly #pingReply: PpcsMediaStart;
   #maximumDurationTimer: ReturnType<typeof setTimeout> | null = null;
   #firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
   #pendingByType = new Map<number, PendingPpcsFrame>();
@@ -1834,6 +1891,7 @@ export class FirstPartyPpcsSession {
   // PPCS sequences are independent for each inner data type. Combining them
   // would manufacture false gaps when command and video datagrams interleave.
   readonly #datagramOrder: PpcsDatagramReorderBuffer;
+  readonly #receiveTimeline: PpcsReceiveTimeline;
   readonly #videoNormalizer = new PpcsVideoStreamNormalizer();
   readonly #videoAssembler: PpcsAccessUnitAssembler;
   readonly #videoClockEpoch = Symbol();
@@ -1845,6 +1903,8 @@ export class FirstPartyPpcsSession {
   #lookupTimer: ReturnType<typeof setInterval> | null = null;
   #selfAddress: { host: string; port: number } | null = null;
   #pendingControl: PendingControl | null = null;
+  #panTiltController: PanTiltController | null = null;
+  readonly #unconfirmedPanTiltChannels = new Set<number>();
 
   /** A second write could confuse a delayed notification from the first command. */
   #twoCLightWriteAttempted = false;
@@ -1862,6 +1922,7 @@ export class FirstPartyPpcsSession {
   #alarmRead: AlarmReadOwner | null = null;
   #alarmReadUsed = false;
   #sessionDeadline = Number.POSITIVE_INFINITY;
+  #liveDeadline: number | null = null;
   #lockStatus: { readonly identity: T85V0StatusIdentity; readonly keyTime: number; readonly sequence: number;
     readonly resolve: (value: T85V0StatusSummary) => void; readonly reject: (error: T85V0StatusError) => void;
     readonly timer: NodeJS.Timeout; readonly trace: PpcsQueryTrace } | null = null;
@@ -1874,6 +1935,11 @@ export class FirstPartyPpcsSession {
 
   /** Own one manual thumbnail read without routing it through the live media decoder. */
   #eventPicture: EventPictureReader | null = null;
+
+  /** Report the remaining enforced lifetime on the monotonic clock, or null before start or after close. */
+  remainingLiveMilliseconds(): number | null {
+    return this.#closed || this.#liveDeadline === null ? null : Math.max(0, this.#liveDeadline - performance.now());
+  }
 
   /** Return the codec proven by emitted NAL headers, or frame metadata as a fallback. */
   get videoCodec(): VideoCodec | null {
@@ -1936,9 +2002,18 @@ export class FirstPartyPpcsSession {
       throw new RangeError("Invalid PPCS lookup deadline");
     }
     this.#options = options;
+    const receiveTimeline = options.cameraModel === "T86P2" && options.cameraDeviceType === 111
+      && options.homeBaseAttached !== true && (options.purpose ?? "media") === "media";
+    this.#receiveTimeline = new PpcsReceiveTimeline(receiveTimeline);
+    Object.defineProperty(this.stats, "receiveTimeline", { enumerable: true,
+      get: () => receiveTimeline ? this.#receiveTimeline.snapshot() : undefined });
     this.#datagramOrder = new PpcsDatagramReorderBuffer(
-      (data, type) => this.#consumeData(data, type),
+      (data, type, sequence) => {
+        this.#receiveTimeline.record("ordered", type, data.length, { sequence });
+        this.#consumeData(data, type);
+      },
       (type, reason) => {
+        this.#receiveTimeline.record(reason, type, this.#pendingByType.get(type)?.payload.length ?? 0);
         if (reason === "restart") this.stats.sequenceRestarts++;
         else this.stats.sequenceGaps++;
         this.#pendingByType.delete(type);
@@ -1948,13 +2023,16 @@ export class FirstPartyPpcsSession {
         if (reason === "duplicate") this.stats.duplicateDatagrams++;
         else this.stats.staleDatagrams++;
       },
-      usesT8171AttachedMediaProfile(options.channel, options)
+      usesOriginalHomeBaseLive(options) || usesT8171AttachedMediaProfile(options.channel, options)
         && options.purpose !== "control" && options.purpose !== "passive" ? 2000 : 250,
+      usesOriginalHomeBaseLive(options),
     );
     const transmitStartup = (packet: Buffer): void => {
       if (!this.#closed && this.#remote) this.#socket.send(packet, this.#remote.port, this.#remote.host);
     };
-    this.#mediaStart = new PpcsMediaStart(transmitStartup);
+    this.#mediaStart = new PpcsMediaStart(transmitStartup, undefined,
+      usesOriginalHomeBaseLive(options) ? FIRST_VIDEO_FRAME_TIMEOUT_MILLISECONDS : undefined);
+    this.#pingReply = new PpcsMediaStart(transmitStartup);
     this.#gatewayInfoRequest = new PpcsMediaStart(transmitStartup);
     for (const [field, counter] of [
       ["mediaStartAcknowledged", "acknowledged"],
@@ -1970,12 +2048,14 @@ export class FirstPartyPpcsSession {
     ] as const) {
       Object.defineProperty(this.stats, field, { enumerable: true, get: () => this.#gatewayInfoRequest.stats[counter] });
     }
+    this.#originalHomeBase = usesOriginalHomeBaseLive(options);
     this.#videoAssembler = new PpcsAccessUnitAssembler((drop) => {
       this.stats.incompleteAccessUnits++;
       this.stats.incompleteAccessUnitBytes += drop.carriedBytes;
       this.#recordVideoResult("incomplete-access-unit-dropped");
     }, {
-      emitChunks: options.cameraModel === "T8200" && options.homeBaseAttached !== true && options.purpose !== "control" && options.purpose !== "passive",
+      // Original HomeBases send an Annex-B byte stream whose chunks need not be 64,000 bytes.
+      emitChunks: this.#originalHomeBase || options.cameraModel === "T8200" && options.homeBaseAttached !== true && options.purpose !== "control" && options.purpose !== "passive",
     });
 
     // Capture the session rather than the stats object's receiver. Failure
@@ -2051,11 +2131,10 @@ export class FirstPartyPpcsSession {
         this.#lookupTimer.unref?.();
       });
     });
-    this.#sessionDeadline = Date.now() + (this.#options.maxSeconds ?? 30) * 1_000;
-    this.#maximumDurationTimer = setTimeout(
-      () => this.close("max_duration"),
-      (this.#options.maxSeconds ?? 30) * 1_000,
-    );
+    const maximumLifetime = (this.#options.maxSeconds ?? 30) * 1_000;
+    this.#sessionDeadline = Date.now() + maximumLifetime;
+    this.#liveDeadline = performance.now() + maximumLifetime;
+    this.#maximumDurationTimer = setTimeout(() => this.close("max_duration"), maximumLifetime);
     if (this.#options.purpose !== "control" && this.#options.purpose !== "passive") {
       this.#firstFrameTimer = setTimeout(
         () => this.close("first_frame_timeout"),
@@ -2072,6 +2151,14 @@ export class FirstPartyPpcsSession {
         // The official app keeps this exact attached route alive with a
         // station-channel nudge while child-channel media continues flowing.
         this.#sendCommand(1139, voidPayload(255));
+      }
+      if (this.#originalHomeBase) {
+
+        // v4 never restarts this encoder in place. End a stalled source after the
+        // reassert and recovery windows that newer attached routes receive.
+        if (this.#lastDeliveredMediaFrameAt !== null
+          && Date.now() - this.#lastDeliveredMediaFrameAt >= ATTACHED_MEDIA_STALL_MILLISECONDS * 2) this.close("media_stall");
+        return;
       }
       if (this.#options.homeBaseAttached && this.#level2Key) {
 
@@ -2290,19 +2377,27 @@ export class FirstPartyPpcsSession {
       owner.parseStage = "invalid_schema";
       if (!isRecord(row) || !Array.isArray(row.params)) return;
       if (row.params.length > 65535) { oversize(); return; }
-      const types = new Set<number>(); let guardRows = 0; let guardMode: number | undefined;
+      const types = new Set<number>();
+      const modeRows = new Map<number, number | undefined>();
       for (const param of row.params) {
         if (!isRecord(param) || !Number.isSafeInteger(param.param_type)) continue;
         types.add(param.param_type as number);
-        if (param.param_type !== 1224) continue;
-        guardRows++;
+        const type = param.param_type as number;
+        if (type !== 1224 && type !== 1151) continue;
         const value = param.param_value;
         const parsed = typeof value === "number" ? value : typeof value === "string" && /^(?:[0-6]|47|63)$/.test(value) ? Number(value) : NaN;
-        if (!Object.is(parsed, -0) && [0,1,2,3,4,5,6,47,63].includes(parsed)) guardMode = parsed;
+
+        // A duplicate invalidates only its own observation, even if both values agree.
+        const valid = !modeRows.has(type) && !Object.is(parsed, -0) && [0,1,2,3,4,5,6,47,63].includes(parsed);
+        modeRows.set(type, valid ? parsed : undefined);
       }
+
+      // The app treats 1224 as the selected mode and 1151 as the mode in effect.
+      const guardMode = modeRows.get(1224), workingMode = modeRows.get(1151);
       owner.parseStage = "parsed";
       this.#finishAlarmRead("unavailable", { outcome: "decoded", parameterCount: types.size,
-        ...(guardRows === 1 && guardMode !== undefined ? { guardMode } : {}) });
+        ...(guardMode === undefined ? {} : { guardMode }),
+        ...(workingMode === undefined ? {} : { workingMode }) });
     } catch { return; }
   }
 
@@ -2467,6 +2562,72 @@ export class FirstPartyPpcsSession {
     try { onDispatch(); this.#sendCommand(frame.command, frame.payload); }
     catch (error) { void acknowledgement.catch(() => undefined); throw error; }
     await acknowledgement;
+  }
+
+  /** Only a current decoded HB3 viewer can lend its negotiated transport to a child control. */
+  hasHomeBaseViewerBinding(binding: Pick<PpcsCameraOptions, "stationSerial" | "p2pDid" | "appConnection" | "channel" | "accountId">): boolean {
+    return this.#homeBaseViewerReady() && this.#matchesViewerBinding(binding);
+  }
+
+  #homeBaseViewerReady(): boolean {
+    if (this.#closed || !this.#remote || this.#options.homeBaseAttached !== true || (this.#options.purpose ?? "media") !== "media") return false;
+    if (this.#options.stationModel !== "T8030" || this.#options.stationDeviceType !== 18) return false;
+    return this.#level2Key !== null && this.stats.videoOutputFrames > 0;
+  }
+
+  #matchesViewerBinding(binding: Pick<PpcsCameraOptions, "stationSerial" | "p2pDid" | "appConnection" | "channel" | "accountId">): boolean {
+    return this.#options.stationSerial === binding.stationSerial && this.#options.p2pDid === binding.p2pDid
+      && this.#options.appConnection === binding.appConnection && this.#options.channel === binding.channel
+      && this.#options.accountId === binding.accountId;
+  }
+
+  /** A ready viewer can address siblings; an isolated control session can address only its own channel. */
+  #canRoutePanTiltTo(targetChannel: number): boolean {
+    if (!Number.isInteger(targetChannel) || targetChannel < 0 || targetChannel > 254) return false;
+    if (this.#homeBaseViewerReady()) return true;
+    if (this.#options.purpose !== "control" || targetChannel !== this.#options.channel) return false;
+    return true;
+  }
+
+  #hasConflictingPanTiltOperation(): boolean {
+    return !!(this.#panTiltController || this.#pendingControl || this.#pendingControlQuery || this.#pending2cLightState || this.#alarmRead);
+  }
+
+  /** Own one registered controller without replacing a borrowed viewer or its media channel. */
+  async movePanTilt(direction: PanTiltDirection, current: () => void,
+    createController: (transport: PpcsControlTransport) => PanTiltController, targetChannel = this.#options.channel): Promise<void> {
+    if (this.#closed || !this.#remote || !this.#canRoutePanTiltTo(targetChannel)
+      || this.#hasConflictingPanTiltOperation() || this.#unconfirmedPanTiltChannels.has(targetChannel)) {
+      throw new Error("Pan control unavailable");
+    }
+    let dispatched = false;
+    const controller = createController({
+      isConnected: () => !this.#closed && this.#remote !== null,
+      decodeResult: (header, payload, command, channel) => {
+        if (header.length !== 16 || channel !== targetChannel) return null;
+        return decodeModelControlTrialAcknowledgement(header, payload, command, channel,
+          commandKey(this.#options.stationSerial, this.#options.p2pDid), this.#level2Key);
+      },
+      sendJson: async (command, value, channel, check) => {
+        await this.#waitForLevel2Key();
+        check();
+        if (this.#closed || this.#panTiltController !== controller || channel !== targetChannel) throw new Error("Pan control session retired");
+        const sequence = this.#level2Seq++;
+        const payload = this.#options.homeBaseAttached
+          ? rawPayload(encryptLevel2(Buffer.from(value), this.#level2Key!, sequence), channel, 8, [8, 0], 0)
+          : buildStandaloneJsonControlPayload(value, channel, commandKey(this.#options.stationSerial, this.#options.p2pDid));
+        this.#sendCommand(command, payload);
+        dispatched = true;
+      },
+    });
+    this.#panTiltController = controller;
+    try { await controller.movePanTilt(direction, current); }
+    catch (error) {
+      // The receipt has no movement ID. A late result must not complete a later move on this connection.
+      if (dispatched && error instanceof PanTiltAcknowledgementTimeout) this.#unconfirmedPanTiltChannels.add(targetChannel);
+      throw error;
+    }
+    finally { controller.close(); if (this.#panTiltController === controller) this.#panTiltController = null; }
   }
 
   /** Return the last observed manual-light receipt window, including after session retirement. */
@@ -3283,12 +3444,16 @@ export class FirstPartyPpcsSession {
   close(reason: PpcsStreamCloseReason = "client_stop"): void {
     if (this.#closed) return;
     this.#mediaStart.close();
+    this.#pingReply.close();
+    if (this.#originalLookupTimer) clearTimeout(this.#originalLookupTimer);
+    if (this.#originalRetryTimer) clearTimeout(this.#originalRetryTimer);
     this.#gatewayInfoRequest.close();
     this.#attachedQuality.close();
     this.#speaker?.close();
     this.#continuous?.close();
     this.#c31IndexBody = undefined;
     this.#closed = true;
+    this.#panTiltController?.close();
     this.#level2Failure = null;
     this.#lookupCancel?.();
     this.#lookupCancel = null;
@@ -3329,10 +3494,12 @@ export class FirstPartyPpcsSession {
     this.#videoAssembler.reset();
     this.#closedSequenceChannels = this.#datagramOrder.diagnostics();
     this.#datagramOrder.close();
+    this.#receiveTimeline.close();
     this.#pendingByType.clear();
     this.#updatePendingBytes();
     if (this.#options.purpose !== "control" && this.#options.purpose !== "passive" && this.#options.homeBaseAttached) {
-      this.#stopAttachedMedia();
+      if (this.#originalHomeBase) this.#stopOriginalHomeBaseMedia();
+      else this.#stopAttachedMedia();
     }
     if (this.#t8420ClearSent && !this.#level2Key) {
 
@@ -3348,6 +3515,7 @@ export class FirstPartyPpcsSession {
         if (finished) return;
         finished = true;
         if (deadline) clearTimeout(deadline);
+        for (const repeat of this.#originalStopRepeats) clearTimeout(repeat);
         try {
           if (this.#lookupSockets) this.#lookupSockets.close();
           else this.#socket.close();
@@ -3361,10 +3529,17 @@ export class FirstPartyPpcsSession {
 
       // dgram.close discards queued sends. Completing the final END send also
       // drains the preceding stop command, without claiming a peer acknowledgement.
+      const remote = this.#remote;
+      const sendEnd = (): void => {
+        try { this.#socket.send(Buffer.concat([REQ.end, u16(0)]), remote.port, remote.host, finish); }
+        catch { finish(); }
+      };
       deadline = setTimeout(finish, 500);
       deadline.unref?.();
-      try { this.#socket.send(Buffer.concat([REQ.end, u16(0)]), this.#remote.port, this.#remote.host, finish); }
-      catch { finish(); }
+
+      // An original HomeBase's repeated stop needs a short drain before its peer is ended.
+      if (this.#originalStopRepeats.length > 0) setTimeout(sendEnd, ORIGINAL_HOMEBASE_STOP_DRAIN_MILLISECONDS);
+      else sendEnd();
     });
     this.output.end();
     this.audioOutput.end();
@@ -3455,7 +3630,7 @@ export class FirstPartyPpcsSession {
       // The selected peer also probes our side of the connection. Answer only
       // its observed empty heartbeat, without resetting media or its deadlines.
       if (this.#remote?.host === info.address && this.#remote.port === info.port
-        && message.length === 4 && message.readUInt16BE(2) === 0) {
+        && (this.#originalHomeBase || message.length === 4 && message.readUInt16BE(2) === 0)) {
         this.#send(REQ.pong, Buffer.alloc(0), this.#remote);
       }
       return false;
@@ -3469,6 +3644,7 @@ export class FirstPartyPpcsSession {
         for (let index = 0; index < count; index++) {
           const sequence = message.readUInt16BE(8 + index * 2);
           this.#mediaStart.acknowledge(sequence);
+          this.#pingReply.acknowledge(sequence);
           this.#gatewayInfoRequest.acknowledge(sequence);
           this.#pendingControlQuery?.trace?.acknowledge(sequence);
           this.#lockStatus?.trace.acknowledge(sequence);
@@ -3485,12 +3661,20 @@ export class FirstPartyPpcsSession {
       return false;
     }
     if (has(message, RESP.data) && this.#remote) {
+
+      // This opt-in trial answers account-bound device requests. Only the
+      // selected peer may contribute frames to that request's reassembly.
+      if ((this.#originalHomeBase
+        || this.#options.experimentalT8420Live === true && this.#options.cameraModel === "T8420")
+        && (info.address !== this.#remote.host || info.port !== this.#remote.port)) return false;
       this.stats.dataDatagrams++;
       if (!this.stats.firstDataHex) this.stats.firstDataHex = message.subarray(0, Math.min(message.length, 48)).toString("hex");
       const type = message.subarray(4, 6); const seq = message.readUInt16BE(6);
       if (!this.stats.types.includes(type[1] ?? -1)) this.stats.types.push(type[1] ?? -1);
       this.#send(REQ.ack, Buffer.concat([type, u16(1), u16(seq)]), this.#remote);
       const dataType = type[1] ?? 0;
+      this.#receiveTimeline.record("arrival", dataType, message.length - 8, { sequence: seq,
+        samePeer: info.address === this.#remote.host && info.port === this.#remote.port });
       if (type.equals(DATA.video) || type.equals(DATA.data) || dataType === 2 ||
         (dataType === 3 && this.#recordings?.downloading)) this.#datagramOrder.push(message.subarray(8), seq, dataType);
     }
@@ -3556,6 +3740,7 @@ export class FirstPartyPpcsSession {
       const offset = ppcsCommandMagicOffset(body);
       if (offset > 0 && !resynced) {
         this.stats.parserResyncs++;
+        this.#receiveTimeline.record("resync", type, offset);
         resynced = true;
         body = body.subarray(offset);
         continue;
@@ -3565,6 +3750,7 @@ export class FirstPartyPpcsSession {
       else {
         this.stats.parserBlocked = true;
         this.stats.parserResyncs++;
+        this.#receiveTimeline.record("resync", type, body.length);
       }
       break;
     }
@@ -3590,21 +3776,45 @@ export class FirstPartyPpcsSession {
     const frameChannel = ppcsFrameChannel(header);
     const signCode = header[13] ?? 0;
     this.stats.frameHeaders++;
+    this.#receiveTimeline.record("frame", type, size, { command });
     const shape = `${command}:${signCode}:${size}:${type}`;
     if (!this.stats.frameShapes.includes(shape) && this.stats.frameShapes.length < 20) {
       this.stats.frameShapes.push(shape);
     }
 
-    // The pinned app's P2PErrorCode defines -117 as POWER_LOW. This exact
-    // attached doorbell reply has a four-byte result and 128 zero padding bytes.
-    // Retain only that fact, without changing startup or retry decisions.
+    if (this.#panTiltController?.handleFrame(header, payload, type)) return;
+    if (this.#originalHomeBase && this.#handleOriginalHomeBaseFrame(header, payload, type)) return;
+
+    // The original standalone T8420 asks for this account-bound response during
+    // setup. Keep it inside the existing opt-in route and the observed channel
+    // zero clear CONTROL shape. It starts no media and changes no deadline.
+    if (command === 1152 && type === 2 && size === 8 && payload.length === 8
+      && header.subarray(10).equals(Buffer.from([1, 0, 0, 0, 0, 0]))
+      && payload.every(value => value === 0)
+      && t8420ClearLiveRoute({ enabled: this.#options.experimentalT8420Live, model: this.#options.cameraModel,
+        deviceType: this.#options.cameraDeviceType, stationModel: this.#options.stationModel,
+        channel: this.#options.channel, attached: this.#options.homeBaseAttached,
+        purpose: this.#options.purpose, accountId: this.#options.accountId })
+      && /^[\x21-\x7e]{1,128}$/.test(this.#options.accountId!)) {
+      const reply = Buffer.alloc(136);
+      reply.write(this.#options.accountId!, 8, 128, "ascii");
+      this.#sendCommand(1152, rawPayload(reply, 0, 0, [1, 0], 0));
+    }
+
+    // The exact HB3 doorbell returns a four-byte result with 128 zero padding
+    // bytes. Preserve its first scalar as evidence, including the observed -108
+    // wait timeout. This does not authorize another start or change acceptance.
     if (usesT8210DirectMediaStop(this.#options.channel, this.#options)
       && this.#options.purpose !== "control" && this.#options.purpose !== "passive"
       && this.stats.mediaStartAttempts === 1 && this.stats.mediaStopAttempts === 0
       && this.stats.videoFrames === 0 && command === 1350 && frameChannel === this.#options.channel
       && signCode === 0 && header[14] === 1 && header[15] === 0 && payload.length === 132
-      && payload.readInt32LE(0) === -117 && payload.subarray(4).every(value => value === 0)) {
-      this.stats.mediaStartLowPower = 1;
+      && payload.subarray(4).every(value => value === 0)) {
+      const result = payload.readInt32LE(0);
+      if (result === -117) this.stats.mediaStartLowPower = 1;
+      if (this.#options.stationDeviceType === 18 && this.stats.mediaStartResult === null) {
+        this.stats.mediaStartResult = result;
+      }
     }
 
     // The reported T8442 failure carries this clear, zero-padded result shape.
@@ -3847,7 +4057,7 @@ export class FirstPartyPpcsSession {
     }
     let decoded: DecodedPpcsVideoFrame | undefined;
     const units = this.#videoAssembler.push(frame, (payload) => {
-      decoded = this.#videoDecoder.decode(payload, signCode);
+      decoded = this.#videoDecoder.decode(payload, signCode, this.#originalHomeBase);
       return decoded?.data;
     });
     if (!decoded?.data.length) {
@@ -3857,6 +4067,15 @@ export class FirstPartyPpcsSession {
     }
     let wrote = false;
     for (const unit of units) {
+      if (this.#originalHomeBase && !this.#originalVideoBegun) {
+
+        // Joining mid-NAL must not select length-prefixed framing for the whole session.
+        if (!beginsWithAnnexB(unit.data)) {
+          this.#recordVideoResult("awaiting-start-code");
+          continue;
+        }
+        this.#originalVideoBegun = true;
+      }
       const declaredCodec = ppcsVideoCodec(unit.streamType);
       const normalized = this.#videoNormalizer.push(unit.data, declaredCodec ?? undefined);
       this.stats.videoCodec = this.#videoNormalizer.codec;
@@ -4291,6 +4510,134 @@ export class FirstPartyPpcsSession {
     }
   }
 
+  /**
+   * Consume setup, ping and start-result frames that differ on an original HomeBase.
+   * Media and notifications return false so the ordinary handlers retain ownership.
+   */
+  #handleOriginalHomeBaseFrame(header: Buffer, payload: Buffer, type: number): boolean {
+    const command = header.readUInt16LE(4);
+    const signCode = header[13] ?? 0;
+    if (command === 1100) {
+
+      // Only CONTROL carries gateway info. A DATA frame with this command is a result.
+      // Sign zero is clear, and sign one uses the derived level-one key.
+      if (type !== 2 || signCode > 1 || payload.length < 4 || signCode === 1 && payload.length % 16 !== 0) return true;
+      this.#gatewayInfoRequest.close();
+      this.stats.gatewayInfo++;
+      if (!this.#originalNegotiating) {
+        this.#originalNegotiating = true;
+        this.stats.originalHomeBaseGatewaySign = signCode;
+        this.#startOriginalHomeBaseMedia(Buffer.from(payload), signCode).catch(() => {
+
+          // Malformed inventory or key facts must fail this camera, not the gateway process.
+          this.stats.level2Error = "Original HomeBase live start could not be built";
+          this.close("start_failed");
+        });
+      }
+      return true;
+    }
+    if (command === 1152 && type === 2) {
+      const now = Date.now();
+
+      // One tracked echo per second repairs loss without amplifying repeated or forged pings.
+      if (this.#remote && !this.#pingReply.pending && now - this.#lastPingReplyAt >= 1000) {
+        this.#lastPingReplyAt = now;
+        const sequence = this.#seq++ & 0xffff;
+        const body = Buffer.concat([DATA.data, u16(sequence), MAGIC, u16le(1152), voidPayload(header[12] ?? 255)]);
+        this.#pingReply.start(sequence, Buffer.concat([REQ.data, u16(body.length), body]));
+      }
+      return true;
+    }
+    const start = this.#originalStart;
+    const seal = this.#originalSeal;
+    if (!start || !seal || type !== 0 || header[14] !== 1 || command !== start.command) return false;
+    if (header[12] !== this.#options.channel || start.settled) return true;
+    const result = decodeOriginalHomeBaseResult(payload, signCode, seal);
+    if (result === null) return true;
+    this.stats.mediaStartResult = result;
+
+    // An application result supersedes datagram retry tracking. A terminal
+    // result also retires a previously queued busy retry before video arrives.
+    this.#mediaStart.mediaReceived();
+    if (result !== ORIGINAL_HOMEBASE_BUSY) {
+      start.settled = true;
+      if (this.#originalRetryTimer) clearTimeout(this.#originalRetryTimer);
+      this.#originalRetryTimer = null;
+    }
+
+    // v4 repeats this one explicit busy result with a fresh sequence. Spacing the bounded
+    // attempts gives another camera's stream time to stop.
+    if (result === ORIGINAL_HOMEBASE_BUSY && !this.#originalRetryTimer
+      && start.retries < ORIGINAL_HOMEBASE_START_RETRIES && this.stats.videoFrames === 0) {
+      this.#originalRetryTimer = setTimeout(() => {
+        this.#originalRetryTimer = null;
+        if (this.#closed || start.settled || this.stats.videoFrames > 0) return;
+        start.retries++;
+        this.stats.mediaStartAttempts++;
+        this.#sendCommand(start.command, start.payload, true);
+      }, ORIGINAL_HOMEBASE_RETRY_MILLISECONDS);
+    }
+    return true;
+  }
+
+  /** Select the older command key, then send one firmware-selected media start. */
+  async #startOriginalHomeBaseMedia(payload: Buffer, signCode: number): Promise<void> {
+    const derived = commandKey(this.#options.stationSerial, this.#options.p2pDid);
+    let info = payload;
+    if (signCode === 1) {
+      try {
+        info = decryptEcb(payload, derived);
+      } catch {
+        this.stats.level2Error = "Original HomeBase gateway information could not be decoded";
+        return;
+      }
+    }
+    const cipherId = info.readUInt16LE(0);
+    this.stats.cipherId = cipherId;
+    const resolveKeys = this.#options.resolveOriginalHomeBaseKeys;
+    const keys = resolveKeys ? await new Promise<readonly string[] | null>((resolve) => {
+      this.#originalLookupTimer = setTimeout(() => resolve(null), ORIGINAL_HOMEBASE_LOOKUP_MILLISECONDS);
+
+      // Lookup failure is recoverable here because the derived key needs no cloud request.
+      void resolveKeys(cipherId).then(resolve, () => resolve(null));
+    }) : null;
+    if (this.#originalLookupTimer) clearTimeout(this.#originalLookupTimer);
+    if (this.#closed) return;
+    const seal = selectOriginalHomeBaseSeal(info, keys, derived);
+    const command = originalHomeBaseStartCommand(this.#options.stationFirmware);
+    const body = buildOriginalHomeBaseStart(command, this.#options.channel, this.#options.accountId ?? "",
+      publicModulus(this.#rsa.publicKey), seal);
+    this.#originalSeal = seal;
+    this.#originalStart = { command, payload: body, retries: 0, settled: false };
+    this.stats.originalHomeBaseKey = seal.reason;
+    this.stats.mediaStartAttempts++;
+    this.stats.mediaStartProtocols.push(command === 1003 ? "original-1003-clear"
+      : seal.signCode === 2 ? "original-1350-rsa" : seal.signCode === 1 ? "original-1350-level1" : "original-1350-clear");
+    this.#sendCommand(command, body, true);
+  }
+
+  /** Stop only a channel this original-HomeBase session started. */
+  #stopOriginalHomeBaseMedia(): void {
+    this.#mediaStart.stop();
+    const seal = this.#originalSeal;
+    if (!this.#remote || !seal) return;
+    this.stats.mediaStopAttempts++;
+    this.stats.mediaStopProtocol = seal.signCode === 2 ? "rsa-direct" : seal.signCode === 1 ? "level1-direct" : "clear-direct";
+    const body = buildOriginalHomeBaseStop(this.#options.channel, seal);
+    const packet = Buffer.concat([DATA.data, u16(this.#seq++ & 0xffff), MAGIC, u16le(1004), body]);
+    const remote = this.#remote;
+    const transmit = (): void => {
+      try {
+        this.#send(REQ.data, packet, remote);
+      } catch {
+
+        // A failed stop must not interrupt socket, timer and output cleanup.
+      }
+    };
+    transmit();
+    this.#originalStopRepeats = [100, 200].map((milliseconds) => setTimeout(transmit, milliseconds));
+  }
+
   /** Start an attached channel, or restart it after output has genuinely stalled. */
   #startAttachedMedia(): void {
     if (!this.#remote || !this.#level2Key) return;
@@ -4445,7 +4792,7 @@ export class FirstPartyPpcsSession {
   #sendCommand(command: number, payload: Buffer, mediaStart = false): void {
     if (this.#alarmRead && (command !== 1103 || !this.#alarmRead.dispatched)) throw new Error("Alarm state read owns this session");
     if (!this.#remote) return;
-    const header = Buffer.concat([DATA.data, u16(this.#seq++), MAGIC, u16le(command)]);
+    const header = Buffer.concat([DATA.data, u16(this.#seq++ & 0xffff), MAGIC, u16le(command)]);
     if (mediaStart) this.#sendMediaStart(Buffer.concat([header, payload]));
     else this.#send(REQ.data, Buffer.concat([header, payload]), this.#remote);
   }

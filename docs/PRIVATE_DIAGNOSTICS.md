@@ -7,6 +7,30 @@ automatically, and capturing diagnostics doesn't change your camera settings.
 You'll need app and integration v0.1.131 or newer. Follow the short request in
 your GitHub issue for which device to choose and what to try.
 
+
+## Inspect one device and test live views
+
+Open **Diagnostics**, load devices, choose one and expand **Device decisions and view tests**.
+**Inspect selected device** reads the gateway’s cached inventory. The report lists the
+EMS catalogue match, sensor descriptors when reported, and the gateway’s current
+capability decisions. The Android lookup covers all 206 exact model codes in the
+19 November 2026 reference snapshot, including devices outside the EMS catalogue.
+The downloaded JSON lists each matched model’s declared properties, actions and
+events by name, plus operations identified in its indexed handler. Only static
+names are included. A model may declare an action whose handler is unresolved.
+Every model declaring the exact live-start action in this snapshot has a traced
+Android handler. Live-start predictions also require a traced request rule and
+the local inputs for that rule. For an E330 attached to HomeBase 3, the report
+uses the parent station’s firmware when its inventory row is available.
+An unresolved entry means the gateway has insufficient evidence for that decision.
+A model binding alone cannot confirm a particular camera’s firmware, account
+access or delivered video.
+
+For a camera, select an available view and choose **Test selected view**. The default
+test requests a three-second clip. Play it locally to check the picture. Other listed
+lens routes check for incoming data only. **Download device report** exports the
+selected device’s diagnostic facts and test results. The preview stays out of the file.
+
 ## Your privacy
 
 The bundle's technical data excludes Eufy account details, email addresses,
@@ -49,6 +73,13 @@ This is the gateway app's page, rather than the integration's **Download
 diagnostics** menu under **Settings > Devices & services**. That menu downloads
 an information-only report and doesn't open the capture tool.
 
+In that report, a camera with a catalogue event profile can include an
+`eventProfile` decision. `matched` means the gateway selected that profile's
+event entities. `route_mismatch` means the current connection falls outside
+the profile. `route_unresolved` means the gateway could not establish the
+connection from inventory. A match describes entity selection. Actual event
+delivery is recorded separately.
+
 If you run the gateway separately and already have its API token, enter it and
 click **Load devices**. This is the gateway's token, not your Eufy password. Keep
 it private and don't send it with your capture.
@@ -87,10 +118,25 @@ After Python is available, copy and run this block once:
 
 ```sh
 mkdir -p /config/eufy-diagnostics-tools
-curl -fL https://raw.githubusercontent.com/mscodemonkey/eufy-mega-security/v0.1.274/eufy_event_gateway/scripts/diagnostic-bundle.py -o /config/eufy-diagnostics-tools/diagnostic-bundle.py
-curl -fL https://raw.githubusercontent.com/mscodemonkey/eufy-mega-security/v0.1.274/eufy_event_gateway/scripts/export-event-image-capture.py -o /config/eufy-diagnostics-tools/export-event-image-capture.py
+curl -fL https://raw.githubusercontent.com/mscodemonkey/eufy-mega-security/v0.1.282/eufy_event_gateway/scripts/diagnostic-bundle.py -o /config/eufy-diagnostics-tools/diagnostic-bundle.py
+curl -fL https://raw.githubusercontent.com/mscodemonkey/eufy-mega-security/v0.1.282/eufy_event_gateway/scripts/export-event-image-capture.py -o /config/eufy-diagnostics-tools/export-event-image-capture.py
 python3 /config/eufy-diagnostics-tools/diagnostic-bundle.py list
 ```
+
+### Inspect one device from the terminal
+
+The `device-view` command uses the saved connection and accepts the current
+index printed by `list`. App v0.1.282 or newer supplies the device report.
+
+```sh
+python3 /config/eufy-diagnostics-tools/diagnostic-bundle.py device-view --target-index 1 --output /config/eufy-device-report.json
+```
+
+To try the default view once, add
+`--clip /config/eufy-preview.mp4 --consent-private-media` to that command. Use
+new filenames on later invocations. Open the saved MP4 privately and send only
+the JSON report and whether the clip played. The report records a failed
+preview even when there is no MP4 to open.
 
 For a normal capture, run:
 
@@ -234,6 +280,9 @@ At most three metadata reads are scheduled around 10 seconds, one minute and nin
 minutes after the event. Time spent reading does not move the later deadlines.
 Active views and recording reservations are left alone.
 
+Name recovery uses the original recording's face crops and person crops with an
+explicit familiar-person link in the HomeBase roster.
+
 The provider's `push_received`, `homebase_name_recovered` and
 `homebase_name_recovery_unavailable` lines include `visit_ref`. Match it within
 the same gateway run to identify which notification a delayed result belongs to.
@@ -321,6 +370,26 @@ through EMS, and the exact thumbnail read has been exercised on local hardware.
 Automatic recovery on a fresh naturally failing notification still needs that
 separate confirmation. This option does not add HomeBase 2 or doorbell support.
 
+## S340 missing quality selector
+
+For an S340 (T8170, type 48) attached to HomeBase 3, select the camera in the
+gateway Diagnostics page and open **Read-only state check**. Leave **Separate
+parameter API** selected, consent to the read and choose **Run once**.
+
+Home Assistant app installs keep the gateway token private. If the page asks
+for a token, use the [Home Assistant terminal method](REPORTED_PARAMETER_CHECK.md#home-assistant-terminal-method)
+instead. Download both helpers from the installed release, list devices, then
+run `state-check --target-index INDEX --consent-read` with one S340's current
+index. The helper uses the saved integration connection without printing its
+token. Do not extract or share the token.
+
+This checks whether a second Eufy data source supplies the missing view-mode
+candidate. It does not change the lens layout or quality, and it does not enable
+controls. Share only the `reported_parameter_check model=T8170` log line.
+A `valid` candidate is cached data, not confirmation of the active lens or the
+actual picture resolution. If Eufy refuses the read, keep the same account and
+settings rather than repeating it.
+
 ## Read-only parameter check refusals
 
 `owner_binding_unavailable` means EMS could not establish the device and parent
@@ -336,6 +405,13 @@ same screen message for both outcomes, so that message alone cannot identify
 where an old check stopped. Neither outcome establishes polling availability.
 
 ## Slow motion-detection controls
+
+The timing line includes fixed counts for a missing camera row, missing setting,
+different reported value, changed binding or a value that could not be reconciled.
+These counts explain failed confirmation without printing account details or the
+requested setting. They do not establish why Eufy's response differs or make an
+unconfirmed change successful.
+
 
 The gateway logs one `camera_motion_control_timings` line after each ordinary
 legacy motion-detection operation finishes, including failed operations. This
@@ -388,3 +464,31 @@ Integration playback diagnostics include `hls_activity` with installation status
 request count, quiet seconds and expiry state. These counters contain no tokens,
 URLs or viewer identities and do not count people watching. Local/synthetic
 validation does not establish the reporter's physical HomeBase handoff.
+
+The retained `wait_timeline` belongs to one HLS output. It includes its UTC
+installation time and up to 64 completed segment or part waits, with fixed
+outcomes and existing HA worker counters sampled before and after each wait.
+An increased worker-error counter places an error within that wait, but does
+not establish that it caused the wait. These observations do not measure HTTP
+response completion, network delivery or when the browser displays video.
+They require no new recording, camera setting or arranged timing series.
+
+## S330 video receive timeline
+
+For standalone 4G LTE Cam S330 T86P2, type 111, the existing private capture
+also retains a short structural timeline of received packets, ordered delivery,
+framing recovery and complete frames. It contains sequence numbers and lengths,
+not packet contents, peer addresses, account details or keys. The view's source
+is numbered separately within each capture.
+
+The timeline keeps only its latest 256 observations between samples. Omitted
+observations are marked explicitly in the bundle and cannot establish that no
+traffic arrived. Each exported observation counts against the normal capture
+record limit. This observation does not change reception, retries, decoding,
+settings or recording quality, and does not itself repair corrupted video.
+
+If asked to collect this evidence, select the affected S330 and use the existing
+30-second private capture with media while opening one ordinary view. Keep the
+same account, connection and camera settings. Send the file privately using the
+usual instructions. No raw packet capture, key or extra camera operation is
+needed.
