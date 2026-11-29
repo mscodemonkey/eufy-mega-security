@@ -174,6 +174,7 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
     const deviceType = integer(value.device_type);
     const parentSn = safeValue(value.parent_sn, 128) ?? "";
     const stationSn = safeValue(value.station_sn, 128) ?? "";
+
     // Prefer any explicit non-self parent first, regardless of field order:
     // a self parent_sn must not shadow an explicit station_sn.
     let parentSerial = parentSn !== serial && parentSn.length > 0
@@ -181,6 +182,7 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
       : stationSn !== serial && stationSn.length > 0
         ? stationSn
         : parentSn !== "" ? parentSn : stationSn;
+
     // Some T8420X inventories report a self-parented camera even when it is
     // physically attached to a HomeBase 3. The station serial is then carried
     // in the params array as param_type 40008. Use it only for T8420X rows

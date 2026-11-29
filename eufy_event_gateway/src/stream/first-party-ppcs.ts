@@ -285,7 +285,6 @@ function usesT8210StationHeartbeatProfile(route: AttachedMediaControlRoute): boo
     && route.cameraDeviceType === 7 && route.stationModel === "T8030";
 }
 
-/** Limit the independently authenticated direct stop to its observed child route. */
 /**
  * A T8420X behind HomeBase 3 uses the app's attached `single_no_ext` live open:
  * a 1700 sub-command 1000 body without extValue, sent on the station's session
@@ -297,6 +296,7 @@ export function usesT8420XAttachedMediaProfile(route: { readonly cameraModel?: s
     && route.stationModel === "T8030" && route.stationDeviceType === 18;
 }
 
+/** Limit the independently authenticated direct stop to its observed child route. */
 function usesT8210DirectMediaStop(channel: number, route: AttachedMediaControlRoute): boolean {
   return channel === 4 && usesT8210StationHeartbeatProfile(route);
 }
@@ -755,13 +755,6 @@ export class PpcsVideoFrameDecoder {
 }
 
 /**
- * Serialize a standalone live request before the session applies encryption.
- *
- * The standalone T8423 startup contract omits the optional extension value.
- * Other models retain the existing extension until their own contract is
- * established. Attached-camera lifecycle commands use a separate builder.
- */
-/**
  * The T8420X hardware variant's app handler opens live with sub-command 1000
  * and no extValue field: an exact recipe match of the eufy app's
  * `openLiveStream1700` single open, verified against the app build's handler
@@ -777,6 +770,13 @@ export function buildT8420XLiveStartValue(channel: number, accountId: string, pu
   } });
 }
 
+/**
+ * Serialize a standalone live request before the session applies encryption.
+ *
+ * The standalone T8423 startup contract omits the optional extension value.
+ * Other models retain the existing extension until their own contract is
+ * established. Attached-camera lifecycle commands use a separate builder.
+ */
 export function buildStandaloneLiveStartValue(
   model: string, channel: number, accountId: string, publicKey: string, timestamp: number,
 ): string {
@@ -2079,6 +2079,7 @@ export class FirstPartyPpcsSession {
       this.stats.incompleteAccessUnitBytes += drop.carriedBytes;
       this.#recordVideoResult("incomplete-access-unit-dropped");
     }, {
+
       // Original HomeBases send an Annex-B byte stream whose chunks need not be 64,000 bytes.
       emitChunks: this.#originalHomeBase || options.cameraModel === "T8200" && options.homeBaseAttached !== true && options.purpose !== "control" && options.purpose !== "passive",
     });
@@ -4647,6 +4648,7 @@ export class FirstPartyPpcsSession {
       return;
     }
     if (usesT8420XAttachedMediaProfile(this.#options)) {
+
       // The app's T8420X HomeBase stop is a bare 1004 frame whose body is the
       // camera's channel (u32le), level-two encrypted.
       const value = Buffer.alloc(4);
@@ -4666,6 +4668,7 @@ export class FirstPartyPpcsSession {
     if (!this.#remote || !this.#level2Key) return;
     if (command === 1003) {
       if (usesT8420XAttachedMediaProfile(this.#options)) {
+
         // The app opens a T8420X behind a HomeBase with the standalone 1700
         // sub-command 1000 body (no extValue) on the station's session.
         const value = buildT8420XLiveStartValue(this.#options.channel, this.#options.accountId ?? "", publicModulus(this.#rsa.publicKey));

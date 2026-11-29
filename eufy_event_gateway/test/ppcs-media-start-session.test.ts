@@ -1138,10 +1138,12 @@ test("a T8420X behind HomeBase 3 opens with the 1700 single_no_ext body", async 
     await f.negotiate();
     const start = f.sent.find(packet => packet.length >= 24 && packet.readUInt16LE(12) === 1700);
     assert.ok(start, "T8420X attached route must send a 1700 media start");
+
     // Level-two frame type 8, child channel 3, non-zero stream id.
     assert.deepEqual([...start!.subarray(18, 23)], [8, 0, 3, 8, 11]);
     assert.ok(f.session.stats.mediaStartProtocols.includes("level2-1700-single-no-ext"));
     assert.equal(f.session.stats.mediaStartAttempts, 1);
+
     // No 1350 start (the default attached path) must be sent.
     assert.ok(!f.sent.some(packet => packet.length >= 24 && packet.readUInt16LE(12) === 1350));
   } finally { f.session.close(); }
@@ -1156,10 +1158,12 @@ test("a T8420X behind HomeBase 3 closes with one bare channel stop and nothing a
       && packet.readUInt16LE(12) === 1004);
     assert.equal(stops.length, 1);
     const stop = stops[0]!;
+
     // Level-two frame type 8, the camera's channel, no result flag.
     assert.equal(stop[20], 3);
     assert.equal(stop[21], 8);
     assert.equal(stop[22], 0);
+
     // Decrypt the bare body: exactly the selected channel as u32le.
     const body = stop.subarray(24);
     assert.equal(body.length, 36);
