@@ -321,12 +321,6 @@ export function widenNvrReceiveBuffers(peer: RTCPeerConnection): void {
 }
 
 /**
- * Owns socket, peer, channels, timers, fragment buffers and pending requests.
- * One instance may start once and close repeatedly. Close settles pending work,
- * attempts stop once if needed, and releases resources before its owner releases
- * the lease. All externally visible errors have fixed diagnostic stages.
- */
-/**
  * True when a stitched source names a camera for each of its cells, in order,
  * starting with the session's own camera, and asks for nothing but video; and
  * when any other source names no cells.
@@ -345,6 +339,12 @@ function nvrMatchCameras(inventory: Record<string, unknown>, options: Pick<NvrRt
   for (const cell of options.cells ?? []) nvrMatchCamera(inventory, cell.camera, cell.channel, cell.cameraType);
 }
 
+/**
+ * Owns socket, peer, channels, timers, fragment buffers and pending requests.
+ * One instance may start once and close repeatedly. Close settles pending work,
+ * attempts stop once if needed, and releases resources before its owner releases
+ * the lease. All externally visible errors have fixed diagnostic stages.
+ */
 export class NvrRtcSession {
   #startInvoked = false;
   #timingsEmitted = false;
