@@ -85,6 +85,81 @@ test("retains only the device's own reported firmware and hardware metadata", ()
   assert.equal(devices[1]?.hardwareVersion, null);
 });
 
+test("recovers a HomeBase parent from param 40008 with either inventory type representation", () => {
+  for (const stationType of [18, "18"]) {
+    const station = "synthetic-station-a";
+    const camera = "synthetic-camera-a";
+    const devices = parseMegaInventory({ devices: [
+      { device_sn: camera, device_model: "T8420X", device_type: 3, parent_sn: camera,
+        device_channel: 0, params: [{ param_type: 40008, param_value: station }] },
+      { device_sn: station, device_model: "T8030", device_type: stationType },
+    ] });
+    const row = devices.find(device => device.serial === camera)!;
+    assert.equal(row.parentSerial, station);
+    assert.equal(row.channel, 0);
+  }
+});
+
+test("an explicit station_sn wins over a self parent_sn and a conflicting param 40008", () => {
+  const devices = parseMegaInventory({ devices: [
+    { device_sn: "synthetic-camera-b", device_model: "T8420X", device_type: 3,
+      parent_sn: "synthetic-camera-b", station_sn: "synthetic-station-b",
+      params: [{ param_type: 40008, param_value: "synthetic-station-c" }] },
+  ] });
+  assert.equal(devices[0]?.parentSerial, "synthetic-station-b");
+});
+
+test("param 40008 never overrides an explicit non-self parent", () => {
+  const devices = parseMegaInventory({ devices: [
+    { device_sn: "camera", device_model: "T8420X", device_type: 3, parent_sn: "explicit-station",
+      params: [{ param_type: 40008, param_value: "other-station" }] },
+  ] });
+  assert.equal(devices[0]?.parentSerial, "explicit-station");
+});
+
+test("param 40008 is ignored when its value is the camera's own serial", () => {
+  const devices = parseMegaInventory({ devices: [
+    { device_sn: "camera", device_model: "T8420X", device_type: 3, parent_sn: "camera",
+      params: [{ param_type: 40008, param_value: "camera" }] },
+  ] });
+  assert.equal(devices[0]?.parentSerial, "camera");
+});
+
+test("param 40008 is scoped to T8420X: a standalone S340 keeps its self-parent even when the referenced HomeBase is present", () => {
+  const s340 = "synthetic-s340-camera";
+  const station = "synthetic-s340-station";
+  const devices = parseMegaInventory({ devices: [
+    { device_sn: s340, device_model: "T8170", device_type: 48, parent_sn: s340,
+      device_channel: 3, params: [{ param_type: 40008, param_value: station }] },
+    { device_sn: station, device_model: "T8030", device_type: 18 },
+  ] });
+  const row = devices.find(device => device.serial === s340)!;
+  assert.equal(row.parentSerial, s340);
+  assert.equal(row.channel, 3);
+});
+
+test("param 40008 is ignored when the referenced HomeBase is not in the inventory", () => {
+  const camera = "synthetic-camera-missing-hb";
+  const devices = parseMegaInventory({ devices: [
+    { device_sn: camera, device_model: "T8420X", device_type: 3, parent_sn: camera,
+      device_channel: 0, params: [{ param_type: 40008, param_value: "synthetic-station-missing" }] },
+  ] });
+  const row = devices.find(device => device.serial === camera)!;
+  assert.equal(row.parentSerial, camera);
+});
+
+test("param 40008 is ignored when the referenced station is not a HomeBase 3", () => {
+  const camera = "synthetic-camera-wrong-hb";
+  const station = "synthetic-station-wrong";
+  const devices = parseMegaInventory({ devices: [
+    { device_sn: camera, device_model: "T8420X", device_type: 3, parent_sn: camera,
+      device_channel: 0, params: [{ param_type: 40008, param_value: station }] },
+    { device_sn: station, device_model: "T9030", device_type: 99 },
+  ] });
+  const row = devices.find(device => device.serial === camera)!;
+  assert.equal(row.parentSerial, camera);
+});
+
 test("keeps an established station connected through three isolated refresh failures", () => {
   assert.equal(stationConnectedAfterRefreshFailure(true, 1), true);
   assert.equal(stationConnectedAfterRefreshFailure(true, 2), true);

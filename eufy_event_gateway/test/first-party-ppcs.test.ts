@@ -37,6 +37,8 @@ import {
   buildStandaloneGuardModeValue,
   buildStandaloneLiveStartPayload,
   buildStandaloneLiveStartValue,
+  buildT8420XLiveStartValue,
+  usesT8420XAttachedMediaProfile,
   buildT8200LiveStartPayload,
   buildT8200LiveStartValue,
   buildTimedCameraLightControlValue,
@@ -277,6 +279,44 @@ test("omits the optional extension only from the exact standalone T8423 request"
     assert.deepEqual(JSON.parse(buildStandaloneLiveStartValue(model, 4, "test-account", "test-modulus", timestamp)), {
       ...expected, data: { ...expected.data, extValue: 1000 },
     });
+  }
+});
+
+test("the T8420X live start matches the app's single_no_ext recipe exactly", () => {
+  const body = JSON.parse(buildT8420XLiveStartValue(0, "test-account", "test-modulus"));
+  assert.deepEqual(body, {
+    commandType: 1000, data: {
+      cmd: 1000, mChannel: 0, account_id: "test-account", mValueStrSub: "test-account",
+      mValue3: 0, mValue5: 0, restore: 0, video_type: 12, encryptkey: "test-modulus",
+      entrytype: 0, accountId: "test-account", camera_type: 0, ivalue: 1, streamtype: 0,
+    },
+  });
+  assert.throws(() => buildT8420XLiveStartValue(0, "", "test-modulus"));
+  assert.throws(() => buildT8420XLiveStartValue(0, "test-account", ""));
+  const generic = buildStandaloneLiveStartValue("T8420X", 0, "test-account", "test-modulus", 1_791_644_400_000);
+  assert.equal(generic, JSON.stringify(body));
+});
+
+test("routes only the T8420X behind HomeBase 3 to the attached single_no_ext media profile", () => {
+  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420X", cameraDeviceType: 3, stationModel: "T8030", stationDeviceType: 18 }), true);
+  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420", cameraDeviceType: 3, stationModel: "T8030", stationDeviceType: 18 }), false);
+  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420X", cameraDeviceType: 3, stationModel: "T8010", stationDeviceType: 0 }), false);
+  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420X", stationModel: "T8030", stationDeviceType: 18 }), false);
+  assert.equal(usesT8420XAttachedMediaProfile({ cameraModel: "T8420X" }), false);
+  assert.equal(usesT8420XAttachedMediaProfile({}), false);
+});
+
+test("requires camera type 3 for the T8420X attached media profile", () => {
+  const base = { cameraModel: "T8420X", stationModel: "T8030", stationDeviceType: 18 };
+  assert.equal(usesT8420XAttachedMediaProfile({ ...base, cameraDeviceType: 3 }), true);
+
+  // Missing numeric type.
+  assert.equal(usesT8420XAttachedMediaProfile(base), false);
+  assert.equal(usesT8420XAttachedMediaProfile({ ...base, cameraDeviceType: null }), false);
+
+  // Mismatched numeric types.
+  for (const type of [0, 45, 46, 48, 88]) {
+    assert.equal(usesT8420XAttachedMediaProfile({ ...base, cameraDeviceType: type }), false);
   }
 });
 

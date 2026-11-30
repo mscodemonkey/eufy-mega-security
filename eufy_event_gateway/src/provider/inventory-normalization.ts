@@ -192,7 +192,41 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
     seen.add(serial);
     const model = safeValue(value.device_model, 100) ?? "Unknown Eufy device";
     const deviceType = integer(value.device_type);
-    const parentSerial = safeValue(value.parent_sn, 128) ?? safeValue(value.station_sn, 128) ?? "";
+    const parentSn = safeValue(value.parent_sn, 128) ?? "";
+    const stationSn = safeValue(value.station_sn, 128) ?? "";
+
+    // Prefer any explicit non-self parent first, regardless of field order:
+    // a self parent_sn must not shadow an explicit station_sn.
+    let parentSerial = parentSn !== serial && parentSn.length > 0
+      ? parentSn
+      : stationSn !== serial && stationSn.length > 0
+        ? stationSn
+        : parentSn !== "" ? parentSn : stationSn;
+
+    // Some T8420X inventories report a self-parented camera even when it is
+    // physically attached to a HomeBase 3. The station serial is then carried
+    // in the params array as param_type 40008. Use it only for T8420X rows
+    // that have no explicit non-self parent, and only when the referenced
+    // HomeBase 3 is present in the same inventory, so a stale 40008 value
+    // can never re-parent a different camera model or point at a missing hub.
+    if (model === "T8420X" && (!parentSerial || parentSerial === serial)) {
+      if (Array.isArray(value.params)) {
+        for (const row of value.params) {
+          if (!isRecord(row)) continue;
+          const type = typeof row.param_type === "number" ? row.param_type
+            : typeof row.param_type === "string" && /^\d{1,5}$/.test(row.param_type) ? Number(row.param_type) : null;
+          if (type !== 40008) continue;
+          const station = typeof row.param_value === "string" ? row.param_value.trim() : "";
+          if (station.length > 0 && station !== serial) {
+            if (response.devices.some((d: unknown) =>
+              isRecord(d) && d.device_sn === station && d.device_model === "T8030" && integer(d.device_type) === 18)) {
+              parentSerial = station;
+            }
+          }
+          break;
+        }
+      }
+    }
     const channel = integer(value.device_channel) ?? integer(value.channel);
     const reads = safeInventoryReads(value.params, deviceType, model, (!parentSerial || parentSerial === serial) && channel === 0);
     const s340ModeEvidence = model === "T8170" && deviceType === 48 && parentSerial && parentSerial !== serial
