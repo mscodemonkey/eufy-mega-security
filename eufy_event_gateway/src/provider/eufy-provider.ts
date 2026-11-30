@@ -2092,7 +2092,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       && Number.isInteger(device.channel) && device.channel >= 0 && device.channel <= 254
       && (device.model === "T8404" ? this.#e10RtcTrialBinding(device, station)
         : parents.some(([model, type]) => station.model === model && station.deviceType === type))
-      && (device.model !== "T8215" || station.model === "T9000" && station.deviceType === 27)
+      && (!["T8215", "T8210"].includes(device.model) || station.model === "T9000" && station.deviceType === 27)
       && (!["T8P10", "T8416", "T8214"].includes(device.model) || station.model === "T8N00" && station.deviceType === 300)
       && !!station.adminUserId && (device.adminUserId === null || device.adminUserId === station.adminUserId);
   }
@@ -3320,6 +3320,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         || device.model === "T8113-V" && device.deviceType === 8
         || device.model === "T8172" && device.deviceType === 89
         || device.model === "T8215" && device.deviceType === 97
+        || device.model === "T8210" && device.deviceType === 7
         || device.model === "T8162" && device.deviceType === 26);
   }
 

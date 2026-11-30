@@ -229,7 +229,7 @@ test("a retiring diagnostic lease rejects without waiting or becoming normal rou
   } finally { await f.close(); }
 });
 
-for (const camera of [undefined, { model: "T8P10", type: 303 }, { model: "T8140", type: 14 }, { model: "T8113-V", type: 8 }, { model: "T8172", type: 89 }, { model: "T8215", type: 97 }]) {
+for (const camera of [undefined, { model: "T8P10", type: 303 }, { model: "T8140", type: 14 }, { model: "T8113-V", type: 8 }, { model: "T8172", type: 89 }, { model: "T8215", type: 97 }, { model: "T8210", type: 7 }]) {
   test(`real media manager keeps ${camera?.model ?? "T8E00"} replacement viewer serving during cleanup handoff`, async context => {
   const f = await fixture(context, true, !camera || camera.model === "T8P10" ? "T8N00" : "T9000", camera);
   const viewer = () => {
@@ -255,7 +255,7 @@ for (const camera of [undefined, { model: "T8P10", type: 303 }, { model: "T8140"
 });
 }
 
-for (const camera of [undefined, { model: "T8P10", type: 303 }, { model: "T8140", type: 14 }, { model: "T8140-Z", type: 14 }, { model: "T8113-V", type: 8 }, { model: "T8172", type: 89 }, { model: "T8215", type: 97 }]) {
+for (const camera of [undefined, { model: "T8P10", type: 303 }, { model: "T8140", type: 14 }, { model: "T8140-Z", type: 14 }, { model: "T8113-V", type: 8 }, { model: "T8172", type: 89 }, { model: "T8215", type: 97 }, { model: "T8210", type: 7 }]) {
   test(`a failed ${camera?.model ?? "T8E00"} start cannot take its immediate shared retry down`, async context => {
     const f = await fixture(context, true, !camera || camera.model === "T8P10" ? "T8N00" : "T9000", camera);
     const viewer = () => {
