@@ -3,7 +3,7 @@
  *
  * The Mega notification may reference ordinary JPEG bytes, a
  * `v2_eufysecurity` wrapper with an authenticated encrypted prefix, or an older
- * encrypted `eufysecurity` body keyed by the station's P2P DID. This module
+ * encrypted `eufysecurity` body keyed by its header identity's P2P DID. This module
  * accepts raw bytes and an optional DID, performs local decoding, and lets the
  * provider verify the final JPEG before handing it to SnapshotStore. It does
  * not download URLs or decide when a camera event should be retained. V2 bodies
@@ -30,7 +30,25 @@ const JPEG_PREFIX = Buffer.from(
   "hex",
 );
 
-/** Decode one raw event payload, returning JPEG bytes when the wrapper permits it. */
+/**
+ * Read the private identity from a complete fixed legacy or V2 header.
+ * The provider must bind it to the notification before selecting an inventory
+ * DID. This reads no key, makes no request and must not be copied into logs.
+ */
+export function eventImageIdentity(data: Buffer): string | null {
+  const v2 = data.subarray(0, V2_PREFIX.length).toString("latin1") === V2_PREFIX;
+  const legacy = !v2 && data.subarray(0, 12).toString("latin1") === "eufysecurity";
+  if (!v2 && !legacy) return null;
+  const offset = v2 ? 16 : 13;
+  if (data.length < (v2 ? 330 : 297) || data[offset - 1] !== 0x3a
+    || data[offset + 16] !== 0x3a || data[offset + 27] !== 0x3a
+    || v2 && (data[56] !== 0x3a || data[73] !== 0x3a)) return null;
+  const identity = data.subarray(offset, offset + 16).toString("latin1");
+  const code = data.subarray(offset + 17, offset + 27).toString("latin1");
+  return /^[A-Z0-9]{16}$/.test(identity) && /^\d{10}$/.test(code) ? identity : null;
+}
+
+/** Decode one raw event payload using the caller's already-bound DID. */
 export function decodeEventImage(data: Buffer, p2pDid = ""): Buffer {
   if (isJpeg(data)) return data;
   if (data.subarray(0, V2_PREFIX.length).toString("latin1") === V2_PREFIX) {

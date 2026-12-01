@@ -66,7 +66,7 @@ import type { CloudHistoryQuery, CloudHistoryRecord } from "../mega/cloud-histor
 import { CloudCalendarError, type CloudCalendarQuery, type CloudCalendarResult } from "../mega/cloud-calendar.js";
 import type { MegaInventory } from "../mega/types.js";
 import { MegaClient } from "../mega/client.js";
-import { decodeEventImage, isJpeg } from "../mega/image.js";
+import { decodeEventImage, eventImageIdentity, isJpeg } from "../mega/image.js";
 import { EventImageKeyUnavailableError } from "../mega/event-image-key-error.js";
 import { parseV8EventImage, decodeV8EventImage } from "../mega/v8-image.js";
 import { MegaPushReceiver, type MegaPushEvent } from "../mega/push.js";
@@ -8151,6 +8151,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
  * An opt-in process-owned collector retains failed decode inputs and typed HTTP receipts.
  * Download errors and last-good image ownership stay with their existing boundaries.
  * An optional picture-owner signal cancels only the obsolete cloud read.
+ * Complete legacy/V2 headers select only the camera or station named by this
+ * notification. Inventory owns the matching DID; unrelated identities are never tried.
  */
 export async function downloadPushSnapshot(
   client: Pick<MegaClient, "download"> & Partial<Pick<MegaClient, "downloadWithMetadata" | "getEventImageKey">>,
@@ -8208,7 +8210,14 @@ export async function downloadPushSnapshot(
         privateKey.fill(0);
       }
     }
-    const p2pDid = devices.get(event.stationSerial)?.p2pDid;
+    const headerIdentity = eventImageIdentity(encoded);
+    if (headerIdentity !== null && headerIdentity !== event.stationSerial && headerIdentity !== event.cameraSerial) {
+      throw new Error(`event image decode failed: format=${eventImageFormat(encoded)} result=header_mismatch`);
+    }
+    const p2pDid = devices.get(headerIdentity ?? event.stationSerial)?.p2pDid;
+    if (headerIdentity !== null && !p2pDid && eventImageFormat(encoded) === "legacy") {
+      throw new Error("event image decode failed: format=legacy result=key_unavailable key_reason=identity_missing");
+    }
     if (!p2pDid && eventImageFormat(encoded) === "legacy") throw new Error("event image cannot be decoded without its HomeBase identity");
     const decoded = decodeEventImage(encoded, p2pDid ?? "");
     if (!isJpeg(decoded)) {
