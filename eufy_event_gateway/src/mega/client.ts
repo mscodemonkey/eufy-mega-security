@@ -12,6 +12,7 @@
  */
 import { EventImageKeyUnavailableError } from "./event-image-key-error.js";
 import { observeRawFetch } from "../diagnostics/raw-network.js";
+import { megaTransportStage } from "./transport-failure.js";
 import { ParameterCheckError, projectReportedParameters, type ParameterCheckModel, type ParameterCheckSummary } from "../provider/reported-parameter-check.js";
 import { MEDIA_HOST, MEDIA_OBJECT_HOST, MediaHttpError, mediaRequestDiagnostic } from "./media-request-diagnostic.js";
 import type { NvrSignallingContext } from "../stream/nvr-rtc-session.js";
@@ -1385,9 +1386,9 @@ export class MegaClient {
       response = await this.#fetch(`https://${host}${path}`, {
         method: "POST", headers, body, signal, redirect: "error",
       });
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
-      throw new Error("Mega request failed (transport)");
+      throw new Error(`Mega request failed (transport) operation=${megaOperation(path)} transport_stage=${megaTransportStage(error)}`);
     }
     signal.throwIfAborted();
     onResponseStatus?.(response.status);
