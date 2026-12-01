@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.283
+
+- Add live video for the T8420X floodlight camera when Eufy inventory identifies it as attached to HomeBase 3. Thanks to @vendacious1 for contributing and testing the change. Event pictures and detection remain open.
+- Add a default-off live-view trial for the T8210 doorbell attached to HomeBase S1. Playback on the reported hardware still needs confirmation.
+- Allow pan and tilt while live view is active on the supported HomeBase-attached T8410 configuration, behind Experimental model controls.
+- Keep a CAPTCHA submission tied to the challenge shown in the gateway Web UI, so a stale submission cannot be applied to a newer challenge.
+- Run camera-view diagnostics through Home Assistant's saved gateway connection. The result excludes preview media and account details.
+- Update the device diagnostics with additional model and firmware evidence for live-view decisions, including E330 startup through HomeBase.
+
 ## 0.1.282
 
 - Add a device decision report to EMS web Diagnostics for all 206 exact model codes in the retained Eufy Android reference library.
