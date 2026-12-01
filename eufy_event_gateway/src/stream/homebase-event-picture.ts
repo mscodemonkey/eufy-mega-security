@@ -11,6 +11,23 @@ import { decode } from "jpeg-js";
 import { EventNameHistoryError, eventHistoryCursor, eventHistoryId, nextEventHistoryDate } from "./homebase-event-names.js";
 import { recordTime } from "./stored-recordings.js";
 
+/** Fixed response boundaries, excluding returned values, paths and exception messages. */
+export type EventPictureFailureStage = "history_decode" | "history_schema" | "history_binding"
+  | "image_request" | "image_decode" | "image_schema" | "jpeg_decode";
+
+/**
+ * Carries one rejected thumbnail response boundary to the provider's diagnostic.
+ * The failed operation owns this immutable error. It retains no response data
+ * and preserves the existing invalid-response outcome and acceptance rules.
+ */
+export class EventPictureResponseError extends EventNameHistoryError {
+
+  /** @param pictureStage The fixed boundary that rejected this operation's response. */
+  constructor(readonly pictureStage: EventPictureFailureStage) {
+    super("invalid_response");
+  }
+}
+
 /** Aggregate evidence for one image, excluding its bytes, path and recording ID. */
 export interface EventPictureSummary {
   readonly scope: "one_history_thumbnail";
@@ -184,17 +201,20 @@ export class EventPictureReader {
     if (!pending || header.length < 14 || header[12] !== 255) return false;
     const command = header.readUInt16LE(4);
     if (command !== (pending.file ? 1308 : 1306)) return false;
-    if (payload.length > 2 * 1024 * 1024) { pending.reject(new EventNameHistoryError("invalid_response")); return true; }
+    let stage: EventPictureFailureStage = pending.file ? "image_decode" : "history_decode";
+    if (payload.length > 2 * 1024 * 1024) { pending.reject(new EventPictureResponseError(stage)); return true; }
     let clear: Buffer | null = null;
     try {
       clear = pending.file ? this.transport.decodeImage(payload, header[13]!) : this.transport.decodeHistory(payload, header[13]!);
       if (!clear) throw new EventNameHistoryError("invalid_response");
+      stage = pending.file ? "image_schema" : "history_schema";
       const value = parse(clear);
       if (!pending.file) {
         if (value.cmd !== 10011 || value.table !== "history_record_info" || value.transaction !== pending.transaction) return false;
         if (value.mIntRet !== 0 || !Array.isArray(value.data)) throw new EventNameHistoryError("invalid_response");
         const tables = value.data.filter(v => object(v) && v.table_name === "history_record_info");
         if (tables.length !== 1 || !object(tables[0]) || !Array.isArray(tables[0].payload) || tables[0].payload.length > 50) throw new EventNameHistoryError("invalid_response");
+        stage = "history_binding";
         const owned: Record<string, unknown>[] = [], ids = new Set<string>();
         for (const row of tables[0].payload) {
           if (!object(row) || row.station_sn !== this.transport.stationSerial || typeof row.device_sn !== "string") throw new EventNameHistoryError("invalid_response");
@@ -212,6 +232,7 @@ export class EventPictureReader {
         if (typeof path !== "string" || path.length > 1024 || !/^\/[A-Za-z0-9._/-]+$/.test(path)
           || path.split("/").slice(1).some(v => !v || v === "." || v === "..")) throw new EventNameHistoryError("invalid_response");
         pending.records = owned.length; pending.file = path;
+        stage = "image_request";
         this.transport.image(path);
       } else {
         if (value.file !== pending.file) return false;
@@ -220,13 +241,15 @@ export class EventPictureReader {
         try {
           if (bytes.toString("base64url") !== value.content.replace(/=+$/, "") || bytes.length > 1024 * 1024
             || bytes[0] !== 255 || bytes[1] !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217) throw new EventNameHistoryError("invalid_response");
+          stage = "jpeg_decode";
           const image = decode(bytes, { useTArray: true, tolerantDecoding: false, maxResolutionInMP: 4, maxMemoryUsageInMB: 32 });
           try { pending.resolve({ summary: projectEventPictureSummary({ scope: "one_history_thumbnail", records: pending.records,
             imageBytes: bytes.length, width: image.width, height: image.height }), ...(pending.keepBytes ? { data: Buffer.from(bytes) } : {}) }); }
           finally { image.data.fill(0); }
         } finally { bytes.fill(0); }
       }
-    } catch (error) { pending.reject(error instanceof EventNameHistoryError && error.code !== "invalid_request" ? error : new EventNameHistoryError("invalid_response")); }
+    } catch (error) { pending.reject(error instanceof EventNameHistoryError && error.code !== "invalid_request" && error.code !== "invalid_response"
+      ? error : new EventPictureResponseError(stage)); }
     finally { clear?.fill(0); }
     return true;
   }
