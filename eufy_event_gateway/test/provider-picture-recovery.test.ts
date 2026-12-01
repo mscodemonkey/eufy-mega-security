@@ -15,6 +15,7 @@ import { MegaPushReceiver, parsePushEvent, type MegaPushEvent } from "../src/meg
 import type { PushRecordingReference } from "../src/mega/push-recording-reference.js";
 import { MediaHttpError } from "../src/mega/media-request-diagnostic.js";
 import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
+import { EventPictureResponseError } from "../src/stream/homebase-event-picture.js";
 import { EventNameHistoryError } from "../src/stream/homebase-event-names.js";
 import { HomeBasePpcsSession } from "../src/stream/homebase-ppcs.js";
 
@@ -74,6 +75,7 @@ async function fixture(context: TestContext, mode = "success", recoveryEnabled =
     assert.equal(reference.id, "42"); assert.equal(reference.storagePath, path); signal = operationSignal;
     if (mode.startsWith("recovery-")) {
       if (mode === "recovery-timeout") throw new EventNameHistoryError("timeout");
+      if (mode === "recovery-stage") throw new EventPictureResponseError("image_schema");
       if (mode === "recovery-invalid") throw new EventNameHistoryError("invalid_response");
       if (mode === "recovery-forged") throw new EventNameHistoryError("private-exception-content" as "unavailable");
       throw new Error("private-exception-content");
@@ -308,7 +310,7 @@ for (const picture of [false, true]) {
 
 
 for (const picture of [false, true]) for (const [mode, result] of [
-  ["recovery-timeout", "timeout"], ["recovery-invalid", "invalid_response"],
+  ["recovery-timeout", "timeout"], ["recovery-invalid", "invalid_response"], ["recovery-stage", "invalid_response"],
   ["recovery-forged", "unknown"], ["recovery-unknown", "unknown"],
 ]) {
   test(`E340 automatic recovery keeps safe failure categories: ${mode}, cloud=${picture}`, async context => {
@@ -320,6 +322,7 @@ for (const picture of [false, true]) for (const [mode, result] of [
       const line = logs.find(value => value.includes("event=push_snapshot_recovery_unavailable"));
       assert.ok(line);
       assert.match(line, new RegExp(`reason=matching_thumbnail_unavailable recovery_result=${result}\\b`));
+      assert.match(line, new RegExp(`recovery_stage=${mode === "recovery-stage" ? "image_schema" : "unknown"}\\b`));
       assert.doesNotMatch(line, /private-exception-content|private-visit-value|invented-child|invented-parent|example.invalid/);
       assert.equal(f.recovery.mock.callCount(), 1);
       assert.equal(f.stationStarts.mock.callCount(), 1);

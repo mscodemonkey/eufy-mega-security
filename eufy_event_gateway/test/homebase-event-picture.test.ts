@@ -162,3 +162,24 @@ test("the E340 trial accepts only its selected type and exact notification recor
     await assert.rejects(failed, /invalid_response/); assert.equal(other.imageCalls(), 0);
   }
 });
+
+
+test("rejected responses expose only the fixed boundary that failed", async () => {
+  for (const [step, stage] of [["history", "history_schema"], ["binding", "history_binding"],
+    ["image", "image_schema"], ["jpeg", "jpeg_decode"]] as const) {
+    const f = fixture(), result = f.reader.read(date, "0");
+    if (step === "history") f.frame(1306, {}, 255, Buffer.from("PRIVATE-CANARY"));
+    else if (step === "binding") f.page([{ ...f.row, station_sn: "PRIVATE-CANARY" }]);
+    else {
+      f.page();
+      f.frame(1308, { file, content: step === "image" ? "PRIVATE-CANARY!" : Buffer.from([255, 216, 1, 255, 217]).toString("base64url") });
+    }
+    await assert.rejects(result, (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /invalid_response/);
+      assert.equal((error as Error & { pictureStage: string }).pictureStage, stage);
+      assert.equal(JSON.stringify(error).includes("PRIVATE-CANARY"), false);
+      return true;
+    });
+  }
+});

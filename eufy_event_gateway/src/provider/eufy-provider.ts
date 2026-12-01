@@ -55,7 +55,7 @@ import { setTimeout as cancellableDelay } from "node:timers/promises";
 import { createHmac, randomBytes } from "node:crypto";
 import type { EventImageCapture, EventImageContext, EventImageReferences } from "../diagnostics/event-image-capture.js";
 import { validateRecordingDate, type CameraStoredRecord, type StoredRecordingSummary } from "../stream/stored-recordings.js";
-import type { EventPictureSummary } from "../stream/homebase-event-picture.js";
+import { EventPictureResponseError, type EventPictureSummary } from "../stream/homebase-event-picture.js";
 import { MediaHttpError } from "../mega/media-request-diagnostic.js";
 import { pushRecordingReferenceDiagnostic, recordingPathDate } from "../mega/push-recording-reference.js";
 import { EventNameHistoryError, eventHistoryCursor, eventHistoryId, nextEventHistoryDate, type EventNameHistorySummary, type EventNameRecoveryOutcome } from "../stream/homebase-event-names.js";
@@ -7911,7 +7911,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       const recoveryUnavailable = (error: unknown): void => {
         const codes = ["unavailable", "invalid_request", "invalid_response", "cancelled", "timeout", "busy"];
         const result = error instanceof EventNameHistoryError && codes.includes(error.code) ? error.code : "unknown";
-        logger.info("push_snapshot_recovery_unavailable", `The matching recording thumbnail could not be recovered reason=${!event.eventId ? "visit_identity_unavailable" : !event.recording ? "notification_reference_unavailable" : "matching_thumbnail_unavailable"}${!event.recording ? pushRecordingReferenceDiagnostic(event.recordingReferenceProblem, event.recordingReferenceShape) : ""} recovery_result=${result}`);
+        logger.info("push_snapshot_recovery_unavailable", `The matching recording thumbnail could not be recovered reason=${!event.eventId ? "visit_identity_unavailable" : !event.recording ? "notification_reference_unavailable" : "matching_thumbnail_unavailable"}${!event.recording ? pushRecordingReferenceDiagnostic(event.recordingReferenceProblem, event.recordingReferenceShape) : ""} recovery_result=${result} recovery_stage=${error instanceof EventPictureResponseError ? error.pictureStage : "unknown"}`);
       };
       const recover = async (): Promise<{ data: Buffer }> => {
         if (!event.recording) {
