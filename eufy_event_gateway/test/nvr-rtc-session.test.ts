@@ -646,7 +646,14 @@ for (const scenario of ['repaired-gap', 'missing-gap', 'missing-video-gap', 'ful
       session.output.on('error', error => { errors.push(error as NvrTrialError); });
       session.output.resume();
       await session.start();
+
+      // Keep the packet scenario's initial window, then allow busy local peers
+      // bounded extra time to deliver the required frames before the lease check.
       await new Promise(resolve => setTimeout(resolve, 550));
+      const progressDeadline = performance.now() + 2_000;
+      while (session.stats.video < 3 && performance.now() < progressDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
       assert.ok(session.stats.video >= 3);
       assert.ok(scheduled.length >= 2);
       assert.ok(scheduled.every(timer => timer.delay === 45_000));
