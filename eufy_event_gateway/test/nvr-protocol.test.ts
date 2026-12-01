@@ -185,6 +185,7 @@ test('a stitch past its cells, beyond the decodable size, or with a repeated or 
     { mode: 4, width: 3840, height: 2160, cells: nine },
     { mode: 1, width: 1920, height: 1080, cells: [cell(9)] },
     { mode: 7, width: 1920, height: 1080, cells: [cell(9)] },
+    { mode: "3", width: 1920, height: 1080, cells: [cell(9)] },
     { mode: 3, width: 5760, height: 3240, cells: nine },
     { mode: 3, width: 3844, height: 2160, cells: nine },
     { mode: 3, width: 3840, height: 2160, cells: [] },

@@ -140,7 +140,7 @@ const NVR_STITCH_MAX_SAMPLES = 8_912_896;
 
 /** True for a layout the recorder can stitch, within its cells and the decodable size. */
 export function nvrStitchValid(stitch: unknown): stitch is NvrStitch {
-  if (!nvrRecord(stitch) || !Object.hasOwn(NVR_STITCH_CELLS, String(stitch.mode)) || !Array.isArray(stitch.cells)) return false;
+  if (!nvrRecord(stitch) || typeof stitch.mode !== "number" || !Object.hasOwn(NVR_STITCH_CELLS, String(stitch.mode)) || !Array.isArray(stitch.cells)) return false;
   const { width, height, cells } = stitch as { width: unknown; height: unknown; cells: unknown[] };
   const most = NVR_STITCH_CELLS[stitch.mode as NvrStitchMode];
   if (!cells.length || cells.length > most || !Number.isInteger(width) || !Number.isInteger(height)) return false;
