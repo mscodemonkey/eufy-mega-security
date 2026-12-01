@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.284
+
+- Allow portrait event-picture recovery for stacked doorbell images, including 640×880, while preserving the original compressed scan. The reported T8214 image still needs hardware confirmation.
+
 ## 0.1.283
 
 - Add live video for the T8420X floodlight camera when Eufy inventory identifies it as attached to HomeBase 3. Thanks to @vendacious1 for contributing and testing the change. Event pictures and detection remain open.
