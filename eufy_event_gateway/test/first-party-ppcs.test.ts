@@ -264,7 +264,7 @@ test("adds the HomeBase inventory address to local PPCS lookup", () => {
   ]);
 });
 
-test("omits the optional extension only from the exact standalone T8423 request", () => {
+test("omits the optional extension only from the exact standalone T8422 and T8423 requests", () => {
   const timestamp = 1_791_644_400_000;
   const expected = {
     commandType: 1000, data: {
@@ -274,8 +274,10 @@ test("omits the optional extension only from the exact standalone T8423 request"
       streamtype: 2, video_type: 12, timestamp, transaction: String(timestamp), encryptkey: "test-modulus",
     },
   };
-  assert.deepEqual(JSON.parse(buildStandaloneLiveStartValue("T8423", 4, "test-account", "test-modulus", timestamp)), expected);
-  for (const model of ["T817L", "T8171", "T8410", "T8423X", ""]) {
+  for (const model of ["T8422", "T8423"]) {
+    assert.deepEqual(JSON.parse(buildStandaloneLiveStartValue(model, 4, "test-account", "test-modulus", timestamp)), expected);
+  }
+  for (const model of ["T817L", "T8171", "T8410", "T8422X", "T8423X", ""]) {
     assert.deepEqual(JSON.parse(buildStandaloneLiveStartValue(model, 4, "test-account", "test-modulus", timestamp)), {
       ...expected, data: { ...expected.data, extValue: 1000 },
     });
