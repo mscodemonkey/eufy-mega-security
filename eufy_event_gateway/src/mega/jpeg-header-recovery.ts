@@ -43,7 +43,10 @@ export function recoverJpegHeader(prefix: Buffer, tail: Buffer): Buffer | null {
         const rows = luma.length / columns;
         const width = columns * stepX;
         const height = rows * stepY;
-        if (height < 32 || height > 1080 || width / height < 0.75 || width / height > 3) continue;
+
+        // Stacked dual-camera doorbell thumbnails can be taller than 4:3 portrait.
+        // Keep their geometry eligible while retaining the pixel and scan limits.
+        if (height < 32 || height > 1080 || width / height < 0.5 || width / height > 3) continue;
         let discontinuity = 0;
         for (let i = columns; i < luma.length; i++) discontinuity += Math.abs(luma[i]! - luma[i - columns]!);
         const score = discontinuity / (luma.length - columns) + Math.abs(width / height - 4 / 3) * 0.001;
