@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.285
+
+- Add an optional disabled-by-default native Multi-view camera for owned NVR S4 T8N00 systems, with one stitched call shared by its viewers and an independent S4 cell-lens choice. Thanks to Oliver Nixon (@OliNix) for the implementation and hardware testing (#874). The E340 is excluded from stitched cells, and other firmware remains unconfirmed.
+- Correct the standalone T8422 live-start request by omitting an unsupported optional extension. Playback on the reported camera still needs confirmation (#954).
+- Add a fixed recovery_stage to failed recording-thumbnail recovery diagnostics, without logging response data. This distinguishes rejection boundaries and does not establish a repair for the reported E340 picture failures (#955).
+
 ## 0.1.284
 
 - Allow portrait event-picture recovery for stacked doorbell images, including 640×880, while preserving the original compressed scan. The reported T8214 image still needs hardware confirmation.
