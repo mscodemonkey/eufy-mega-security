@@ -774,7 +774,7 @@ export function buildT8420XLiveStartValue(channel: number, accountId: string, pu
 /**
  * Serialize a standalone live request before the session applies encryption.
  *
- * The standalone T8423 startup contract omits the optional extension value.
+ * The standalone T8422 and T8423 contracts omit the optional extension value.
  * Other models retain the existing extension until their own contract is
  * established. Attached-camera lifecycle commands use a separate builder.
  */
@@ -785,7 +785,7 @@ export function buildStandaloneLiveStartValue(
   return JSON.stringify({ commandType: 1000, data: {
     cmd: 1000, account_id: accountId, accountId,
     mValueStrSub: accountId, mChannel: channel, mValue3: 0, mValue5: 0,
-    msg_id: 1, camera_type: 0, entrytype: 0, extValue: model === "T8423" ? undefined : 1000,
+    msg_id: 1, camera_type: 0, entrytype: 0, extValue: model === "T8422" || model === "T8423" ? undefined : 1000,
     ivalue: 1, restore: 0, streamtype: 2, video_type: 12,
     timestamp, transaction: `${timestamp}`, encryptkey: publicKey,
   } });
