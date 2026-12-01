@@ -1,6 +1,7 @@
 /**
- * Exercises receiver status across registration, reconnect and shutdown.
- * Synthetic credentials and an injected transport keep this lifecycle test offline.
+ * Exercises process-owned push registration, reconnect and shutdown state with
+ * synthetic transports. Each fixture owns its temporary state and restores its
+ * logger mocks, preserving binary stdout consumed by Node's test runner.
  */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
@@ -377,9 +378,11 @@ test("throwing success reports never repeat accepted registration", async (conte
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const timers = retryTimers(context);
   const output = process.stdout.write.bind(process.stdout);
-  context.mock.method(process.stdout, "write", ((chunk: unknown) => {
-    if (/event=push_token_registered|event=push_receiver_ready/.test(String(chunk))) throw new Error("PRIVATE_LOG_MARKER");
-    return output(String(chunk));
+  context.mock.method(process.stdout, "write", ((chunk: unknown, ...args: unknown[]) => {
+    if (typeof chunk === "string" && /event=push_token_registered|event=push_receiver_ready/.test(chunk)) throw new Error("PRIVATE_LOG_MARKER");
+
+    // Node also writes binary test-report frames here. Preserve their bytes and callbacks.
+    return Reflect.apply(output, process.stdout, [chunk, ...args]);
   }) as typeof process.stdout.write);
   let calls = 0;
   const fixture = await receiverFixture(async () => { ++calls; }, true, true, (state) => {
@@ -597,7 +600,14 @@ for (const [label, result, printed] of [
     const timers = retryTimers(context);
     const logs: string[] = [];
     context.mock.method(process.stderr, "write", (chunk: unknown) => { logs.push(String(chunk)); return true; });
-    context.mock.method(process.stdout, "write", (chunk: unknown) => { logs.push(String(chunk)); return true; });
+    const output = process.stdout.write.bind(process.stdout);
+    context.mock.method(process.stdout, "write", ((chunk: unknown, ...args: unknown[]) => {
+
+      // Capture application text while keeping Node's binary test-report channel intact.
+      if (typeof chunk !== "string") return Reflect.apply(output, process.stdout, [chunk, ...args]);
+      logs.push(chunk);
+      return true;
+    }) as typeof process.stdout.write);
     const f = await receiverFixture(async () => undefined);
     context.mock.method(f.client, "registerPushToken", async () => result as never);
     try {
