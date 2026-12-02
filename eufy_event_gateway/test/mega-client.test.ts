@@ -467,6 +467,9 @@ test("a restored or refused verification gets a new email code only from a force
     // 26006 is the refusal reported for a code submission in #945. A login
     // without a code returns a new limited token with the verification step.
     if (body.verify_code === "111111") return new Response(JSON.stringify({ code: 26006, msg: "Failed to login." }));
+
+    // 26050 is eufy's refusal of a code that a newer email replaced (#963 hardware check).
+    if (body.verify_code === "333333") return new Response(JSON.stringify({ code: 26050, msg: "verify code invalid" }));
     if (body.verify_code === "") return new Response(JSON.stringify({ code: 26052, msg: "Verification required",
       data: { auth_token: "second-limited-token", user_id: "fixture-user", token_expires_at: 2_000_000_000, fa_info: { step: 26052 } } }));
     assert.equal(body.verify_code, "222222");
@@ -489,6 +492,11 @@ test("a restored or refused verification gets a new email code only from a force
     assert.deepEqual(await client.connect(), { state: "verification-required" });
     assert.equal(requests.length, 2, "a refused code leaves the same pending verification");
     assert.equal(client.verificationEmailAgeMilliseconds(), null, "and sends no email");
+    const invalid = await client.connect("333333").then(() => assert.fail("a 26050 refusal must reject"), (error: unknown) => error);
+    assert.equal(client.isVerificationCodeInvalidError(invalid), true);
+    assert.match((invalid as Error).message, /^Mega request failed \(26050: /);
+    assert.equal(client.isVerificationCodeInvalidError(new Error((invalid as Error).message)), false, "only the client's own marker counts");
+    assert.equal((await saved()).verificationPending, true, "an invalid code leaves the same pending verification");
 
     requests.length = 0;
     assert.deepEqual(await client.connect(undefined, undefined, true), { state: "verification-required" });

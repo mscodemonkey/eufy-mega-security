@@ -1512,6 +1512,23 @@ for (const refusal of ["error", "challenge"] as const) {
   });
 }
 
+test("a code Eufy reports as invalid reads as a plain refusal and keeps the prompt", async context => {
+  const f = discoveryFixture(context);
+  const invalid = new Error("Mega request failed (26050: fixture) operation=login");
+  context.mock.method(MegaClient.prototype, "connect", async (...args: unknown[]) => {
+    if (args[0] === "111111") throw invalid;
+    return { state: "verification-required" as const };
+  });
+  context.mock.method(MegaClient.prototype, "isVerificationCodeInvalidError", (error: unknown) => error === invalid);
+  try {
+    await f.provider.start(f.events);
+    await assert.rejects(f.provider.submitVerification("111111"),
+      (error: unknown) => error instanceof Error && error.message === "Eufy did not accept the verification code");
+    assert.equal(f.provider.isVerificationRequired(), true);
+    assert.equal(f.connections.at(-1)?.state, "authentication-required");
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
 for (const state of ["authenticated", "captcha-required"] as const) {
   test(`a new code is refused without sign-in when ${state === "authenticated" ? "already signed in" : "a CAPTCHA is waiting"}`, async context => {
     const f = discoveryFixture(context);

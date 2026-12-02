@@ -64,6 +64,10 @@ const LOGIN_CREDENTIALS_REJECTED = 26108;
 const LOGIN_CREDENTIALS_REJECTED_LEGACY = 26006;
 const LOGIN_ATTEMPTS_REJECTED = 10019;
 
+// Eufy refuses a submitted email code it won't accept with this login code
+// ("verify code invalid"), including a code that a newer email has replaced.
+const VERIFICATION_CODE_INVALID = 26050;
+
 /**
  * Marks only an inventory application's temporary refusal, without response data.
  * The client owns classification and the provider owns paced startup recovery.
@@ -84,6 +88,14 @@ class MegaLoginAttemptLimitError extends Error {
   constructor() {
     super("Mega request failed (10019: Eufy rejected the login, which the inspected official app version classifies as too many incorrect password attempts. Stop repeated login attempts) operation=login");
     this.name = "MegaLoginAttemptLimitError";
+  }
+}
+
+/** Marks Eufy's refusal of a submitted email code, so the provider can say so plainly. */
+class MegaVerificationCodeInvalidError extends Error {
+  constructor() {
+    super("Mega request failed (26050: Eufy reports the verification code as invalid) operation=login");
+    this.name = "MegaVerificationCodeInvalidError";
   }
 }
 
@@ -816,6 +828,11 @@ export class MegaClient {
     return error instanceof MegaInventoryUnavailableError;
   }
 
+  /** Return true only for the client's own marker of Eufy refusing a submitted email code. */
+  isVerificationCodeInvalidError(error: unknown): boolean {
+    return error instanceof MegaVerificationCodeInvalidError;
+  }
+
   /** Classify only this client's terminal login marker, without changing state or retrying. */
   isLoginAttemptLimitError(error: unknown): boolean {
     return error instanceof MegaLoginAttemptLimitError;
@@ -1509,6 +1526,7 @@ export class MegaClient {
         this.#pendingCaptcha = null;
         throw new MegaLoginAttemptLimitError();
       }
+      if (operation === "login" && result.code === VERIFICATION_CODE_INVALID) throw new MegaVerificationCodeInvalidError();
       if (operation === "login" && result.code === LOGIN_CREDENTIALS_REJECTED) {
         throw new Error("Mega request failed (26108: Eufy rejected the login, which the official app reports as an incorrect email or password) operation=login");
       }
