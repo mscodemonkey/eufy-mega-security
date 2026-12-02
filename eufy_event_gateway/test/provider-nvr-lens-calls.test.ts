@@ -582,3 +582,128 @@ test("the multi-view opens beside a recording view without touching its call, an
   await value.provider.stopStream("synthetic-e41"); await settle();
   assert.equal(value.closed.length, 3, "and hung up with it at the end");
 });
+
+/** A layout request: each camera with its lens (null for its first). */
+const layoutOf = (layout: "auto" | "single" | "stacked_2" | "stacked_3" | "grid_2x2" | "grid_3x3", ...cells: [string, 0 | 1 | null][]) =>
+  ({ layout, cells: cells.map(([camera, lens]) => ({ camera, lens })) });
+const cam = (channel: number): [string, null] => [`synthetic-cam${channel}`, null];
+
+test("each layout is one call: one camera's own picture, or the cheapest stitch for the count, cells in channel order", async context => {
+  const value = await fixture(context, allChannels);
+  assert.equal(value.provider.nvrLayoutsAdmitted("synthetic-nvr"), true);
+  assert.equal(value.provider.nvrLayoutsAdmitted("synthetic-s4"), false, "a camera has no layouts");
+  const expected = [
+    [[["synthetic-s4", 1]], "synthetic-s4:1", undefined],
+    [[cam(3), cam(1)], "synthetic-cam1:stitch5", { mode: 5, width: 1920, height: 2160, cells: [{ channel: 1, sensor: 0 }, { channel: 3, sensor: 0 }] }],
+    [[cam(2), ["synthetic-s4", 1], ["synthetic-e41", null]], "synthetic-cam2:stitch6",
+      { mode: 6, width: 1920, height: 3240, cells: [{ channel: 2, sensor: 0 }, { channel: 8, sensor: 0 }, { channel: 9, sensor: 1 }] }],
+    [[cam(0), cam(1), cam(2), ["synthetic-s4b", null]], "synthetic-cam0:stitch2",
+      { mode: 2, width: 3840, height: 2160, cells: [0, 1, 2, 10].map(channel => ({ channel, sensor: 0 })) }],
+    [[cam(0), cam(1), cam(2), cam(3), cam(4), cam(5), cam(6), ["synthetic-e41", null], ["synthetic-s4b", 1]], "synthetic-cam0:stitch3",
+      { mode: 3, width: 3840, height: 2160, cells: [0, 1, 2, 3, 4, 5, 6, 8].map(channel => ({ channel, sensor: 0 })).concat({ channel: 10, sensor: 1 }) }],
+  ] as const;
+  for (const [cells, tag, stitch] of expected) {
+    const request = layoutOf("auto", ...cells as unknown as [string, 0 | 1 | null][]);
+    const answer = value.provider.nvrLayout("synthetic-nvr", request);
+    assert.ok(!("refusal" in answer), tag);
+    assert.equal(value.started.length, 0, "placing a layout places no call");
+    const call = await value.provider.openNvrLayoutCall("synthetic-nvr", request);
+    assert.deepEqual(value.sensors(value.started), [tag]);
+    const options = value.started[0]!;
+    if (stitch) {
+      assert.deepEqual(options.sensor, stitch);
+      assert.deepEqual((options.cells as { channel: number }[]).map(cell => cell.channel), stitch.cells.map(cell => cell.channel),
+        "each cell's camera is checked against the NVR's camera list");
+    } else assert.equal(options.cells, undefined, "one camera is a plain start");
+    assert.ok(options.maximumLifetimeMilliseconds === null && options.liveControls === false && options.audio === false);
+    await call.close(); await settle();
+    value.started.length = 0;
+  }
+});
+
+test("a layout is refused before any call for a camera it can't hold, too many cameras, or too few cells", async context => {
+  const value = await fixture(context, allChannels);
+  const refusals: [ReturnType<typeof layoutOf>, string][] = [
+    [layoutOf("auto", ["synthetic-doorbell", null]), "not_stitchable"],
+    [layoutOf("auto", ["synthetic-e41", 1]), "not_stitchable"],
+    [layoutOf("auto", ["synthetic-elsewhere", null]), "not_on_nvr"],
+    [layoutOf("auto", ["synthetic-nvr", null]), "not_on_nvr"],
+    [layoutOf("auto"), "no_cameras"],
+    [layoutOf("auto", ...[0, 1, 2, 3, 4, 5, 6].map(cam), ["synthetic-e41", null], ["synthetic-s4", null], ["synthetic-s4b", null]), "too_many_cameras"],
+    [layoutOf("grid_2x2", ...[0, 1, 2, 3, 4].map(cam)), "layout_too_small"],
+    [layoutOf("single", cam(0), cam(1)), "layout_too_small"],
+    [layoutOf("auto", cam(0), cam(0)), "duplicate_camera"],
+  ];
+  for (const [request, refusal] of refusals) {
+    assert.deepEqual(value.provider.nvrLayout("synthetic-nvr", request), { refusal }, refusal);
+    await assert.rejects(value.provider.openNvrLayoutCall("synthetic-nvr", request), admission);
+  }
+  assert.deepEqual(value.provider.nvrLayout("synthetic-s4", layoutOf("auto", cam(0))), { refusal: "unavailable" });
+  assert.equal(value.started.length, 0, "no refusal placed a call");
+  const spare = value.provider.nvrLayout("synthetic-nvr", layoutOf("grid_3x3", cam(0), cam(1)));
+  assert.ok(!("refusal" in spare) && spare.plan.cells.length === 2, "a layout with spare cells is allowed");
+});
+
+test("the layout counts as one call: past the budget it is refused before any call, and a replacement doesn't count twice", async context => {
+  const value = await fixture(context, allChannels);
+  const fixed = await value.provider.openNvrLensCall("synthetic-s4", "fixed");
+  const movable = await value.provider.openNvrLensCall("synthetic-s4", "movable");
+  const grid = await value.provider.openNvrMultiViewCall("synthetic-nvr");
+  const request = layoutOf("auto", cam(0), cam(1));
+  assert.deepEqual(value.provider.nvrLayout("synthetic-nvr", request), { refusal: "call_budget" });
+  await assert.rejects(value.provider.openNvrLayoutCall("synthetic-nvr", request), admission);
+  assert.equal(value.started.length, 3, "nothing past the budget placed a call");
+  assert.equal(value.closed.length + value.parkedLog.length, 0, "and nothing admitted was touched");
+  await grid.close();
+  const layout = await value.provider.openNvrLayoutCall("synthetic-nvr", request);
+  assert.ok(!("refusal" in value.provider.nvrLayout("synthetic-nvr", layoutOf("auto", cam(2)))), "a layout replacing the open one fits in its call");
+  await assert.rejects(value.provider.openNvrMultiViewCall("synthetic-nvr"), admission, "but the multi-view beside it would be a fourth call");
+  await Promise.all([fixed.close(), movable.close(), layout.close()]); await settle();
+});
+
+test("a new layout replaces the open one: its call is let go, parked beside a pane and reused, last request wins", async context => {
+  const value = await fixture(context, allChannels);
+  const pane = await value.provider.openNvrLensCall("synthetic-s4", "fixed");
+  const two = await value.provider.openNvrLayoutCall("synthetic-nvr", layoutOf("auto", cam(0), cam(1)));
+  const three = await value.provider.openNvrLayoutCall("synthetic-nvr", layoutOf("auto", cam(0), cam(1), cam(2)));
+  assert.equal((two.output as PassThrough).writableEnded || two.output.destroyed, true, "the old layout ended");
+  assert.deepEqual(value.parkedLog, ["synthetic-cam0:stitch5"], "its call was parked beside the pane, not hung up");
+  assert.deepEqual(value.switched, ["synthetic-cam0:stitch6"], "and the new layout took it over");
+  assert.equal(value.started.length, 2, "two calls placed in all: the pane's and the first layout's");
+  assert.equal(value.closed.length, 0);
+  await three.close();
+  assert.equal(value.closed.length, 0, "a layout closing beside a pane parks");
+  await pane.close(); await settle();
+  assert.equal(value.closed.length, 2, "the last call in use hung up with the parked one");
+});
+
+test("a layout alone hangs up when replaced, and the next waits for that hang-up before calling", async context => {
+  const value = await fixture(context, allChannels);
+  await value.provider.openNvrLayoutCall("synthetic-nvr", layoutOf("auto", cam(0)));
+  const next = await value.provider.openNvrLayoutCall("synthetic-nvr", layoutOf("auto", cam(1)));
+  assert.deepEqual(value.order, ["placed synthetic-cam0:0", "hung up synthetic-cam0:0", "placed synthetic-cam1:0"]);
+  await next.close(); await settle();
+  assert.equal(value.closed.length, 2);
+});
+
+test("a layout's failed start releases its call, and a refused stitch withdraws layouts and the multi-view but a plain start doesn't", async context => {
+  const value = await fixture(context, allChannels);
+  value.failStarts(new NvrTrialError("start"));
+  await assert.rejects(value.provider.openNvrLayoutCall("synthetic-nvr", layoutOf("auto", cam(0))), (error: unknown) => error instanceof NvrTrialError && error.stage === "start");
+  assert.equal(value.provider.nvrLayoutsAdmitted("synthetic-nvr"), true, "one camera's own start is no refusal of the stitch");
+  await assert.rejects(value.provider.openNvrLayoutCall("synthetic-nvr", layoutOf("auto", cam(0), cam(1))), (error: unknown) => error instanceof NvrTrialError && error.stage === "start");
+  value.failStarts(null);
+  assert.equal(value.provider.nvrLayoutsAdmitted("synthetic-nvr"), false);
+  assert.equal(value.provider.nvrMultiViewAdmitted("synthetic-nvr"), false);
+  assert.deepEqual(value.provider.nvrLayout("synthetic-nvr", layoutOf("auto", cam(0))), { refusal: "unavailable" });
+  const pane = await value.provider.openNvrLensCall("synthetic-s4", "fixed");
+  assert.equal(value.sensors(value.started).at(-1), "synthetic-s4:0", "the released calls left room, and the panes are unaffected");
+  await pane.close();
+});
+
+test("each camera says how many lenses it can show in a layout cell", async context => {
+  const value = await fixture(context, allChannels);
+  assert.equal(value.state.getCamera("synthetic-s4").nvrLayoutLenses, 2);
+  assert.equal(value.state.getCamera("synthetic-e41").nvrLayoutLenses, 1);
+  assert.equal(value.state.getCamera("synthetic-doorbell").nvrLayoutLenses, 0, "a doorbell isn't woken by a stitch, so it stays out");
+});

@@ -60,6 +60,7 @@ import type { CameraProvider, CaptchaProvider } from "./provider/provider.js";
 import { SnapshotStore } from "./storage/snapshot-store.js";
 import { RecordingCache, recordingByteRange } from "./storage/recording-cache.js";
 import { NvrTrialError } from "./stream/nvr-protocol.js";
+import { NVR_LAYOUTS, type NvrLayoutAnswer, type NvrLayoutCallRefusal, type NvrLayoutName, type NvrLayoutRequest } from "./stream/nvr-protocol.js";
 import { c31TalkbackFrames } from "./stream/c31-talkback.js";
 import { validateRecordingDate } from "./stream/stored-recordings.js";
 import { validateCloudHistoryQuery } from "./mega/cloud-history.js";
@@ -474,11 +475,16 @@ export class GatewayServer {
         && segments[3] === "general-rtc-prepare";
       if (generalTrial || generalPreparation) response.setHeader("Cache-Control", "no-store");
       if (segments[0] === "api" && this.config.apiToken) {
+        const layoutAuthorized = request.method === "GET" && segments[1] === "stations"
+          && segments[3] === "live-layout-native.annexb" && segments.length === 4
+          && url.searchParams.getAll(STREAM_TOKEN_QUERY).length === 1
+          && validateNativeStreamToken(layoutTokenSubject(segments[2]!, url.searchParams), url.searchParams.get(STREAM_TOKEN_QUERY), this.config.apiToken);
+
         const multiViewAuthorized = request.method === "GET" && segments[1] === "stations"
           && segments[3] === "live-multiview-native.annexb" && segments.length === 4
           && url.searchParams.getAll(STREAM_TOKEN_QUERY).length === 1
           && validateNativeStreamToken(segments[2]!, url.searchParams.get(STREAM_TOKEN_QUERY), this.config.apiToken);
-        const streamAuthorized = multiViewAuthorized ||
+        const streamAuthorized = multiViewAuthorized || layoutAuthorized ||
           request.method === "GET" &&
           segments[1] === "cameras" &&
           (segments[3] === "live.h264" || segments[3] === "live.ts" || segments[3] === "live-main.h264" || segments[3] === "live-fixed.h264" || segments[3] === "live-movable.h264" || segments[3] === "live-native.annexb" || segments[3] === "live-native.ts"
@@ -1371,6 +1377,13 @@ export class GatewayServer {
       if (request.method === "GET" && segments[0] === "api" && segments[1] === "stations" && segments.length === 3) {
         return this.#stationJson(segments[2]!, response);
       }
+      if (request.method === "POST" && segments[0] === "api" && segments[1] === "stations" && segments[3] === "layout-stream-token" && segments.length === 4) {
+        return await this.#layoutStreamToken(request, segments[2]!, response);
+      }
+      if (request.method === "GET" && segments[0] === "api" && segments[1] === "stations" && segments[3] === "live-layout-native.annexb" && segments.length === 4) {
+        return await this.#layoutStream(segments[2]!, url.searchParams, response);
+      }
+
       if (request.method === "POST" && segments[0] === "api" && segments[1] === "stations" && segments[3] === "stream-token" && segments.length === 4) {
         return await this.#multiViewStreamToken(request, segments[2]!, response);
       }
@@ -1964,6 +1977,52 @@ export class GatewayServer {
     return json(response, 200, { path, expiresAt, profile: "native", view: "multiview" });
   }
 
+  /**
+   * Place a layout of an NVR's cameras and sign its route. Nothing is placed on
+   * the NVR here: the call starts when the route is opened. The answer carries
+   * the cell map, so the caller knows which camera is in which cell. A refusal
+   * names its reason and opens nothing.
+   */
+  async #layoutStreamToken(request: IncomingMessage, serial: string, response: ServerResponse): Promise<void> {
+    let asked: NvrLayoutRequest;
+    try { asked = layoutRequestBody(await readJson(request)); }
+    catch { return json(response, 400, { error: "Invalid layout request" }); }
+    if (!this.state.hasStation(serial)) return json(response, 404, { error: "HomeBase not found" });
+    const answer = this.provider.nvrLayout?.(serial, asked) ?? { refusal: "unavailable" as const };
+    if ("refusal" in answer) return json(response, 409, { error: LAYOUT_REFUSALS[answer.refusal], reason: answer.refusal });
+    const query = layoutQuery(answer);
+    const expiresAt = Math.floor(Date.now() / 1_000) + STREAM_TOKEN_LIFETIME_SECONDS;
+    const token = this.config.apiToken ? createNativeStreamToken(layoutTokenSubject(serial, query), expiresAt, this.config.apiToken) : null;
+    if (token) query.set(STREAM_TOKEN_QUERY, token);
+    const { plan } = answer;
+    response.setHeader("Cache-Control", "no-store");
+    return json(response, 200, {
+      path: `/api/stations/${encodeURIComponent(serial)}/live-layout-native.annexb?${query.toString()}`, expiresAt, profile: "native", view: "layout",
+      layout: plan.layout, width: plan.width, height: plan.height, rows: plan.rows, columns: plan.columns,
+      cells: plan.cells.map((cell, index) => {
+        const camera = answer.cameras[index]!;
+        const lens = this.state.hasCamera(camera) && this.state.getCamera(camera).nvrLayoutLenses === 2 ? (cell.sensor ? "movable" : "fixed") : null;
+        return { camera, lens, row: cell.row, column: cell.column, x: cell.x, y: cell.y, width: cell.width, height: cell.height };
+      }),
+    });
+  }
+
+  /**
+   * Serve one NVR's layout from its signed route. Viewers of the same layout
+   * share one call; a different layout replaces it. A layout that can't be
+   * placed or admitted now is refused before any call.
+   */
+  async #layoutStream(serial: string, params: URLSearchParams, response: ServerResponse): Promise<void> {
+    let asked: NvrLayoutRequest;
+    try { asked = layoutRequestQuery(params); }
+    catch { return json(response, 400, { error: "Invalid layout route" }); }
+    if (!this.state.hasStation(serial)) return json(response, 404, { error: "HomeBase not found" });
+    const answer = this.provider.nvrLayout?.(serial, asked) ?? { refusal: "unavailable" as const };
+    if ("refusal" in answer) return json(response, 409, { error: LAYOUT_REFUSALS[answer.refusal], reason: answer.refusal });
+    logger.info("camera_media_request", `model=${safeCameraModel(this.state.getStation(serial).model)} operation=layout_native layout=${answer.plan.layout} cells=${answer.plan.cells.length}`);
+    return await this.streams.addNativeLayoutClient(serial, asked, layoutQuery(answer).toString(), response);
+  }
+
   async #captureSnapshot(serial: string, response: ServerResponse): Promise<void> {
     if (!this.state.hasCamera(serial)) return json(response, 404, { error: "Camera not found" });
     if (!this.state.getCamera(serial).streamSupported) {
@@ -2296,4 +2355,58 @@ function equalSecret(actual: string, expected: string): boolean {
   const actualBytes = Buffer.from(actual);
   const expectedBytes = Buffer.from(expected);
   return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
+}
+
+/** What each layout refusal tells the caller, without camera names. */
+const LAYOUT_REFUSALS: Readonly<Record<NvrLayoutCallRefusal, string>> = {
+  no_cameras: "Choose at least one camera",
+  too_many_cameras: "One layout holds up to nine cameras",
+  layout_too_small: "The chosen layout has fewer cells than cameras",
+  duplicate_camera: "Each camera and lens can appear only once",
+  unavailable: "Layouts are unavailable on this NVR",
+  not_on_nvr: "A chosen camera is not on this NVR",
+  not_stitchable: "A chosen camera or lens can't be shown in a layout",
+  call_budget: "The NVR has no free call for the layout",
+  busy: "The NVR is busy with controls or other media",
+};
+
+const LAYOUT_LENSES = { fixed: 0, movable: 1 } as const;
+
+/** Read a layout request body: a layout name or "auto", and up to nine cameras, each with an optional lens. */
+function layoutRequestBody(body: Record<string, unknown>): NvrLayoutRequest {
+  const { layout, cells } = body;
+  if (Object.keys(body).some(key => key !== "layout" && key !== "cells")) throw new SyntaxError("Unexpected layout field");
+  if (layout !== "auto" && (typeof layout !== "string" || !Object.hasOwn(NVR_LAYOUTS, layout))) throw new SyntaxError("Invalid layout");
+  if (!Array.isArray(cells) || cells.length > 16) throw new SyntaxError("Invalid layout cells");
+  return { layout: layout as NvrLayoutName | "auto", cells: cells.map(cell => {
+    if (typeof cell !== "object" || cell === null || Array.isArray(cell)) throw new SyntaxError("Invalid layout cell");
+    const { camera, lens } = cell as Record<string, unknown>;
+    if (Object.keys(cell).some(key => key !== "camera" && key !== "lens")) throw new SyntaxError("Unexpected layout cell field");
+    if (typeof camera !== "string" || !camera || camera.length > 64) throw new SyntaxError("Invalid layout camera");
+    if (lens !== undefined && lens !== null && lens !== "fixed" && lens !== "movable") throw new SyntaxError("Invalid layout lens");
+    return { camera, lens: lens === "fixed" || lens === "movable" ? LAYOUT_LENSES[lens] : null };
+  }) };
+}
+
+/** The route's query for a placed layout: its resolved layout and each cell's camera and lens, in cell order. */
+function layoutQuery(answer: NvrLayoutAnswer): URLSearchParams {
+  return new URLSearchParams({ layout: answer.plan.layout,
+    cells: answer.plan.cells.map((cell, index) => `${answer.cameras[index]!}.${cell.sensor}`).join(",") });
+}
+
+/** Read a layout route's query back into the request it was signed for. */
+function layoutRequestQuery(params: URLSearchParams): NvrLayoutRequest {
+  const layout = params.get("layout"), cells = params.get("cells");
+  if (params.getAll("layout").length !== 1 || params.getAll("cells").length !== 1 || !layout || !cells
+    || !Object.hasOwn(NVR_LAYOUTS, layout)) throw new SyntaxError("Invalid layout route");
+  return { layout: layout as NvrLayoutName, cells: cells.split(",").map(cell => {
+    const dot = cell.lastIndexOf("."), camera = cell.slice(0, dot), lens = cell.slice(dot + 1);
+    if (dot < 1 || (lens !== "0" && lens !== "1")) throw new SyntaxError("Invalid layout route");
+    return { camera, lens: lens === "1" ? 1 : 0 };
+  }) };
+}
+
+/** What a layout route's signature covers: the NVR, and the layout and cells it shows. A plain serial never matches. */
+function layoutTokenSubject(serial: string, params: URLSearchParams): string {
+  return JSON.stringify([serial, "layout", params.get("layout"), params.get("cells")]);
 }
