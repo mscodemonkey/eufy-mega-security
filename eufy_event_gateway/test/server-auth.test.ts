@@ -255,6 +255,7 @@ test("offers a new code only while a verification is pending", async () => {
     const page = await (await fetch(url)).text();
     assert.match(page, /<form id="resend-form" method="post" action=""><input type="hidden" name="resend" value="1">/);
     assert.match(page, />Send a new code</);
+    assert.match(page, /<p>If the code has expired or no email arrived, ask Eufy for a new one\. Each new code replaces the one before\.<\/p>/);
     assert.match(page, /Requesting code\.\.\./);
     pending = false;
     assert.doesNotMatch(await (await fetch(url)).text(), /name="resend"/);
@@ -265,6 +266,30 @@ test("offers a new code only while a verification is pending", async () => {
     const page = await (await fetch(url)).text();
     assert.match(page, /id="verification-form"/);
     assert.doesNotMatch(page, /name="resend"/);
+  });
+});
+
+test("greys out Send a new code with a countdown until it can be used", async () => {
+  let wait = 42;
+  const captcha: CaptchaProvider = {
+    getCaptchaChallenge: () => null,
+    isVerificationRequired: () => true,
+    submitCaptcha: async () => { assert.fail("CAPTCHA must not be submitted"); },
+    submitVerification: async () => { assert.fail("verification must not be submitted"); },
+    requestVerificationCode: async () => { wait = 60; },
+    verificationCodeRequestDelaySeconds: () => wait,
+  };
+  await withAuthServer(captcha, async url => {
+    const waiting = await (await fetch(url)).text();
+    assert.match(waiting, /<button id="resend-submit" type="submit" data-wait="42" disabled>Send a new code in 42 s<\/button>/);
+    assert.match(waiting, /button\.disabled=false;button\.textContent="Send a new code"/, "the page enables it when the countdown ends");
+    const sent = await (await post(url, "resend=1")).text();
+    assert.match(sent, /<p role="status">A new code was requested\./);
+    assert.match(sent, /data-wait="60" disabled>Send a new code in 60 s</);
+    for (const value of [0, -5, Number.NaN]) {
+      wait = value;
+      assert.match(await (await fetch(url)).text(), /<button id="resend-submit" type="submit">Send a new code<\/button>/);
+    }
   });
 });
 
@@ -285,10 +310,10 @@ test("reports a new code request, its spacing and a refusal without submitting a
   };
   await withAuthServer(captcha, async url => {
     const sent = await (await post(url, "resend=1")).text();
-    assert.match(sent, /<p role="status">A new code was requested\. Enter the code from the newest Eufy email\.<\/p>/);
+    assert.match(sent, /<p role="status">A new code was requested\. It replaces the earlier code, so enter the code from the newest Eufy email\.<\/p>/);
     assert.match(sent, /id="verification-form"/);
     const spaced = await (await post(url, "resend=1")).text();
-    assert.match(spaced, /A new code was requested less than a minute ago\. Check your email, or try again in 42 seconds\./);
+    assert.match(spaced, /Eufy sent a code less than a minute ago\. Check your email, or try again in 42 seconds\./);
     assert.doesNotMatch(spaced, /could not send/);
     assert.match(await (await post(url, "resend=1")).text(), /Eufy could not send a new code: Mega request failed \(100: fixture\) operation=login/);
     assert.match(await (await post(url, "resend=1")).text(), /Video sign-in preparation is waiting for this code\. Restart the app to ask for a new one\./);
@@ -309,7 +334,7 @@ for (const refusal of ["Eufy did not accept the verification code", "Mega reques
     await withAuthServer(captcha, async url => {
       const body = await (await post(url, "code=111111")).text();
       const detail = refusal.startsWith("Eufy") ? "" : `: ${refusal}`;
-      assert.ok(body.includes(`Eufy did not accept the verification code${detail}. If it has expired or was mistyped, select Send a new code and enter the code from the newest email.`));
+      assert.ok(body.includes(`Eufy did not accept the verification code${detail}. Only the code in the newest Eufy email works. If it has expired or was mistyped, select Send a new code.`));
       assert.doesNotMatch(body, /code: Eufy did not accept/);
       assert.match(body, /name="resend"/);
       pending = false;

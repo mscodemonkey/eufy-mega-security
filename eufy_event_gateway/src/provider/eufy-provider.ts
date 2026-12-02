@@ -5828,6 +5828,17 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   }
 
   /**
+   * Whole seconds until another code may be requested: 60 s after the last
+   * request and after the last code email this process asked for. A restored
+   * verification's email time is unknown, so only the request spacing applies.
+   */
+  verificationCodeRequestDelaySeconds(): number {
+    const emailAge = this.#client.verificationEmailAgeMilliseconds();
+    const remaining = Math.max(this.#verificationCodeRequestAllowedAt - performance.now(), emailAge === null ? 0 : 60_000 - emailAge);
+    return Math.max(0, Math.ceil(remaining / 1_000));
+  }
+
+  /**
    * Ask Eufy to email a replacement code. Eufy sends a code only after a login
    * without one, and neither a pending verification restored at startup nor a
    * refused code logs in again. The forced login keeps the installed device
@@ -5836,11 +5847,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   async requestVerificationCode(): Promise<void> {
     this.#assertRtcPreparationIdle();
     if (!this.#verificationRequired || !this.#events) throw new Error("No Eufy verification is waiting for a code");
-    const now = performance.now();
-    if (now < this.#verificationCodeRequestAllowedAt) {
-      throw new VerificationCodeCooldownError(Math.ceil((this.#verificationCodeRequestAllowedAt - now) / 1_000));
-    }
-    this.#verificationCodeRequestAllowedAt = now + 60_000;
+    const wait = this.verificationCodeRequestDelaySeconds();
+    if (wait > 0) throw new VerificationCodeCooldownError(wait);
+    this.#verificationCodeRequestAllowedAt = performance.now() + 60_000;
     const generation = this.#startupGeneration;
     logger.info("verification_code_requested", "Signing in again so Eufy emails a new code");
     let result;

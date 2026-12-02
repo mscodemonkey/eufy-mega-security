@@ -474,11 +474,13 @@ test("a restored or refused verification gets a new email code only from a force
     return new Response(JSON.stringify({ code: 0, data: { auth_token: "full-token", user_id: "fixture-user", token_expires_at: 2_000_000_000 } }));
   };
   const saved = async (): Promise<Record<string, unknown>> => JSON.parse(await readFile(sessionPath, "utf8"));
+  let clock = 1_700_000_000_000;
   const client = new MegaClient({ email: "fixture@example.invalid", password: "redacted", country: "AU",
-    persistentDirectory: directory, minimumRequestIntervalMs: 0, now: () => 1_700_000_000_000, fetch: fakeFetch });
+    persistentDirectory: directory, minimumRequestIntervalMs: 0, now: () => clock, fetch: fakeFetch });
   try {
     assert.deepEqual(await client.connect(), { state: "verification-required" });
     assert.equal(requests.length, 0, "a restored pending verification neither signs in nor requests an email");
+    assert.equal(client.verificationEmailAgeMilliseconds(), null, "so this process does not know when its email was sent");
 
     await assert.rejects(client.connect("111111"), /26006/);
     assert.deepEqual(requests.map(request => request.path), ["/passport/validate_email", "/passport/login"]);
@@ -486,6 +488,7 @@ test("a restored or refused verification gets a new email code only from a force
     assert.equal((await saved()).verificationPending, true);
     assert.deepEqual(await client.connect(), { state: "verification-required" });
     assert.equal(requests.length, 2, "a refused code leaves the same pending verification");
+    assert.equal(client.verificationEmailAgeMilliseconds(), null, "and sends no email");
 
     requests.length = 0;
     assert.deepEqual(await client.connect(undefined, undefined, true), { state: "verification-required" });
@@ -497,6 +500,8 @@ test("a restored or refused verification gets a new email code only from a force
     assert.equal((await saved()).openUdid, "fixture-device");
     assert.equal((await saved()).authToken, "second-limited-token");
     assert.equal((await saved()).verificationPending, true);
+    clock += 25_000;
+    assert.equal(client.verificationEmailAgeMilliseconds(), 25_000, "the new email's age is measured from its request");
 
     requests.length = 0;
     assert.deepEqual(await client.connect("222222"), { state: "authenticated" });

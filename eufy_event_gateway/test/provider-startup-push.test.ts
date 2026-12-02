@@ -1444,19 +1444,49 @@ test("a restored verification asks for a new code with one forced sign-in and sp
   try {
     await f.provider.start(f.events);
     assert.equal(f.provider.isVerificationRequired(), true);
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 0, "a restored verification's email time is unknown, so it may be replaced at once");
     await f.provider.requestVerificationCode();
     assert.deepEqual(calls, [[undefined], [undefined, undefined, true]]);
     assert.equal(f.provider.isVerificationRequired(), true);
     assert.equal(f.provider.getCaptchaChallenge(), null);
     assert.equal(f.connections.at(-1)?.state, "authentication-required");
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 60);
     await assert.rejects(f.provider.requestVerificationCode(), cooldown(60));
     offset = 59_000;
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 1);
     await assert.rejects(f.provider.requestVerificationCode(), cooldown(1));
     assert.equal(calls.length, 2);
     offset = 60_001;
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 0);
     await f.provider.requestVerificationCode();
     assert.deepEqual(calls.at(-1), [undefined, undefined, true]);
     assert.equal(inventory.mock.callCount(), 0);
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
+test("the new code countdown runs from the last code email, which the spacing also enforces", async context => {
+  const f = discoveryFixture(context);
+  let age: number | null = 20_000;
+  context.mock.method(MegaClient.prototype, "verificationEmailAgeMilliseconds", () => age);
+  const calls: unknown[][] = [];
+  context.mock.method(MegaClient.prototype, "connect", async (...args: unknown[]) => {
+    calls.push(args);
+    if (args[2] === true) age = 0;
+    return { state: "verification-required" as const };
+  });
+  try {
+    await f.provider.start(f.events);
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 40, "the email sent by the start-up sign-in counts");
+    await assert.rejects(f.provider.requestVerificationCode(),
+      (error: unknown) => error instanceof VerificationCodeCooldownError && error.retryAfterSeconds === 40);
+    assert.equal(calls.length, 1, "the spacing refuses before signing in");
+    age = 59_500;
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 1);
+    age = 60_000;
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 0);
+    await f.provider.requestVerificationCode();
+    assert.deepEqual(calls.at(-1), [undefined, undefined, true]);
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 60, "and so does the replacement email");
   } finally { await f.provider.close(); f.state.close(); }
 });
 

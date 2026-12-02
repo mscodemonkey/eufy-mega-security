@@ -1515,11 +1515,21 @@ export class GatewayServer {
     const content = challenge
       ? `<p>Eufy needs you to solve this one-time challenge.</p><img src="${captchaDataUri(challenge.image)}" alt="Eufy CAPTCHA"><form method="post" action=""><input type="hidden" name="challenge_version" value="${this.#captchaFormVersion(challenge)}"><label for="answer">Characters shown</label><input id="answer" name="answer" required maxlength="32" autocomplete="off" autocapitalize="none"><button type="submit">Connect to Eufy</button></form>`
       : this.captchaProvider?.isVerificationRequired()
-        ? `<p>Eufy sent a six-digit verification code to your account email.</p><form id="verification-form" method="post" action=""><label for="code">Verification code</label><input id="code" name="code" required minlength="6" maxlength="6" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code"><button id="verification-submit" type="submit">Verify and connect</button></form><script>document.getElementById("verification-form").addEventListener("submit",()=>{const button=document.getElementById("verification-submit");button.disabled=true;button.textContent="Checking code...";});</script>${this.captchaProvider?.requestVerificationCode ? `<p>If the code has expired or no email arrived, ask Eufy for a new one.</p><form id="resend-form" method="post" action=""><input type="hidden" name="resend" value="1"><button id="resend-submit" type="submit">Send a new code</button></form><script>document.getElementById("resend-form").addEventListener("submit",()=>{const button=document.getElementById("resend-submit");button.disabled=true;button.textContent="Requesting code...";});</script>` : ""}`
+        ? `<p>Eufy sent a six-digit verification code to your account email.</p><form id="verification-form" method="post" action=""><label for="code">Verification code</label><input id="code" name="code" required minlength="6" maxlength="6" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code"><button id="verification-submit" type="submit">Verify and connect</button></form><script>document.getElementById("verification-form").addEventListener("submit",()=>{const button=document.getElementById("verification-submit");button.disabled=true;button.textContent="Checking code...";});</script>${this.captchaProvider?.requestVerificationCode ? this.#newCodeForm(this.captchaProvider) : ""}`
       : connection.state === "connected"
         ? `<p><strong>Connected to Eufy.</strong></p><p>The gateway is ready. Return to Home Assistant to review your cameras and entities.</p><a class="button" href="/config/integrations/integration/eufy_event_gateway" target="_top">View Eufy integration</a>`
         : `<p>No authentication challenge is waiting.</p><p>Current connection: <strong>${escapeHtml(connection.state)}</strong>${connection.detail ? `; ${escapeHtml(connection.detail)}` : ""}.</p>`;
     return html(response, 200, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Eufy Mega Security</title><style>body{font:16px system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1.25rem;color:#202124}main{border:1px solid #ddd;border-radius:12px;padding:1.5rem}img{display:block;max-width:100%;margin:1rem 0;border:1px solid #ddd}label,input,button{display:block;width:100%;box-sizing:border-box}input,button,.button{font:inherit;padding:.75rem;margin:.4rem 0 1rem}.button{display:inline-block;width:auto;border-radius:999px;background:#03a9f4;color:#fff;text-decoration:none}button{cursor:pointer}</style><main><h1>Eufy Mega Security</h1>${message ? `<p role="status">${escapeHtml(message)}</p>` : ""}${content}<p><a href="diagnostics">Open diagnostics</a></p></main></html>`);
+  }
+
+  /** Grey out Send a new code until the provider's spacing allows it, and count down to that on the page. */
+  #newCodeForm(provider: CaptchaProvider): string {
+    const reported = Math.ceil(Number(provider.verificationCodeRequestDelaySeconds?.() ?? 0));
+    const wait = Number.isFinite(reported) ? Math.min(3_600, Math.max(0, reported)) : 0;
+    const button = wait > 0
+      ? `<button id="resend-submit" type="submit" data-wait="${wait}" disabled>Send a new code in ${wait} s</button>`
+      : `<button id="resend-submit" type="submit">Send a new code</button>`;
+    return `<p>If the code has expired or no email arrived, ask Eufy for a new one. Each new code replaces the one before.</p><form id="resend-form" method="post" action=""><input type="hidden" name="resend" value="1">${button}</form><script>{const form=document.getElementById("resend-form"),button=document.getElementById("resend-submit"),until=Date.now()+Number(button.dataset.wait||0)*1000;const tick=()=>{const left=Math.ceil((until-Date.now())/1000);if(left>0){button.textContent="Send a new code in "+left+" s";setTimeout(tick,500);}else{button.disabled=false;button.textContent="Send a new code";}};if(button.disabled)tick();form.addEventListener("submit",()=>{button.disabled=true;button.textContent="Requesting code...";});}</script>`;
   }
 
   async #submitCaptcha(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -1569,12 +1579,13 @@ export class GatewayServer {
       return this.#authenticationPage(response, "Verification accepted.");
     } catch (error) {
 
-      // A refused code leaves the same verification pending, so point to the
-      // only step that can replace it instead of leaving a dead prompt.
+      // A refused code leaves the same verification pending, and Eufy retires
+      // an older code once a new one is sent, so point to the newest email and
+      // to the only step that can replace it instead of leaving a dead prompt.
       const detail = safeError(error).replace(/\.$/, "");
       const refused = detail === "Eufy did not accept the verification code" ? `${detail}.` : `Eufy did not accept the verification code: ${detail}.`;
       const next = this.captchaProvider.requestVerificationCode && this.captchaProvider.isVerificationRequired()
-        ? " If it has expired or was mistyped, select Send a new code and enter the code from the newest email." : "";
+        ? " Only the code in the newest Eufy email works. If it has expired or was mistyped, select Send a new code." : "";
       return this.#authenticationPage(response, refused + next);
     } finally {
       if (this.#verificationSubmission === submission) this.#verificationSubmission = null;
@@ -1591,7 +1602,7 @@ export class GatewayServer {
       await request;
       return this.#authenticationPage(response, provider.getCaptchaChallenge()
         ? "Eufy asked for a CAPTCHA before it sends a new code. Solve it below."
-        : provider.isVerificationRequired() ? "A new code was requested. Enter the code from the newest Eufy email." : "");
+        : provider.isVerificationRequired() ? "A new code was requested. It replaces the earlier code, so enter the code from the newest Eufy email." : "");
     } catch (error) {
       return this.#authenticationPage(response, error instanceof VerificationCodeCooldownError ? error.message
         : error instanceof GeneralRtcPreparationError ? "Video sign-in preparation is waiting for this code. Restart the app to ask for a new one."

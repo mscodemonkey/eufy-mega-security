@@ -213,6 +213,9 @@ export class MegaClient {
   readonly #experimentalGeneralRtc: boolean;
   #lastRequestAt = 0;
   #connectionFlight: { readonly arguments: string; readonly promise: Promise<MegaAuthResult> } | null = null;
+
+  /** When this process last asked Eufy to email a code; a restored verification's email time is unknown. */
+  #verificationEmailSentAt: number | null = null;
   #requestTail: Promise<unknown> = Promise.resolve();
   #requestLifetime = new AbortController();
   readonly #identityFlights = new Map<string, Promise<MegaIdentity>>();
@@ -411,6 +414,11 @@ export class MegaClient {
     return this.#pendingCaptcha;
   }
 
+  /** Milliseconds since this process last asked Eufy to email a verification code, or null if it has not. */
+  verificationEmailAgeMilliseconds(): number | null {
+    return this.#verificationEmailSentAt === null ? null : Math.max(0, this.#now() - this.#verificationEmailSentAt);
+  }
+
   /** Return true only while the cached token has a one-minute safety margin. */
   get isAuthenticated(): boolean {
     return this.#session !== null && this.#session.verificationPending !== true && this.#session.authToken.length > 0 &&
@@ -503,11 +511,14 @@ export class MegaClient {
     }
 
     if (verificationPending) {
-      if (!verificationCode) await this.#call("push", "/app/sendmsg/verify_code", {
-        message_type: 2,
-        biz_type: 1004,
-        transaction: `${this.#now()}`,
-      }, false);
+      if (!verificationCode) {
+        await this.#call("push", "/app/sendmsg/verify_code", {
+          message_type: 2,
+          biz_type: 1004,
+          transaction: `${this.#now()}`,
+        }, false);
+        this.#verificationEmailSentAt = this.#now();
+      }
       await this.#save();
       return { state: "verification-required" };
     }

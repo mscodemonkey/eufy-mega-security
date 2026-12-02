@@ -103,7 +103,7 @@ test("every public effect method refuses before inspecting its arguments", async
   const f = await fixture(context);
   f.connect.mock.mockImplementation(async () => await new Promise<never>(() => {}));
   f.provider.prepareGeneralRtc("synthetic-one");
-  const permitted = new Set(["constructor", "close", "submitCaptcha", "submitVerification", "getCaptchaChallenge", "isVerificationRequired",
+  const permitted = new Set(["constructor", "close", "submitCaptcha", "submitVerification", "getCaptchaChallenge", "isVerificationRequired", "verificationCodeRequestDelaySeconds",
     "streamDiagnostic", "plannedHlsRemainingMilliseconds", "retireManualLightState", "modelControlTrials", "modelControlTrialAdmission", "nvrLiveSettingAdmitted", "nvrSharedLensViewsAdmitted", "nvrMultiViewAdmitted", "mainLensViewAdmitted", "setNvrLiveMediaChecks", "prepareGeneralRtc", "generalRtcPrepareStatus"]);
   assert.equal(f.provider.nvrSharedLensViewsAdmitted("missing"), false, "admission reads no device or account state over the network");
   assert.equal(f.provider.nvrMultiViewAdmitted("missing"), false, "nor does the multi-view's");
