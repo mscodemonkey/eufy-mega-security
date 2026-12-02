@@ -31,6 +31,7 @@ import type { CloudHistoryQuery, CloudHistoryRecord } from "../mega/cloud-histor
 import type { CloudCalendarQuery, CloudCalendarResult } from "../mega/cloud-calendar.js";
 import type { Readable } from "node:stream";
 import type { StoredRecordingSummary } from "../stream/stored-recordings.js";
+import type { NvrLayoutAnswer, NvrLayoutCallRefusal, NvrLayoutRequest } from "../stream/nvr-protocol.js";
 
 import type { CameraCapabilityManifest, CameraIdentity, CameraPresetPosition, DetectionKind, DeviceCapabilityManifest, EventReceiverState, HomeBaseState, InventoryDiagnostic, PushDiagnostic, SecuritySensorState, StreamDiagnostic, VideoCodec } from "../domain/types.js";
 
@@ -101,6 +102,15 @@ export interface CameraProvider {
 
   /** Read current exact E340/HB3 derived-view admission without opening media. */
   mainLensViewAdmitted?(serial: string): boolean;
+
+  /** Read whether one T8N00 offers layouts on request, without opening media. */
+  nvrLayoutsAdmitted?(stationSerial: string): boolean;
+
+  /** Place a requested layout and say whether a call for it could be admitted now, without placing one. */
+  nvrLayout?(stationSerial: string, request: NvrLayoutRequest): NvrLayoutAnswer | { readonly refusal: NvrLayoutCallRefusal };
+
+  /** Open one T8N00's layout on its own native call, within its call budget, replacing the NVR's open layout. */
+  openNvrLayoutCall?(stationSerial: string, request: NvrLayoutRequest): Promise<NvrLensCall>;
 
   /** Open one lens on its own native NVR call for a pane, within the NVR's call budget. */
   openNvrLensCall?(serial: string, lens: SharedLens): Promise<NvrLensCall>;

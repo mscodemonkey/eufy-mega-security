@@ -12,8 +12,8 @@ import type { VideoCodec } from "../domain/types.js";
 import type { VideoViewerResponse } from "./live-transport-muxer.js";
 import type { SharedLens } from "./shared-lens-views.js";
 
-/** What one native view shows: an S4 lens for a pane, or an NVR's multi-view. */
-export type NativeView = SharedLens | "multiview";
+/** What one native view shows: an S4 lens for a pane, an NVR's multi-view, or its layout. */
+export type NativeView = SharedLens | "multiview" | "layout";
 
 /** One provider-owned native call for one lens or a multi-view. Closing it hangs up the call. */
 export interface NvrLensCall {
@@ -38,7 +38,7 @@ export interface NativeLensCache {
 }
 
 /** Content-free reasons a native view ended, for the gateway log. */
-export type NativeLensCloseReason = "clients_closed" | "source_ended" | "start_failed" | "admission_changed" | "gateway_closed";
+export type NativeLensCloseReason = "clients_closed" | "source_ended" | "start_failed" | "admission_changed" | "gateway_closed" | "replaced";
 
 /** Largest unsent response queue before one slow viewer is closed on its own. */
 const MAX_CLIENT_QUEUE_BYTES = 4 * 1024 * 1024;

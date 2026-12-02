@@ -102,3 +102,41 @@ get_cloud_recording_dates:
       example: "2026-10"
       selector:
         text:
+
+set_nvr_layout:
+  name: Set NVR layout
+  description: Choose the cameras an NVR's Layout camera shows, and optionally the layout. Returns the cell map. Every viewer sees the new picture; nothing is started on the NVR until the camera is watched.
+  target:
+    entity:
+      integration: eufy_event_gateway
+      domain: camera
+  fields:
+    cameras:
+      name: Cameras
+      description: One to nine cameras on this NVR. They take cells in channel order.
+      required: true
+      selector:
+        entity:
+          integration: eufy_event_gateway
+          domain: camera
+          multiple: true
+    layout:
+      name: Layout
+      description: auto picks the layout with the fewest cells for the cameras. A layout with too few cells is refused. Left out, the current choice is kept.
+      required: false
+      selector:
+        select:
+          options:
+            - auto
+            - single
+            - stacked_2
+            - stacked_3
+            - grid_2x2
+            - grid_3x3
+    lenses:
+      name: Lenses
+      description: The lens an S4 shows, by camera, fixed or movable. Fixed when left out.
+      required: false
+      example: '{"camera.s4": "movable"}'
+      selector:
+        object:
