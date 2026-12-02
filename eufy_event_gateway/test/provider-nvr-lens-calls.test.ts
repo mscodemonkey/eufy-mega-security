@@ -695,6 +695,8 @@ test("a layout's failed start releases its call, and a refused stitch withdraws 
   value.failStarts(null);
   assert.equal(value.provider.nvrLayoutsAdmitted("synthetic-nvr"), false);
   assert.equal(value.provider.nvrMultiViewAdmitted("synthetic-nvr"), false);
+  assert.equal(value.state.getCamera("synthetic-cam0").nvrLayoutLenses, 0, "HA hears the cameras withdrawn at once");
+  assert.equal(value.state.getCamera("synthetic-s4").nvrLayoutLenses, 0);
   assert.deepEqual(value.provider.nvrLayout("synthetic-nvr", layoutOf("auto", cam(0))), { refusal: "unavailable" });
   const pane = await value.provider.openNvrLensCall("synthetic-s4", "fixed");
   assert.equal(value.sensors(value.started).at(-1), "synthetic-s4:0", "the released calls left room, and the panes are unaffected");

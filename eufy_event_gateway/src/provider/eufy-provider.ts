@@ -2847,6 +2847,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     logger.warn("nvr_multiview_unavailable", `reason=stitched_start_refused stage=${failure.stage} detail=${failure.reason} model=${safeLogModel(station.model)} firmware=${firmware}`);
     const state = this.#stations.get(stationSerial);
     if (state) try { this.#events?.station(this.#publishedStation(state)); } catch {}
+
+    // Each camera's layout lenses depend on that admission too, so HA hears its cameras withdrawn at once.
+    for (const device of this.#devices.values()) {
+      if (device.parentSerial !== stationSerial || device.serial === stationSerial) continue;
+      const identity = this.#normalNvrIdentity(device) ?? (isSupportedMegaCamera(device) ? this.#cameraIdentity(device) : this.#nvrTrialIdentity(device));
+      if (identity) try { this.#events?.camera(identity); } catch {}
+    }
   }
 
   #nvrMultiViewRefusalKey(station: MegaInventoryDevice): string {
@@ -6860,6 +6867,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       streamSupported: nvrLive || isPpcsStreamSupported(device, this.#devices, dskPeerSerials) || this.#doorbellRtcBinding(device),
       hlsIdleHandoverSupported: nvrLive,
       mainLensViewSupported: this.mainLensViewAdmitted(device.serial),
+      nvrLayoutLenses: this.#nvrLayoutLenses(device),
       ...(device.model === "T85V0" && device.deviceType === 203 || nvrLive || this.config.experimentalT8420Live && device.model === "T8420" && device.deviceType === 3
         && route?.homeBaseAttached === false ? { startupSnapshotSupported: false } : {}),
       liveAudioExperimental: supportsExperimentalHb2LiveAudio(device, route, isPpcsStreamSupported(device, this.#devices, dskPeerSerials)),
