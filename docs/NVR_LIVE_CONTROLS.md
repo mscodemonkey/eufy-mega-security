@@ -206,11 +206,31 @@ separate from Camera view, so the cell never changes when Camera view does. Like
 Camera view, it changes only while the multi-view is closed, and it returns to
 Fixed when the gateway restarts. The select starts disabled in Home Assistant. A
 cell with no camera stays blank, and a camera that is switched off
-shows the NVR's own "turned off" card. The T8214 (E340) doorbell is left out: it
-plays on its own as both its lenses stacked, but in every grid and stack tried
-it left its cell on "Please wait…", with either lens. The cells are fixed when
-the call starts, so a camera added, removed or rebound ends the call, and Home
-Assistant's retry opens it with the new set.
+shows the NVR's own "turned off" card. The cells are fixed when the call starts,
+so a camera added, removed or rebound ends the call, and Home Assistant's retry
+opens it with the new set.
+
+**The doorbell.** Doorbells (the gateway's doorbell device types; on a T8N00
+today, the T8214 E340) are left out by default. The E340 runs on battery and
+sleeps, and the NVR's stitcher carries its picture but doesn't wake it: left to
+the stitch, its cell stays on "Please wait…" in every grid and stack tried. The
+NVR's optional **Multi-view doorbell** switch, on the NVR's device, puts it in.
+It is a Home Assistant choice, written to neither the NVR nor the doorbell,
+restored across restarts, off by default, and the entity starts disabled. It is
+offered only when a doorbell the NVR plays natively falls within the grid. On,
+each multi-view call first starts the doorbell alone, on the same call, and
+waits for its first picture, at most 8 seconds (the window a camera switch
+gives a slow camera). Then it stops it and sends the stitched start, so it is
+still one call. The doorbell's pictures from that start are not shown. The
+doorbell then takes its cell in channel order like any camera, so on an NVR
+with ten cameras the tenth by channel leaves the grid. If the doorbell refuses
+or sends no picture in time, the gateway logs
+`nvr_multiview_doorbell_wake_missed` and sends the stitched start anyway: its
+cell may stay blank, but the multi-view still opens. A woken doorbell logs
+`nvr_multiview_doorbell_woken` with its time to first picture. Streaming the
+doorbell for as long as the multi-view is watched uses its battery. Changing the
+switch while the multi-view plays stops Home Assistant's stream, and the next
+view opens with the new choice. A recording in progress refuses the change.
 
 The multi-view's call is admitted, shared and closed as a pane's call is. It
 counts as one call in the budget above. It never gives its call to a pane or
@@ -250,8 +270,14 @@ work on one camera's own source.
 
 The gateway route is `/api/stations/<NVR>/live-multiview-native.annexb`, signed
 like the native camera routes; `POST /api/stations/<NVR>/stream-token` with
-`{"profile":"native"}` returns it. The station's `nvrMultiViewSupported` field
-says whether the multi-view is offered.
+`{"profile":"native"}` returns it. With `"doorbell":"on"` as well, it returns
+`/api/stations/<NVR>/live-multiview-doorbell-native.annexb` and `"doorbell":"on"`,
+the route that wakes and shows the doorbell. A camera's token refuses the field.
+The station's `nvrMultiViewSupported` field says whether the multi-view is
+offered, and `nvrMultiViewDoorbellSupported` whether it can hold a doorbell.
+The multi-view and its doorbell route share the NVR's one multi-view call, so
+while one is open the other is refused (`reason=view_reserved`) until its call
+is released.
 
 The stitched start is general: the layout, the cells with their lenses, and the
 size are parameters, so other layouts (a 2x2 grid, or two or three pictures
@@ -266,7 +292,10 @@ closes its call after the gateway's idle grace, and the provider parks or hangs
 up the call as above.
 
 Local tests cover the stitched start for several layouts, the cell rule and the
-doorbell, the lens choice and its independence from Camera view, admission within
+doorbell, the doorbell's wake (alone first on the same call, before the stitched
+start, only when asked; its pictures kept from viewers; a missed or refused wake
+still giving the stitch; cancellation during the wake sending no stitched start),
+the lens choice and its independence from Camera view, admission within
 the budget beside both panes and a view, refusal past it with no call placed, a
 recording view kept untouched, viewers sharing one call, parking and the hang-up
 hold with the panes, the fail-safe on a refused stitched start, the compatibility

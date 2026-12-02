@@ -19,7 +19,7 @@ import type { EventPictureSummary } from "../stream/homebase-event-picture.js";
 import type { EventNameHistorySummary } from "../stream/homebase-event-names.js";
 import type { LocalMotionSummary } from "../stream/local-motion-trial.js";
 import type { C31IndexSummary, C31IndexWindow } from "../stream/c31-recording-index.js";
-import type { NvrLensCall } from "../stream/native-lens-views.js";
+import type { NvrLensCall, NvrMultiViewOptions } from "../stream/native-lens-views.js";
 import type { SharedLens } from "../stream/shared-lens-views.js";
 import type { CameraSettingChange } from "./camera-settings.js";
 import type { E30LockSettingChange } from "../domain/types.js";
@@ -107,8 +107,11 @@ export interface CameraProvider {
   /** Read whether one T8N00 offers its multi-view camera, without opening media. */
   nvrMultiViewAdmitted?(stationSerial: string): boolean;
 
-  /** Open one T8N00's stitched multi-view on its own native call, within its call budget. */
-  openNvrMultiViewCall?(stationSerial: string): Promise<NvrLensCall>;
+  /**
+   * Open one T8N00's stitched multi-view on its own native call, within its
+   * call budget. With `doorbell`, its doorbells take their cells and are woken first.
+   */
+  openNvrMultiViewCall?(stationSerial: string, options?: NvrMultiViewOptions): Promise<NvrLensCall>;
 
 
   /**

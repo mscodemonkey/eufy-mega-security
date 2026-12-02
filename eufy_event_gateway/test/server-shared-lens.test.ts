@@ -165,6 +165,53 @@ test("the multi-view token names the NVR's own unconverted route, needs the nati
   } finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("the multi-view's doorbell choice signs its own route, only where the NVR has a doorbell to show, and never for a camera", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "multiview-doorbell-http-")), state = new GatewayState();
+  const nvr = { serial: "station", name: "Synthetic NVR", model: "T8N00", firmware: null, available: true, cameraRouteReady: false,
+    controlsSupported: false, guardModeControlSupported: false, stateReadSupported: false, homeBaseSirenControlSupported: false, connected: false,
+    guardMode: null, guardModeNames: {}, effectiveMode: null, alarmActive: null, alarmVolume: null, promptVolume: null, alarmTone: null,
+    storageSupported: [], storage: { sd: null, emmc: null, hdd: null }, nvrMultiViewSupported: true, nvrMultiViewDoorbellSupported: true };
+  state.registerStation(nvr);
+  state.registerCamera({ serial: "test", name: "Synthetic", model: "T8E00", stationSerial: "station", streamSupported: true, doorbellSupported: false });
+  const opened: unknown[] = [];
+  const streams = {
+    addNativeMultiViewClient: async (serial: string, response: import("node:http").ServerResponse, options?: { doorbell?: boolean }) => {
+      opened.push([serial, options]); response.writeHead(200); response.end("grid");
+    },
+    addClient: async () => assert.fail("No camera stream"),
+  } as unknown as LiveStreamManager;
+  const provider = { nvrMultiViewAdmitted: (serial: string) => serial === "station" } as unknown as CameraProvider;
+  const snapshots = new SnapshotStore(directory);
+  await snapshots.initialize();
+  const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture" }, state, snapshots, streams, provider, null);
+  try {
+    await server.listen(); const base = `http://127.0.0.1:${server.port}/api`;
+    const headers = { authorization: "Bearer fixture", "content-type": "application/json" };
+    const token = async (body: string, path = "stations/station") => await fetch(`${base}/${path}/stream-token`, { method: "POST", headers, body });
+    assert.equal((await token('{"profile":"native","doorbell":"yes"}')).status, 400);
+    assert.equal((await token('{"profile":"native","doorbell":"on"}', "cameras/test")).status, 400, "a camera takes no doorbell choice");
+    const plain = await (await token('{"profile":"native","audio":"off","doorbell":"off"}')).json();
+    assert.equal(new URL(plain.path, base).pathname, "/api/stations/station/live-multiview-native.annexb");
+    assert.equal(plain.doorbell, undefined);
+    const response = await token('{"profile":"native","audio":"off","doorbell":"on"}');
+    assert.equal(response.status, 200); assert.equal(response.headers.get("cache-control"), "no-store");
+    const result = await response.json();
+    assert.deepEqual([result.profile, result.view, result.doorbell], ["native", "multiview", "on"]);
+    const url = new URL(result.path, base);
+    assert.equal(url.pathname, "/api/stations/station/live-multiview-doorbell-native.annexb");
+    assert.equal(await (await fetch(url)).text(), "grid");
+    assert.equal(await (await fetch(new URL(plain.path, base))).text(), "grid");
+    assert.deepEqual(opened, [["station", { doorbell: true }], ["station", { doorbell: false }]]);
+    const compatibleToken = createStreamToken("station", Math.floor(Date.now() / 1000) + 60, "fixture");
+    assert.equal((await fetch(`${base}/stations/station/live-multiview-doorbell-native.annexb?access_token=${compatibleToken}`)).status, 401);
+    assert.equal((await fetch(`${base}/stations/station/live-multiview-doorbell-native.annexb`)).status, 401);
+    state.registerStation({ ...nvr, nvrMultiViewDoorbellSupported: false });
+    assert.equal((await token('{"profile":"native","doorbell":"on"}')).status, 409, "no doorbell to show");
+    assert.equal((await fetch(url)).status, 409);
+    assert.equal(opened.length, 2);
+  } finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("the multi-view lens choice is a closed body, needs the bearer token, and returns the camera's new state", async () => {
   const directory = await mkdtemp(join(tmpdir(), "multiview-lens-http-")), state = new GatewayState();
   state.registerCamera({ serial: "test", name: "Synthetic", model: "T8E00", stationSerial: "station", streamSupported: true, doorbellSupported: false });

@@ -200,8 +200,8 @@ test('a stitch past its cells, beyond the decodable size, or with a repeated or 
   assert.equal(nvrStitchValid({ mode: 3, width: 3840, height: 2160, cells: [cell(9, 0), cell(9, 1)] }), true, 'both lenses of one camera may share a grid');
 });
 
-test('every camera behind an NVR can fill a stitched cell with its lens, the S4 with either, and the doorbell with neither', () => {
-  assert.deepEqual(nvrStitchLenses('T8214', 94), [], 'the E340 never fills a stitched cell, with either sensor');
+test('every camera behind an NVR can fill a stitched cell with its lens, the S4 with either, and the doorbell with its top lens', () => {
+  assert.deepEqual(nvrStitchLenses('T8214', 94), [0], 'the E340 fills its cell with its top lens once woken');
   assert.deepEqual(nvrStitchLenses('T8E00', 301), [0, 1], 'the S4 can show Fixed or Movable');
   for (const [model, type] of [['T8416', 104], ['T8P10', 303], ['T8140', 14], ['T8172', 89]] as const) assert.deepEqual(nvrStitchLenses(model, type), [0]);
   assert.deepEqual(nvrStitchLenses('T8214', 104), []);

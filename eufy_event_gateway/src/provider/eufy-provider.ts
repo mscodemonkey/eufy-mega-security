@@ -46,7 +46,7 @@ import { E30LockError } from "./e30-lock-protocol.js";
 import { careMonitorPushKind, careMonitorSensorState } from "./care-monitor.js";
 import { E21ControlError, e21Readings, e21PreferenceContracts, e21PreferenceNames, isE21, validateE21Preference } from "./e21-profile.js";
 import { NvrRtcSession, type NvrSwitchTarget } from "../stream/nvr-rtc-session.js";
-import type { NvrLensCall } from "../stream/native-lens-views.js";
+import type { NvrLensCall, NvrMultiViewOptions } from "../stream/native-lens-views.js";
 import type { SharedLens } from "../stream/shared-lens-views.js";
 import { NVR_STITCH_CELLS, NvrTrialError, nvrStitchLenses, nvrTrialSensor, type NvrSource, type NvrStateSummary, type NvrStitch } from "../stream/nvr-protocol.js";
 import { modelControlTrialActions, parseModelControlTrial, runModelControlTrial, type ModelControlRoute, type ModelControlTrial, type ModelControlTrialAdmission, type ModelControlTrialFailureStage, type ModelControlTrialResult, type AlarmStateTrialResult } from "./model-control-trials.js";
@@ -722,8 +722,8 @@ interface NvrOwnCallEntry {
   readonly view: SharedLens | "multiview"; readonly generation: number; session: NvrRtcSession | null;
   idleCall: NvrIdleCall | null; releasing: boolean;
 
-  /** The camera, lens or stitch this call shows, fixed at admission. */
-  readonly source: Pick<NvrSwitchTarget, "camera" | "channel" | "cameraType" | "sensor" | "cells">;
+  /** The camera, lens or stitch this call shows, and any doorbells it wakes first, fixed at admission. */
+  readonly source: Pick<NvrSwitchTarget, "camera" | "channel" | "cameraType" | "sensor" | "cells" | "wake">;
 
   /** Log event prefix and the detail each line carries. */
   readonly event: "nvr_lens_call" | "nvr_multiview_call"; readonly detail: string;
@@ -2534,12 +2534,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    * Open one T8N00's multi-view on its own native call: a single stitched
    * picture of the cameras it can carry, shared by the multi-view camera's
    * viewers. It counts as one call in the budget, and is admitted, parked and
-   * hung up as a pane's call is. A refusal opens nothing.
+   * hung up as a pane's call is. A refusal opens nothing. With `doorbell`, the
+   * NVR's doorbells take their cells and the call wakes each one first.
    */
-  async openNvrMultiViewCall(stationSerial: string): Promise<NvrLensCall> {
+  async openNvrMultiViewCall(stationSerial: string, options: NvrMultiViewOptions = {}): Promise<NvrLensCall> {
     this.#assertRtcPreparationIdle();
     await this.#nvrOwnCallHangUpsFinished(stationSerial);
-    return await this.#runNvrOwnCall(this.#reserveNvrMultiViewCall(stationSerial));
+    return await this.#runNvrOwnCall(this.#reserveNvrMultiViewCall(stationSerial, options.doorbell === true));
   }
 
   /** Wait out a hang-up running on this NVR before admission, as an ordinary view does. */
@@ -2621,10 +2622,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    * Admit one T8N00's multi-view call within its call budget, or refuse it with
    * the reason logged. The cells are fixed here: a camera added, removed or
    * rebound afterwards ends the call, and the viewer's retry gets the new set.
+   * With `doorbell`, each doorbell in the cells is woken first, in cell order.
    */
-  #reserveNvrMultiViewCall(stationSerial: string): NvrOwnCallEntry {
+  #reserveNvrMultiViewCall(stationSerial: string, doorbell: boolean): NvrOwnCallEntry {
     const station = this.#devices.get(stationSerial), key = JSON.stringify([stationSerial, "multiview"]);
-    const cells = station ? this.#nvrMultiViewCells(station) : [];
+    const cells = station ? this.#nvrMultiViewCells(station, doorbell) : [];
     const calls = station ? this.#nvrCallCount(stationSerial) : 0;
     const refusal = this.#nvrOwnCallGatewayRefusal() ?? (!station ? "missing_station" : !this.nvrMultiViewAdmitted(stationSerial) ? "binding"
       : this.#nvrOwnCalls.has(key) ? "view_reserved" : this.#nvrOwnCallStationRefusal(stationSerial, calls));
@@ -2633,13 +2635,16 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       throw new NvrTrialError("admission");
     }
     const first = cells[0]!, layout = this.#nvrMultiViewLayout(cells);
-    return this.#admitNvrOwnCall({ key, device: station, station, view: "multiview", event: "nvr_multiview_call", detail: `cells=${cells.length}`,
+    const wake = cells.filter(cell => isDoorbellDevice(cell)).map(cell => cell.channel!);
+    return this.#admitNvrOwnCall({ key, device: station, station, view: "multiview", event: "nvr_multiview_call",
+      detail: `cells=${cells.length}${wake.length ? ` wake=${wake.length}` : ""}`,
       source: { camera: first.serial, channel: first.channel!, cameraType: first.deviceType!,
         sensor: { ...NVR_MULTIVIEW_PICTURE, cells: cells.map(cell => ({ channel: cell.channel!, sensor: this.#nvrMultiViewLens(cell) })) },
-        cells: cells.map(cell => ({ camera: cell.serial, channel: cell.channel!, cameraType: cell.deviceType! })) },
+        cells: cells.map(cell => ({ camera: cell.serial, channel: cell.channel!, cameraType: cell.deviceType! })),
+        ...wake.length ? { wake } : {} },
       admitted: () => {
         const now = this.#devices.get(stationSerial);
-        return !!now && this.nvrMultiViewAdmitted(stationSerial) && this.#nvrMultiViewLayout(this.#nvrMultiViewCells(now)) === layout;
+        return !!now && this.nvrMultiViewAdmitted(stationSerial) && this.#nvrMultiViewLayout(this.#nvrMultiViewCells(now, doorbell)) === layout;
       } });
   }
 
@@ -2691,7 +2696,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const binding: NvrSwitchTarget = { ...entry.source, liveControls: false, panReceiptOnly: false, audio: false,
       signal: entry.controller.signal, current, ready: () => {},
       onEffectiveMode: observation => { if (entry.session) this.#publishNvrMode(entry.station.serial, entry.session, observation, current); },
-      onTimings: timings => logger.info(`${entry.event}_timings`, `${entry.detail} offer_ms=${timings.offer ?? "none"} channel_open_ms=${timings.channelOpen ?? "none"} media_request_ms=${timings.mediaRequest ?? "none"} first_video_ms=${timings.firstVideo ?? "none"}`) };
+      onTimings: timings => logger.info(`${entry.event}_timings`, `${entry.detail} offer_ms=${timings.offer ?? "none"} channel_open_ms=${timings.channelOpen ?? "none"} media_request_ms=${timings.mediaRequest ?? "none"} first_video_ms=${timings.firstVideo ?? "none"}`),
+
+      // A doorbell that sent no picture in time leaves its cell to the stitch, possibly blank; the multi-view still opens.
+      ...entry.source.wake ? { onWake: (firstPicture: number | null) => {
+        if (firstPicture === null) logger.warn("nvr_multiview_doorbell_wake_missed", entry.detail);
+        else logger.info("nvr_multiview_doorbell_woken", `${entry.detail} first_video_ms=${firstPicture}`);
+      } } : {} };
     const idle = entry.idleCall;
     if (idle) {
       entry.idleCall = null;
@@ -2771,12 +2782,15 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   /**
    * The cameras in one T8N00's multi-view, in cell order: the children it
    * plays natively, in channel order, leaving out models its stitcher can't
-   * carry, up to the 3x3's nine cells. Each S4 shows its Fixed lens.
+   * carry, up to the 3x3's nine cells. Each S4 shows its Fixed lens. Doorbells
+   * (the gateway's doorbell types) sleep on battery and the stitcher doesn't
+   * wake them, so they are left out unless `doorbell` asks for them to be
+   * woken; then each takes its place in channel order like any camera.
    */
-  #nvrMultiViewCells(station: MegaInventoryDevice): MegaInventoryDevice[] {
+  #nvrMultiViewCells(station: MegaInventoryDevice, doorbell = false): MegaInventoryDevice[] {
     const children = [...this.#devices.values()].filter(device => device.parentSerial === station.serial && device.serial !== station.serial);
     return children.filter(device => this.#normalNvrLiveBinding(device, station) && nvrStitchLenses(device.model, device.deviceType).length > 0
-      && children.filter(other => other.channel === device.channel).length === 1)
+      && (doorbell || !isDoorbellDevice(device)) && children.filter(other => other.channel === device.channel).length === 1)
       .sort((a, b) => a.channel! - b.channel!).slice(0, NVR_STITCH_CELLS[NVR_MULTIVIEW_PICTURE.mode]);
   }
 
@@ -7682,7 +7696,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    */
   #publishedStation(station: HomeBaseState): HomeBaseState {
     const device = this.#devices.get(station.serial);
-    if (device?.model === "T8N00" && device.deviceType === 300) return { ...station, nvrMultiViewSupported: this.nvrMultiViewAdmitted(station.serial) };
+    if (device?.model === "T8N00" && device.deviceType === 300) {
+      const admitted = this.nvrMultiViewAdmitted(station.serial);
+      return { ...station, nvrMultiViewSupported: admitted,
+        nvrMultiViewDoorbellSupported: admitted && this.#nvrMultiViewCells(device, true).some(cell => isDoorbellDevice(cell)) };
+    }
     if (device?.model !== "T8010" || device.deviceType !== 0 || !this.config.experimentalModelControls) return station;
     return { ...station, volumeControlsExperimental: true,
       alarmVolumeControlSupported: this.#hb2VolumeTrialReady(station.serial, "alarmVolume"),

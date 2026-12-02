@@ -565,9 +565,12 @@ cells on a single NVR call, which the gateway passes through unconverted. Its
 viewers share that call. It counts as one call in the NVR's call limit beside the
 lens cameras and views, and it is unavailable with H.264 compatibility on. An S4
 shows the lens chosen in its own Multi-view lens select (Fixed by default,
-separate from Camera view). The E340 doorbell is left out, because the NVR leaves
-its cell blank. An NVR that refuses the stitched start has its multi-view
-withdrawn, with one log line. Layouts are measured on one NVR S4 only. See
+separate from Camera view). The E340 doorbell is left out by default, because the
+NVR's grid doesn't wake it and its cell stays blank. The NVR's optional Multi-view
+doorbell switch (off and disabled by default) puts it in: each multi-view then
+starts the doorbell alone for a few seconds on the same call to wake it, which
+uses its battery while the multi-view is watched. An NVR that refuses the stitched
+start has its multi-view withdrawn, with one log line. Layouts are measured on one NVR S4 only. See
 [multi-view setup and limits](docs/NVR_LIVE_CONTROLS.md#multi-view-camera).
 
 ### Experimental fixed H.265 viewer resolution
