@@ -2698,10 +2698,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       onEffectiveMode: observation => { if (entry.session) this.#publishNvrMode(entry.station.serial, entry.session, observation, current); },
       onTimings: timings => logger.info(`${entry.event}_timings`, `${entry.detail} offer_ms=${timings.offer ?? "none"} channel_open_ms=${timings.channelOpen ?? "none"} media_request_ms=${timings.mediaRequest ?? "none"} first_video_ms=${timings.firstVideo ?? "none"}`),
 
-      // A doorbell that sent no picture in time leaves its cell to the stitch, possibly blank; the multi-view still opens.
-      ...entry.source.wake ? { onWake: (firstPicture: number | null) => {
-        if (firstPicture === null) logger.warn("nvr_multiview_doorbell_wake_missed", entry.detail);
-        else logger.info("nvr_multiview_doorbell_woken", `${entry.detail} first_video_ms=${firstPicture}`);
+      // A doorbell that sent no picture in time, even on its retry, leaves its cell to
+      // the stitch, possibly blank; the multi-view still opens. attempts=2 is a retry.
+      ...entry.source.wake ? { onWake: (firstPicture: number | null, attempts: number) => {
+        if (firstPicture === null) logger.warn("nvr_multiview_doorbell_wake_missed", `${entry.detail} attempts=${attempts}`);
+        else logger.info("nvr_multiview_doorbell_woken", `${entry.detail} attempts=${attempts} first_video_ms=${firstPicture}`);
       } } : {} };
     const idle = entry.idleCall;
     if (idle) {

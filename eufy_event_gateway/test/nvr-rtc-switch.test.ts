@@ -20,8 +20,9 @@ function application(command: number, segment: number, body: Buffer): Buffer {
   return frame;
 }
 
-// A doorbell on channel 8 that, started alone, acknowledges but sends no picture, or refuses.
-type Mode = 'video' | 'silent-second-camera' | 'wrong-second-camera' | 'silent-wake' | 'refused-wake';
+// A doorbell on channel 8 that, started alone, acknowledges but sends no picture, refuses,
+// answers nothing at all, or sends no picture the first time only.
+type Mode = 'video' | 'silent-second-camera' | 'wrong-second-camera' | 'silent-wake' | 'refused-wake' | 'mute-wake' | 'once-silent-wake';
 
 async function fixture(mode: Mode, observer = false, options: Partial<NvrRtcOptions> = {}) {
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -33,7 +34,7 @@ async function fixture(mode: Mode, observer = false, options: Partial<NvrRtcOpti
   const generated = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=10', '-t', '2', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '1', '-frames:v', '1', '-f', 'h264', 'pipe:1']);
   assert.equal(generated.status, 0, generated.stderr.toString());
   const requests: { command: number; channel?: number; sensor?: number; at: number; start?: Record<string, unknown> }[] = [], receiver = new NvrPtcsReassembler();
-  let reply = 0, transport = 0, videoSequence = 0, starts = 0, sender: NodeJS.Timeout | undefined;
+  let reply = 0, transport = 0, videoSequence = 0, starts = 0, wakes = 0, sender: NodeJS.Timeout | undefined;
   peer.onDataChannel.subscribe(channel => {
     if (channel.label !== 'WebrtcDataChannel') return;
     channel.onmessage = event => {
@@ -44,7 +45,9 @@ async function fixture(mode: Mode, observer = false, options: Partial<NvrRtcOpti
       const selected = body.payload.chn_list?.[0];
       requests.push({ command: body.cmd, channel: selected?.chn, sensor: selected?.sensor, at: performance.now(), ...body.cmd === 1003 ? { start: body.payload } : {} });
       const rows = [{ sn: 'synthetic-camera', ch: 3, dev_type: 301 }, { sn: mode === 'wrong-second-camera' ? 'synthetic-other' : 'synthetic-next', ch: 8, dev_type: 303 }];
-      const wake = body.cmd === 1003 && body.payload.stitch_mode === 1 && selected?.chn === 8 && (mode === 'silent-wake' || mode === 'refused-wake');
+      const alone = body.cmd === 1003 && body.payload.stitch_mode === 1 && selected?.chn === 8, attempt = alone ? ++wakes : 0;
+      const wake = alone && (mode === 'silent-wake' || mode === 'refused-wake' || mode === 'mute-wake' || mode === 'once-silent-wake' && attempt === 1);
+      if (wake && mode === 'mute-wake') return;
       const receipt = Buffer.alloc(4);
       if (wake && mode === 'refused-wake') receipt.writeInt32LE(-1);
       const response = body.cmd === 9100
@@ -338,15 +341,17 @@ test('a stitch that wakes a doorbell starts it alone on the same call, stops it,
     const pool = new AbortController();
     await value.session.park({ signal: pool.signal, current: () => !pool.signal.aborted });
     value.stale(); value.first.abort();
-    const before = value.session.stats.video, woken: (number | null)[] = [], reported: PassThrough[] = [];
+    const before = value.session.stats.video, woken: (number | null)[] = [], attempts: number[] = [], reported: PassThrough[] = [];
     const target = { ...stitchedTarget(output => { reported.push(output); output.resume(); }, value.second.signal), wake: [8],
-      onWake: (picture: number | null) => { woken.push(picture); assert.equal(value.session.stats.video, before, 'the doorbell\'s pictures were not the call\'s video'); } };
+      onWake: (picture: number | null, tries: number) => { woken.push(picture); attempts.push(tries); assert.equal(value.session.stats.video, before, 'the doorbell\'s pictures were not the call\'s video'); } };
     assert.ok(await value.session.switchCamera(target) >= 0);
     assert.deepEqual(wakeOf(value.requests.slice(3)), ['start alone 8:0', 'stop', 'start stitch3'], 'woken, stopped, then stitched, all on this call');
     assert.equal(value.requests[3]!.start!.audio_chn, -1, 'the wake asks for no audio');
     assert.equal(woken.length, 1); assert.ok(woken[0]! >= 0, 'its first picture came');
     assert.deepEqual(reported, [value.session.output], 'the viewer is given the stitch only, once');
     assert.deepEqual([value.session.stats.wakeStarts, value.session.stats.wakePictures, value.session.stats.wakeMissed], [1, 1, 0]);
+    assert.deepEqual([value.session.stats.wakeRetries, value.session.stats.wakeRetryPictures], [0, 0], 'a doorbell woken first time is not started again');
+    assert.deepEqual(attempts, [1]);
 
     // Back to one camera: the wake does not follow the call.
     while (!value.session.switchable) await new Promise(resolve => setTimeout(resolve, 20));
@@ -371,7 +376,7 @@ test('a fresh call wakes its doorbell before the stitched start, and the viewer\
   } finally { await value.close(); }
 });
 
-test('a doorbell that sends no picture in time is stopped, and the stitch starts without it', { timeout: 30000 }, async context => {
+test('a doorbell that sends no picture in time is stopped and started once more, then the stitch starts without it', { timeout: 30000 }, async context => {
   const value = await fixture('silent-wake');
   const schedule = globalThis.setTimeout;
 
@@ -382,28 +387,86 @@ test('a doorbell that sends no picture in time is stopped, and the stitch starts
     await value.started();
     const pool = new AbortController();
     await value.session.park({ signal: pool.signal, current: () => !pool.signal.aborted });
-    const woken: (number | null)[] = [], reported: PassThrough[] = [];
+    const woken: (number | null)[] = [], attempts: number[] = [], reported: PassThrough[] = [];
     assert.ok(await value.session.switchCamera({ ...stitchedTarget(output => { reported.push(output); output.resume(); }, value.second.signal), wake: [8],
-      onWake: picture => { woken.push(picture); } }) >= 0);
-    assert.deepEqual(wakeOf(value.requests.slice(3)), ['start alone 8:0', 'stop', 'start stitch3']);
-    assert.deepEqual(woken, [null], 'reported as missed');
+      onWake: (picture, tries) => { woken.push(picture); attempts.push(tries); } }) >= 0);
+    assert.deepEqual(wakeOf(value.requests.slice(3)), ['start alone 8:0', 'stop', 'start alone 8:0', 'stop', 'start stitch3'], 'one retry, then the stitch');
+    assert.deepEqual(woken, [null], 'reported as missed, once');
+    assert.deepEqual(attempts, [2]);
     assert.deepEqual(reported, [value.session.output], 'the stitch still reached the viewer');
-    assert.deepEqual([value.session.stats.wakeStarts, value.session.stats.wakePictures, value.session.stats.wakeMissed], [1, 0, 1]);
+    assert.deepEqual([value.session.stats.wakeStarts, value.session.stats.wakePictures, value.session.stats.wakeMissed], [2, 0, 1]);
+    assert.deepEqual([value.session.stats.wakeRetries, value.session.stats.wakeRetryPictures], [1, 0]);
   } finally { await value.close(); }
 });
 
-test('a doorbell that refuses its start is stopped, and the stitch starts without it', { timeout: 30000 }, async () => {
+test('a doorbell that refuses its start is stopped and asked once more, then the stitch starts without it', { timeout: 30000 }, async () => {
   const value = await fixture('refused-wake');
   try {
     await value.started();
     const pool = new AbortController();
     await value.session.park({ signal: pool.signal, current: () => !pool.signal.aborted });
-    const woken: (number | null)[] = [];
+    const woken: (number | null)[] = [], attempts: number[] = [];
     assert.ok(await value.session.switchCamera({ ...stitchedTarget(output => { output.resume(); }, value.second.signal), wake: [8],
-      onWake: picture => { woken.push(picture); } }) >= 0);
-    assert.deepEqual(wakeOf(value.requests.slice(3)), ['start alone 8:0', 'stop', 'start stitch3']);
+      onWake: (picture, tries) => { woken.push(picture); attempts.push(tries); } }) >= 0);
+    assert.deepEqual(wakeOf(value.requests.slice(3)), ['start alone 8:0', 'stop', 'start alone 8:0', 'stop', 'start stitch3']);
     assert.deepEqual(woken, [null]);
-    assert.equal(value.session.stats.wakeMissed, 1);
+    assert.deepEqual(attempts, [2]);
+    assert.deepEqual([value.session.stats.wakeMissed, value.session.stats.wakeRetries], [1, 1]);
+  } finally { await value.close(); }
+});
+
+test('a doorbell that answers nothing to its start is stopped and started once more, then the stitch starts without it', { timeout: 30000 }, async context => {
+  const value = await fixture('mute-wake');
+  try {
+    await value.started();
+    const pool = new AbortController();
+    await value.session.park({ signal: pool.signal, current: () => !pool.signal.aborted });
+
+    // Each start's 8 s for a receipt or picture is shortened here: the first two
+    // 8 s timers from now are the two wake starts, so the stitch keeps its own.
+    const schedule = globalThis.setTimeout;
+    let shortened = 0;
+    context.mock.method(globalThis, 'setTimeout', ((callback: () => void, delay?: number) => {
+      const short = delay === 8_000 && shortened < 2;
+      if (short) shortened++;
+      return schedule(callback, short ? 50 : delay);
+    }) as typeof setTimeout);
+    const woken: (number | null)[] = [], attempts: number[] = [], reported: PassThrough[] = [];
+    assert.ok(await value.session.switchCamera({ ...stitchedTarget(output => { reported.push(output); output.resume(); }, value.second.signal), wake: [8],
+      onWake: (picture, tries) => { woken.push(picture); attempts.push(tries); } }) >= 0);
+    assert.equal(shortened, 2, 'two wake starts, each with its own window');
+    assert.deepEqual(wakeOf(value.requests.slice(3)), ['start alone 8:0', 'stop', 'start alone 8:0', 'stop', 'start stitch3']);
+    assert.deepEqual([woken, attempts], [[null], [2]]);
+    assert.deepEqual(reported, [value.session.output]);
+    assert.deepEqual([value.session.stats.wakeStarts, value.session.stats.wakeMissed, value.session.stats.wakeRetries], [2, 1, 1]);
+  } finally { await value.close(); }
+});
+
+test('a doorbell that sends no picture the first time but does on its retry is reported woken on the retry', { timeout: 30000 }, async context => {
+  const value = await fixture('once-silent-wake');
+
+  // Only the first start's wait for a picture after its receipt is shortened; the
+  // retry keeps its full window for the picture it gets.
+  const schedule = globalThis.setTimeout;
+  let shortened = false;
+  context.mock.method(globalThis, 'setTimeout', ((callback: () => void, delay?: number) => {
+    const short = !shortened && delay !== undefined && delay > 7_000 && delay < 8_000;
+    if (short) shortened = true;
+    return schedule(callback, short ? 50 : delay);
+  }) as typeof setTimeout);
+  try {
+    await value.started();
+    const pool = new AbortController();
+    await value.session.park({ signal: pool.signal, current: () => !pool.signal.aborted });
+    const before = value.session.stats.video, woken: (number | null)[] = [], attempts: number[] = [], reported: PassThrough[] = [];
+    assert.ok(await value.session.switchCamera({ ...stitchedTarget(output => { reported.push(output); output.resume(); }, value.second.signal), wake: [8],
+      onWake: (picture, tries) => { woken.push(picture); attempts.push(tries); assert.equal(value.session.stats.video, before, 'the doorbell\'s pictures were not the call\'s video'); } }) >= 0);
+    assert.deepEqual(wakeOf(value.requests.slice(3)), ['start alone 8:0', 'stop', 'start alone 8:0', 'stop', 'start stitch3']);
+    assert.equal(woken.length, 1); assert.ok(woken[0]! >= 0, 'woken, timed from the first start');
+    assert.deepEqual(attempts, [2]);
+    assert.deepEqual(reported, [value.session.output]);
+    assert.deepEqual([value.session.stats.wakeStarts, value.session.stats.wakePictures, value.session.stats.wakeMissed], [2, 1, 0]);
+    assert.deepEqual([value.session.stats.wakeRetries, value.session.stats.wakeRetryPictures], [1, 1]);
   } finally { await value.close(); }
 });
 

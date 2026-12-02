@@ -51,6 +51,11 @@ const XZYH = Buffer.from("XZYH");
 // The slowest measured camera, a doorbell, gave its first picture in 3.4 seconds.
 const SWITCH_PICTURE_MILLISECONDS = 8_000;
 
+// A doorbell that sends no picture, no receipt or a refusal to its first wake is
+// stopped and started once more on the same call. Each start has the window above,
+// so a wake costs at most two windows and two stops before the stitched start.
+const WAKE_ATTEMPTS = 2;
+
 // For several seconds after a call on it hangs up, the NVR ignores a new call and
 // never answers it later. It answers the same call sent again once it is ready, as
 // the general route's peers do, so a call goes again at this interval until answered.
@@ -161,8 +166,11 @@ export interface NvrRtcOptions {
    */
   readonly wake?: readonly number[];
 
-  /** Each woken cell's milliseconds from its start to its first picture, or null when none came in time. */
-  readonly onWake?: (firstPicture: number | null) => void;
+  /**
+   * Each woken cell's milliseconds from its first start to its first picture, or
+   * null when none came in time, and how many starts it took (1, or 2 after a retry).
+   */
+  readonly onWake?: (firstPicture: number | null, attempts: number) => void;
   readonly administrator: string;
 
   /** Freshly bound administrator display name required by the closed guard command. */
@@ -307,10 +315,16 @@ export interface NvrRtcStats {
   signallingClosuresAfterModeObservation: number;
   stopUnconfirmed: number;
 
-  /** Doorbells started alone before a stitch, those whose first picture came in time, and those whose did not. */
+  /**
+   * Starts of doorbells alone before a stitch, retries included; doorbells whose
+   * first picture came in time, and those whose did not after their retry; retries;
+   * and doorbells whose picture came only on the retry.
+   */
   wakeStarts: number;
   wakePictures: number;
   wakeMissed: number;
+  wakeRetries: number;
+  wakeRetryPictures: number;
   channel0Frames: number;
   channel1Frames: number;
   channel2Frames: number;
@@ -375,7 +389,7 @@ export class NvrRtcSession {
   readonly stats: NvrRtcStats = { packets: 0, frames: 0, video: 0, controlPackets: 0, rejected: 0,
     segmentNotEchoed: 0, staleReplies: 0, startReceiptWrongChannel: 0, startReceiptWrongSegment: 0, startReceiptOtherCommand: 0, startReceiptWrongInnerCommand: 0, startReceiptAcknowledged: 0, startReceiptRejected: 0, startReceiptMalformedJson: 0, ignoredAudio: 0, audio: 0, rejectedAudio: 0, ignoredUnknownMedia: 0,
     applicationSequenceRecoveries: 0, videoSequenceRecoveries: 0, callsRepeated: 0, inventoryRepeated: 0, signallingClosuresAfterVideo: 0, e10SignallingHangupsAfterVideo: 0, signallingPingsQueued: 0, signallingPingResponses: 0, signallingPingQueueFailures: 0, e10LocalRelaySelected: -1, e10RemoteRelaySelected: -1, e10IceRequests: 0, e10IceResponses: 0, e10ConsentRequests: 0, e10IceFailed: -1, e10DtlsFailed: -1, signallingClosuresAfterModeObservation: 0, stopUnconfirmed: 0,
-    wakeStarts: 0, wakePictures: 0, wakeMissed: 0, reorderTimeoutChannel: -1, reorderTimeoutExpected: -1, reorderTimeoutWaiting: -1,
+    wakeStarts: 0, wakePictures: 0, wakeMissed: 0, wakeRetries: 0, wakeRetryPictures: 0, reorderTimeoutChannel: -1, reorderTimeoutExpected: -1, reorderTimeoutWaiting: -1,
     reorderTimeoutAgeMs: 0, reorderTimeoutQueued: 0,
     channel0Frames: 0, channel1Frames: 0, channel2Frames: 0, channel3Frames: 0, channel4Frames: 0, channel5Frames: 0 };
   readonly #abort = new AbortController();
@@ -724,34 +738,44 @@ export class NvrRtcSession {
    */
   async #wakeCells(): Promise<void> {
     for (const channel of this.options.wake ?? []) {
-      this.#guard();
-      const waking = { channel, pictured: false, notify: null as (() => void) | null };
-      this.#waking = waking;
-      this.stats.wakeStarts++;
-      this.#stage = "wake";
       const requested = performance.now();
-      let firstPicture: number | null = null;
-      try {
+      let firstPicture: number | null = null, attempts = 0;
+      while (firstPicture === null && attempts < WAKE_ATTEMPTS) {
+        this.#guard();
+        if (attempts++ > 0) this.stats.wakeRetries++;
+        const waking = { channel, pictured: false, notify: null as (() => void) | null };
+        this.#waking = waking;
+        this.stats.wakeStarts++;
+        this.#stage = "wake";
+        const started = performance.now();
+        try {
 
-        // A picture can come before the start's receipt, so it satisfies the start as well.
-        await this.#request(1003, SWITCH_PICTURE_MILLISECONDS, false, false, undefined, { channel, sensor: 0 });
-        if (!waking.pictured) {
-          await new Promise<void>(resolve => {
-            const timer = setTimeout(resolve, Math.max(0, requested + SWITCH_PICTURE_MILLISECONDS - performance.now()));
-            waking.notify = () => { clearTimeout(timer); resolve(); };
-          });
-        }
-        if (waking.pictured) firstPicture = Math.round(performance.now() - requested);
-      } catch (error) {
-        if (this.#retired || this.options.signal.aborted || !this.options.current()) throw error;
-      } finally { waking.notify = null; }
-      this.#guard();
-      if (firstPicture === null) this.stats.wakeMissed++; else this.stats.wakePictures++;
-      this.#stage = "stop";
-      await this.#request(1004, 1500);
-      this.#waking = null;
-      this.#resetVideo();
-      try { this.options.onWake?.(firstPicture); } catch { /* Diagnostics must never prevent the stitch. */ }
+          // A picture can come before the start's receipt, so it satisfies the start as well.
+          await this.#request(1003, SWITCH_PICTURE_MILLISECONDS, false, false, undefined, { channel, sensor: 0 });
+          if (!waking.pictured) {
+            await new Promise<void>(resolve => {
+              const timer = setTimeout(resolve, Math.max(0, started + SWITCH_PICTURE_MILLISECONDS - performance.now()));
+              waking.notify = () => { clearTimeout(timer); resolve(); };
+            });
+          }
+          if (waking.pictured) firstPicture = Math.round(performance.now() - requested);
+        } catch (error) {
+          if (this.#retired || this.options.signal.aborted || !this.options.current()) throw error;
+        } finally { waking.notify = null; }
+        this.#guard();
+
+        // Stopped whether or not it woke: a retry, like the stitch, starts from a stopped call.
+        this.#stage = "stop";
+        await this.#request(1004, 1500);
+        this.#waking = null;
+        this.#resetVideo();
+      }
+      if (firstPicture === null) this.stats.wakeMissed++;
+      else {
+        this.stats.wakePictures++;
+        if (attempts > 1) this.stats.wakeRetryPictures++;
+      }
+      try { this.options.onWake?.(firstPicture, attempts); } catch { /* Diagnostics must never prevent the stitch. */ }
     }
   }
 

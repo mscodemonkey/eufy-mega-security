@@ -17,7 +17,7 @@ import { NvrRtcSession } from "../src/stream/nvr-rtc-session.js";
 import { NvrTrialError } from "../src/stream/nvr-protocol.js";
 import { GatewayState } from "../src/domain/gateway-state.js";
 
-type Options = { sensor?: unknown; cells?: unknown; wake?: unknown; onWake?: (firstPicture: number | null) => void; camera: string;
+type Options = { sensor?: unknown; cells?: unknown; wake?: unknown; onWake?: (firstPicture: number | null, attempts: number) => void; camera: string;
   maximumLifetimeMilliseconds?: number | null; liveControls?: boolean; audio?: boolean };
 
 /** A synthetic camera behind the NVR, on one channel. */
@@ -446,7 +446,7 @@ test("asked for a doorbell the NVR doesn't have, the multi-view is the plain gri
   await call.close();
 });
 
-test("the doorbell's wake is logged: its first picture, or a miss that leaves the multi-view open", async context => {
+test("the doorbell's wake is logged: its first picture and how many starts it took, or a miss that leaves the multi-view open", async context => {
   const value = await fixture(context, allChannels);
   const lines: string[] = [];
   const write = process.stderr.write.bind(process.stderr);
@@ -459,10 +459,13 @@ test("the doorbell's wake is logged: its first picture, or a miss that leaves th
   });
   const call = await value.provider.openNvrMultiViewCall("synthetic-nvr", { doorbell: true });
   const report = value.started[0]!.onWake!;
-  report(3900);
-  report(null);
-  assert.match(lines.find(line => line.includes("nvr_multiview_doorbell_woken"))!, /cells=9 wake=1 first_video_ms=3900/);
-  assert.match(lines.find(line => line.includes("nvr_multiview_doorbell_wake_missed"))!, /cells=9 wake=1/);
+  report(3900, 1);
+  report(12400, 2);
+  report(null, 2);
+  const woken = lines.filter(line => line.includes("nvr_multiview_doorbell_woken"));
+  assert.match(woken[0]!, /cells=9 wake=1 attempts=1 first_video_ms=3900/);
+  assert.match(woken[1]!, /cells=9 wake=1 attempts=2 first_video_ms=12400/, "woken on the retry");
+  assert.match(lines.find(line => line.includes("nvr_multiview_doorbell_wake_missed"))!, /cells=9 wake=1 attempts=2/);
   assert.equal(value.closed.length, 0, "a missed wake doesn't end the call");
   await call.close();
   const plain = await value.provider.openNvrMultiViewCall("synthetic-nvr");

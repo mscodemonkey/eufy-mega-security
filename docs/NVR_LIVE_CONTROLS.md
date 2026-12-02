@@ -223,11 +223,17 @@ waits for its first picture, at most 8 seconds (the window a camera switch
 gives a slow camera). Then it stops it and sends the stitched start, so it is
 still one call. The doorbell's pictures from that start are not shown. The
 doorbell then takes its cell in channel order like any camera, so on an NVR
-with ten cameras the tenth by channel leaves the grid. If the doorbell refuses
-or sends no picture in time, the gateway logs
+with ten cameras the tenth by channel leaves the grid. If the doorbell refuses,
+or sends no receipt or picture in time, the gateway stops it and starts it alone
+once more on the same call, with the same 8 seconds. So the wake adds at most
+two 8-second windows and two stops (about 19 seconds) before the stitched start.
+If the retry brings no picture either, the gateway logs
 `nvr_multiview_doorbell_wake_missed` and sends the stitched start anyway: its
 cell may stay blank, but the multi-view still opens. A woken doorbell logs
-`nvr_multiview_doorbell_woken` with its time to first picture. Streaming the
+`nvr_multiview_doorbell_woken` with its time to first picture, counted from its
+first start. Both lines carry `attempts=1`, or `attempts=2` after a retry, and
+the call's counters add `wakeRetries` and `wakeRetryPictures` (woken on the
+retry) to `wakeStarts`, `wakePictures` and `wakeMissed`. Streaming the
 doorbell for as long as the multi-view is watched uses its battery. Changing the
 switch while the multi-view plays stops Home Assistant's stream, and the next
 view opens with the new choice. A recording in progress refuses the change.
@@ -293,8 +299,10 @@ up the call as above.
 
 Local tests cover the stitched start for several layouts, the cell rule and the
 doorbell, the doorbell's wake (alone first on the same call, before the stitched
-start, only when asked; its pictures kept from viewers; a missed or refused wake
-still giving the stitch; cancellation during the wake sending no stitched start),
+start, only when asked; its pictures kept from viewers; one retry after a
+silent, unanswered or refused start, a doorbell woken on its retry, and a
+second miss still giving the stitch; cancellation during the wake sending no
+stitched start),
 the lens choice and its independence from Camera view, admission within
 the budget beside both panes and a view, refusal past it with no call placed, a
 recording view kept untouched, viewers sharing one call, parking and the hang-up
