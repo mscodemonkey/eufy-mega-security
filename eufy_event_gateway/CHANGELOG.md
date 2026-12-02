@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.286
+
+- Correct legacy and V2 event-picture identity selection when the image header names the notified camera. Only the notified camera or station can supply the matching inventory identity. Actual T8224 picture recovery remains unconfirmed.
+- Add fixed, privacy-safe cloud transport failure categories to distinguish connection failures during inventory refresh. This diagnoses stale readings without changing polling, retries or account state.
+- Preserve binary test-runner output and tolerate bounded delays in synthetic WebRTC peer progress during validation.
+
 ## 0.1.285
 
 - Add an optional disabled-by-default native Multi-view camera for owned NVR S4 T8N00 systems, with one stitched call shared by its viewers and an independent S4 cell-lens choice. Thanks to Oliver Nixon (@OliNix) for the implementation and hardware testing (#874). The E340 is excluded from stitched cells, and other firmware remains unconfirmed.
