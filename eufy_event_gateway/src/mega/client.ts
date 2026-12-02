@@ -64,9 +64,11 @@ const LOGIN_CREDENTIALS_REJECTED = 26108;
 const LOGIN_CREDENTIALS_REJECTED_LEGACY = 26006;
 const LOGIN_ATTEMPTS_REJECTED = 10019;
 
-// Eufy refuses a submitted email code it won't accept with this login code
-// ("verify code invalid"), including a code that a newer email has replaced.
+// Eufy refuses a submitted email code with these login codes: "verify code
+// invalid" for a code it won't accept, including one a newer email replaced,
+// and "verify code expired" for a code past its five minutes.
 const VERIFICATION_CODE_INVALID = 26050;
+const VERIFICATION_CODE_EXPIRED = 26051;
 
 /**
  * Marks only an inventory application's temporary refusal, without response data.
@@ -92,10 +94,10 @@ class MegaLoginAttemptLimitError extends Error {
 }
 
 /** Marks Eufy's refusal of a submitted email code, so the provider can say so plainly. */
-class MegaVerificationCodeInvalidError extends Error {
-  constructor() {
-    super("Mega request failed (26050: Eufy reports the verification code as invalid) operation=login");
-    this.name = "MegaVerificationCodeInvalidError";
+class MegaVerificationCodeRefusedError extends Error {
+  constructor(code: typeof VERIFICATION_CODE_INVALID | typeof VERIFICATION_CODE_EXPIRED) {
+    super(`Mega request failed (${code}: Eufy reports the verification code as ${code === VERIFICATION_CODE_EXPIRED ? "expired" : "invalid"}) operation=login`);
+    this.name = "MegaVerificationCodeRefusedError";
   }
 }
 
@@ -829,8 +831,8 @@ export class MegaClient {
   }
 
   /** Return true only for the client's own marker of Eufy refusing a submitted email code. */
-  isVerificationCodeInvalidError(error: unknown): boolean {
-    return error instanceof MegaVerificationCodeInvalidError;
+  isVerificationCodeRefusedError(error: unknown): boolean {
+    return error instanceof MegaVerificationCodeRefusedError;
   }
 
   /** Classify only this client's terminal login marker, without changing state or retrying. */
@@ -1526,7 +1528,9 @@ export class MegaClient {
         this.#pendingCaptcha = null;
         throw new MegaLoginAttemptLimitError();
       }
-      if (operation === "login" && result.code === VERIFICATION_CODE_INVALID) throw new MegaVerificationCodeInvalidError();
+      if (operation === "login" && (result.code === VERIFICATION_CODE_INVALID || result.code === VERIFICATION_CODE_EXPIRED)) {
+        throw new MegaVerificationCodeRefusedError(result.code);
+      }
       if (operation === "login" && result.code === LOGIN_CREDENTIALS_REJECTED) {
         throw new Error("Mega request failed (26108: Eufy rejected the login, which the official app reports as an incorrect email or password) operation=login");
       }

@@ -5820,10 +5820,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (generation !== this.#startupGeneration) return;
       if (this.#client.isLoginAttemptLimitError(error)) this.#retireRejectedLoginChallenge();
 
-      // An expired, mistyped or replaced code leaves the prompt pending; the
-      // page pairs this plain refusal with the newest-email hint.
-      if (this.#client.isVerificationCodeInvalidError(error)) {
-        logger.info("verification_code_refused", "Eufy reported the verification code as invalid: code=26050");
+      // An expired, mistyped or replaced code (26051 or 26050) leaves the
+      // prompt pending; the page pairs this plain refusal with the newest-email hint.
+      if (this.#client.isVerificationCodeRefusedError(error)) {
+        logger.info("verification_code_refused", `Eufy refused the verification code: error=${safeError(error)}`);
         throw new Error("Eufy did not accept the verification code");
       }
       throw error;

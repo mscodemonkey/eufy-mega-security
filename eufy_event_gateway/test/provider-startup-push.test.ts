@@ -1512,14 +1512,14 @@ for (const refusal of ["error", "challenge"] as const) {
   });
 }
 
-test("a code Eufy reports as invalid reads as a plain refusal and keeps the prompt", async context => {
+test("a code Eufy reports as invalid or expired reads as a plain refusal and keeps the prompt", async context => {
   const f = discoveryFixture(context);
-  const invalid = new Error("Mega request failed (26050: fixture) operation=login");
+  const invalid = new Error("Mega request failed (26051: fixture) operation=login");
   context.mock.method(MegaClient.prototype, "connect", async (...args: unknown[]) => {
     if (args[0] === "111111") throw invalid;
     return { state: "verification-required" as const };
   });
-  context.mock.method(MegaClient.prototype, "isVerificationCodeInvalidError", (error: unknown) => error === invalid);
+  context.mock.method(MegaClient.prototype, "isVerificationCodeRefusedError", (error: unknown) => error === invalid);
   try {
     await f.provider.start(f.events);
     await assert.rejects(f.provider.submitVerification("111111"),
