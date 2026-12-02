@@ -45,6 +45,13 @@ export class GeneralRtcPreparationError extends Error {
   }
 }
 
+/** A new email code was asked for too recently; carries only the whole seconds left to wait. */
+export class VerificationCodeCooldownError extends Error {
+  constructor(readonly retryAfterSeconds: number) {
+    super(`A new code was requested less than a minute ago. Check your email, or try again in ${retryAfterSeconds} seconds.`);
+  }
+}
+
 /** Callbacks through which a provider reports normalized observations. */
 export interface ProviderEvents {
 
@@ -295,4 +302,7 @@ export interface CaptchaProvider {
   isVerificationRequired(): boolean;
   submitCaptcha(answer: string): Promise<void>;
   submitVerification(code: string): Promise<void>;
+
+  /** Ask Eufy to email a replacement code while a verification is pending. */
+  requestVerificationCode?(): Promise<void>;
 }

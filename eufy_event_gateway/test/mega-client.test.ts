@@ -430,6 +430,82 @@ test("ignores a stale configured verification code when a full session is valid"
   }
 });
 
+test("a restored or refused verification gets a new email code only from a forced sign-in", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "mega-new-code-"));
+  const sessionPath = join(directory, "mega-session.json");
+  const host = "app-openapi-eu-pr.eufy.com";
+  let sharedKey = "00112233445566778899aabbccddeeffffeeddccbbaa99887766554433221100";
+  await writeFile(sessionPath, JSON.stringify({
+    version: 2, country: "au", openUdid: "fixture-device",
+    credentialVerifier: credentialVerifier("fixture-device", "fixture@example.invalid", "redacted"),
+    authToken: "first-limited-token", tokenExpiresAt: 2_000_000_000, userId: "fixture-user", verificationPending: true,
+    megaDomain: "mega-eu-pr.eufy.com", domains: {}, identities: { [host]: { keyIdent: "identity", sharedKey, clientPublicKey: "public" } },
+  }));
+  const requests: Array<{ path: string; token: string | null; code?: unknown }> = [];
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const headers = new Headers(init?.headers);
+    const token = headers.get("x-auth-token");
+    if (path === "/passport/estimate_domain") {
+      requests.push({ path, token });
+      return new Response(JSON.stringify({ code: 0, data: { domain: "mega-eu-pr.eufy.com", product_domains: {} } }));
+    }
+    assert.equal(headers.get("openudid"), "fixture-device");
+    if (path === "/openapi/oauth/key/exchange") {
+      requests.push({ path, token });
+      const body = JSON.parse(String(init?.body)) as { client_public_key: string };
+      const server = createECDH("prime256v1"); server.generateKeys();
+      sharedKey = server.computeSecret(Buffer.from(decryptEnvelope(body.client_public_key, presetKey()), "hex")).toString("hex");
+      return new Response(JSON.stringify({ code: 0, data: { server_public_key: encryptEnvelope(server.getPublicKey("hex"), presetKey()) } }));
+    }
+    const body = JSON.parse(decryptEnvelope(String(init?.body), sharedAesKey(sharedKey))) as Record<string, unknown>;
+    requests.push({ path, token, code: body.verify_code });
+    if (path === "/passport/validate_email") return new Response(JSON.stringify({ code: 0, data: {} }));
+    if (path === "/app/sendmsg/verify_code") return new Response(JSON.stringify({ code: 0, data: {} }));
+    assert.equal(path, "/passport/login");
+
+    // 26006 is the refusal reported for a code submission in #945. A login
+    // without a code returns a new limited token with the verification step.
+    if (body.verify_code === "111111") return new Response(JSON.stringify({ code: 26006, msg: "Failed to login." }));
+    if (body.verify_code === "") return new Response(JSON.stringify({ code: 26052, msg: "Verification required",
+      data: { auth_token: "second-limited-token", user_id: "fixture-user", token_expires_at: 2_000_000_000, fa_info: { step: 26052 } } }));
+    assert.equal(body.verify_code, "222222");
+    assert.equal(token, "second-limited-token");
+    return new Response(JSON.stringify({ code: 0, data: { auth_token: "full-token", user_id: "fixture-user", token_expires_at: 2_000_000_000 } }));
+  };
+  const saved = async (): Promise<Record<string, unknown>> => JSON.parse(await readFile(sessionPath, "utf8"));
+  const client = new MegaClient({ email: "fixture@example.invalid", password: "redacted", country: "AU",
+    persistentDirectory: directory, minimumRequestIntervalMs: 0, now: () => 1_700_000_000_000, fetch: fakeFetch });
+  try {
+    assert.deepEqual(await client.connect(), { state: "verification-required" });
+    assert.equal(requests.length, 0, "a restored pending verification neither signs in nor requests an email");
+
+    await assert.rejects(client.connect("111111"), /26006/);
+    assert.deepEqual(requests.map(request => request.path), ["/passport/validate_email", "/passport/login"]);
+    assert.equal(requests[1]?.token, "first-limited-token");
+    assert.equal((await saved()).verificationPending, true);
+    assert.deepEqual(await client.connect(), { state: "verification-required" });
+    assert.equal(requests.length, 2, "a refused code leaves the same pending verification");
+
+    requests.length = 0;
+    assert.deepEqual(await client.connect(undefined, undefined, true), { state: "verification-required" });
+    assert.deepEqual(requests.map(request => request.path), ["/passport/estimate_domain", "/openapi/oauth/key/exchange",
+      "/passport/validate_email", "/passport/login", "/app/sendmsg/verify_code"]);
+    assert.equal(requests[3]?.token, null);
+    assert.equal(requests[3]?.code, "");
+    assert.equal(requests[4]?.token, "second-limited-token");
+    assert.equal((await saved()).openUdid, "fixture-device");
+    assert.equal((await saved()).authToken, "second-limited-token");
+    assert.equal((await saved()).verificationPending, true);
+
+    requests.length = 0;
+    assert.deepEqual(await client.connect("222222"), { state: "authenticated" });
+    assert.deepEqual(requests.map(request => request.path), ["/passport/validate_email", "/passport/login"]);
+    assert.equal((await saved()).authToken, "full-token");
+    assert.equal((await saved()).verificationPending, false);
+  } finally { client.cancelPendingRequests(); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("uses the supported Mega inventory request and decrypts its response", async () => {
   const directory = await mkdtemp(join(tmpdir(), "mega-client-"));
   const sharedKey = "00112233445566778899aabbccddeeffffeeddccbbaa99887766554433221100";
