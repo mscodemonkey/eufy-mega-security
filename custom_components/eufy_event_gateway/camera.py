@@ -1335,6 +1335,32 @@ class EufyGatewayLayoutCamera(EufyStationEntity, Camera, RestoreEntity):
         finally:
             self._stream_source_refreshing = False
 
+    async def async_create_stream(self) -> Stream | None:
+        """Give a view that comes back to an unwatched stream a fresh URL before it starts.
+
+        Home Assistant keeps the stream after the last viewer leaves and later
+        starts it again with the URL it stored, which the gateway refuses once
+        its token has expired. The timer renews only a watched stream, so a
+        view that returns to one with no output, or whose worker is down, asks
+        for a fresh URL here. A recording or preload keeps its source.
+        """
+        cached = self.stream
+        stream = await super().async_create_stream()
+        if (stream is None or stream is not cached or self._stream_source_refreshing
+                or stream.dynamic_stream_settings.preload_stream or "recorder" in stream.outputs()
+                or stream.outputs() and stream.available):
+            return stream
+        self._stream_source_refreshing = True
+        try:
+            source = await asyncio.wait_for(self._async_layout_url(), timeout=STREAM_URL_RENEWAL_TIMEOUT)
+            if self.hass is not None and self.stream is stream:
+                stream.source = source
+        except (GatewayClientError, asyncio.TimeoutError):
+            _LOGGER.debug("Layout URL renewal failed, keeping the previous URL")
+        finally:
+            self._stream_source_refreshing = False
+        return stream
+
 
 class EufyGatewayMainLensCamera(EufyGatewayCamera):
     """Own an opt-in E340 main-lens entity on the existing physical HA device.
