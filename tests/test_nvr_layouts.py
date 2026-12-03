@@ -52,6 +52,16 @@ class Camera:
         self.stream_options = {}
         self.stream = None
 
+    async def async_create_stream(self):
+        """Hand back the cached stream unchanged, or a new one from stream_source, as HA does."""
+        if self.stream is None:
+            source = await self.stream_source()
+            if not source:
+                return None
+            self.stream = SimpleNamespace(source=source, outputs=dict, available=True,
+                                          dynamic_stream_settings=SimpleNamespace(preload_stream=False))
+        return self.stream
+
 
 class RestoreEntity:
     """Stand in for HA's restore boundary with one optional saved value."""
@@ -106,7 +116,8 @@ def namespace(registry):
            "CONF_USE_WALLCLOCK_AS_TIMESTAMPS": "wallclock", "Path": Path, "DOMAIN": "fixture", "asyncio": asyncio,
            "NVR_LAYOUTS": CONST["NVR_LAYOUTS"], "callback": lambda fn: fn, "Any": object,
            "er": SimpleNamespace(async_get=lambda hass: registry), "_LOGGER": SimpleNamespace(debug=lambda *args: None),
-           "async_track_time_interval": lambda *args: (lambda: None), "STREAM_SOURCE_REFRESH_INTERVAL": None}
+           "async_track_time_interval": lambda *args: (lambda: None), "STREAM_SOURCE_REFRESH_INTERVAL": None,
+           "STREAM_URL_RENEWAL_TIMEOUT": 10}
     exec(compile(ast.Module(body=[n for n in tree.body if getattr(n, "name", None) in names], type_ignores=[]),
                  str(ROOT / "camera.py"), "exec"), env)
     return env
@@ -221,6 +232,41 @@ class LayoutCameraTests(unittest.IsolatedAsyncioTestCase):
             await camera.async_set_nvr_layout(["camera.s4"])
         recorder.stop.assert_not_awaited()
         self.assertEqual(self.coordinator.nvr_layouts["nvr"]["cells"], [["cam1", None], ["s4", None]])
+
+    async def test_a_view_coming_back_to_an_unwatched_stream_gets_a_fresh_url(self):
+        camera = self.entity()
+        await camera.async_set_nvr_layout(["camera.cam1"])
+        self.client.nvr_layout.reset_mock()
+        self.client.nvr_layout.return_value = {**answer(), "url": "fresh"}
+        stream = await camera.async_create_stream()
+        self.assertEqual(stream.source, "fresh")
+        self.client.nvr_layout.assert_awaited_once_with("nvr", "auto", [("cam1", None)])
+        self.client.nvr_layout.reset_mock()
+        stream.source = "expired"
+        self.assertIs(await camera.async_create_stream(), stream)
+        self.assertEqual(stream.source, "fresh", "HA starts its kept stream again with the stored URL, so it's renewed first")
+        self.client.nvr_layout.assert_awaited_once_with("nvr", "auto", [("cam1", None)])
+        outputs = {"hls": object()}
+        stream.outputs, stream.source = (lambda: outputs), "running"
+        self.client.nvr_layout.reset_mock()
+        await camera.async_create_stream()
+        self.assertEqual(stream.source, "running", "a watched, working view keeps its source; the timer renews it")
+        self.client.nvr_layout.assert_not_awaited()
+        stream.available = False
+        await camera.async_create_stream()
+        self.assertEqual(stream.source, "fresh", "a watched view whose worker is down is renewed")
+        for kept_outputs, preload in (({"recorder": object()}, False), ({}, True)):
+            stream.outputs, stream.source = (lambda: kept_outputs), "kept"
+            stream.dynamic_stream_settings.preload_stream = preload
+            self.client.nvr_layout.reset_mock()
+            await camera.async_create_stream()
+            self.assertEqual(stream.source, "kept", "a recording or preload keeps its source")
+            self.client.nvr_layout.assert_not_awaited()
+        stream.outputs, stream.available, stream.source = dict, True, "old"
+        stream.dynamic_stream_settings.preload_stream = False
+        self.client.nvr_layout.side_effect = GatewayError("The NVR has no free call for the layout", status=409)
+        self.assertIs(await camera.async_create_stream(), stream)
+        self.assertEqual(stream.source, "old", "a refusal keeps the previous URL; the gateway refuses the open itself")
 
     async def test_choosing_no_cameras_stops_the_picture_and_asks_the_gateway_nothing(self):
         camera = self.entity()
