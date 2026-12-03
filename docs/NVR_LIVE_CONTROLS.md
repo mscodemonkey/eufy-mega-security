@@ -338,17 +338,17 @@ chosen. Each layout is one call:
 | `grid_3x3` | 5 to 9 | 3 | 3840x2160 | 1280x720 |
 
 Every size keeps each cell 16:9 on whole pixels within H.265 level 5.1. On one
-T8N00 the 3x3 and 2x2 at 3840x2160 and three stacked at 1920x3240 ran in real
-time at 20 fps. Two stacked has been measured only as the S4's two lenses at
-1280x1440, never with two cameras, so `stacked_2` is the least proven. The 4x4
-stays out, as for the multi-view.
+T8N00 every layout here ran through the Layout camera at about 20 fps, with
+each camera in the cell its map gives: one camera at its own 1920x1080, two and
+three stacked at 1920x2160 and 1920x3240, and the 2x2 and 3x3 at 3840x2160. The
+4x4 stays out, as for the multi-view.
 
 A layout chosen with more cells than cameras is allowed: the cameras take the
-first cells and the NVR draws what it likes in the rest. In a 4x4 it repeated
-the first cell in every spare one. The other layouts have not been run part
-filled, so their spare cells may be blank or repeat the first camera. The cell
-map lists only the cameras chosen, so a card can ignore the rest. A layout with
-fewer cells than cameras is refused, never truncated.
+first cells and the rest are black. On that NVR this held for a 2x2 with three
+cameras, three stacked with two and a 3x3 with five. The 4x4, which isn't
+offered, repeated the first cell in every spare one instead. The cell map lists
+only the cameras chosen, so a card can ignore the rest. A layout with fewer
+cells than cameras is refused, never truncated.
 
 **The cell map.** The action returns it, keyed by the Layout camera's entity
 id, and the camera carries the same map as attributes:
