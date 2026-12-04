@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { MegaClient } from "../src/mega/client.js";
 import { credentialVerifier, decryptEnvelope, encryptEnvelope, sharedAesKey } from "../src/mega/crypto.js";
 
-for (const mode of ["normal", "empty-house", "empty-refused-root", "malformed-empty-house", "request-unavailable", "unclassified-10003", "recover", "root-failure", "startup-partial", "permission", "network", "page", "house-failure", "page-failure", "house-id", "house-limit", "conflict", "cancelled", "binding", "device"] as const) {
+for (const mode of ["normal", "empty-house", "empty-refused-root", "malformed-empty-house", "request-unavailable", "unclassified-10003", "recover", "root-failure", "startup-partial", "permission", "network", "page", "house-failure", "page-failure", "house-id", "house-limit", "conflict", "cancelled", "binding", "device", "guest-account"] as const) {
   test(`inventory house recovery: ${mode}`, async context => {
     context.mock.method(globalThis, "fetch", async () => { throw Error("Unowned network forbidden"); });
     const directory = await mkdtemp(join(tmpdir(), "inventory-houses-"));
@@ -38,8 +38,11 @@ for (const mode of ["normal", "empty-house", "empty-refused-root", "malformed-em
           if (calls.length === 1) {
             assert.deepEqual(body, { house_id: "", device_sns: {} });
             if (mode === "network") throw Error("synthetic network refusal");
-            code = mode === "normal" ? 0 : mode === "permission" ? 20004 : ["request-unavailable", "unclassified-10003"].includes(mode) ? 10003 : -1;
-            data = { devices: [a] };
+            // A guest/shared account can get a *successful* reply here (unlike every
+            // other non-"normal" mode, which models the already-handled code=-1 trigger).
+            code = mode === "normal" || mode === "guest-account" ? 0 : mode === "permission" ? 20004
+              : ["request-unavailable", "unclassified-10003"].includes(mode) ? 10003 : -1;
+            data = mode === "guest-account" ? { devices: null, groups: null } : { devices: [a] };
           } else if (url.pathname.endsWith("get_house_list")) {
             assert.deepEqual(body, {});
             if (mode === "cancelled") controller.abort();
@@ -66,7 +69,7 @@ for (const mode of ["normal", "empty-house", "empty-refused-root", "malformed-em
       await client.connect();
       assert.equal(client.isInventoryTemporarilyUnavailable(new Error("Inventory is temporarily unavailable")), false);
       const result = client.inventory(controller.signal, { includeChargingDays: false, allowPartial: mode === "startup-partial" });
-      if (["normal", "empty-house", "recover", "startup-partial"].includes(mode)) {
+      if (["normal", "empty-house", "recover", "startup-partial", "guest-account"].includes(mode)) {
         const inventory = await result;
         assert.equal(inventory.devices.length, mode === "normal" ? 1 : mode === "empty-house" ? 2 : 3);
         assert.equal(calls.length, mode === "normal" ? 1 : 5);
