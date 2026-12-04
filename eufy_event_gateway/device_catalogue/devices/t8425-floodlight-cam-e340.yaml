@@ -112,6 +112,11 @@ capabilities:
           tested_on: 2026-09-17
           tested_by: geroh20-source
           notes: The T9000 camera route cannot complete peer lookup.
+        T8030:
+          status: tested
+          tested_on: 2026-12-03
+          tested_by: bsiver
+          notes: Confirmed attached to a regular HomeBase 3 (T8030), not the T9000 route. The gateway's own startup PPCS probe received H.265 video and AAC audio over the station route, and the resulting camera entity streamed live view in Home Assistant.
     snapshot:
       connections:
         direct:
@@ -123,6 +128,11 @@ capabilities:
           status: reported
           tested_on: 2026-09-16
           tested_by: geroh20-source
+        T8030:
+          status: tested
+          tested_on: 2026-12-03
+          tested_by: bsiver
+          notes: Snapshot capture succeeded over the HomeBase 3 route during gateway startup and from the Home Assistant camera entity.
   events:
     motion:
       connections:
@@ -132,6 +142,11 @@ capabilities:
           tested_by: frcbn
         T9000:
           status: declared
+        T8030:
+          status: tested
+          tested_on: 2026-12-03
+          tested_by: bsiver
+          notes: Home Assistant's motion binary sensor for this route came up and reported state correctly.
     person:
       connections:
         direct:
@@ -142,6 +157,11 @@ capabilities:
           status: reported
           tested_on: 2026-09-16
           tested_by: geroh20-source
+        T8030:
+          status: tested
+          tested_on: 2026-12-03
+          tested_by: bsiver
+          notes: Home Assistant's person binary sensor for this route came up and reported state correctly.
     pet:
       connections:
         direct:
