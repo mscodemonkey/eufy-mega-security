@@ -144,9 +144,9 @@ capabilities:
           status: declared
         T8030:
           status: tested
-          tested_on: 2026-12-03
+          tested_on: 2026-12-04
           tested_by: bsiver
-          notes: Home Assistant's motion binary sensor for this route came up and reported state correctly.
+          notes: A deliberate walk past the camera turned Home Assistant's motion binary sensor on and back off after about 10 seconds, with a matching event image. Further real motion events over the following hours cleared the same way, including two motion-only events alongside pet detection with no person.
     person:
       connections:
         direct:
@@ -159,9 +159,9 @@ capabilities:
           tested_by: geroh20-source
         T8030:
           status: tested
-          tested_on: 2026-12-03
+          tested_on: 2026-12-04
           tested_by: bsiver
-          notes: Home Assistant's person binary sensor for this route came up and reported state correctly.
+          notes: A deliberate walk past the camera turned Home Assistant's person binary sensor on and back off after about 10 seconds, and the event image showed the person. Further real person events over the following hours cleared the same way.
     pet:
       connections:
         direct:
