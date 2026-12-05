@@ -7034,9 +7034,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return viewer;
   }
 
-  /** Borrow a ready HomeBase viewer, or use the existing isolated-control lifecycle. */
-  #panTiltThroughHomeBase(device: MegaInventoryDevice, direction: "left" | "right" | "up" | "down", Controller: PanTiltDevice): Promise<void> {
-    const peer = ppcsStreamRoute(device, this.#devices)!.peer;
+  /** Borrow an eligible HomeBase viewer or own an isolated control session on an idle peer. */
+  #runRegisteredPanTilt(device: MegaInventoryDevice, direction: "left" | "right" | "up" | "down", Controller: PanTiltDevice): Promise<void> {
+    const route = ppcsStreamRoute(device, this.#devices)!;
+    const peer = route.peer;
     const generation = this.#startupGeneration, account = this.#client.authenticatedBinding();
     const checkRequest = (): void => {
       if (!account?.()) throw new Error("Pan request changed or retired");
@@ -7052,7 +7053,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return (async () => {
       let ownedSession: FirstPartyPpcsSession | undefined;
       try {
-        const viewer = this.#homeBaseViewerForPanTilt(device);
+        const viewer = route.homeBaseAttached ? this.#homeBaseViewerForPanTilt(device) : null;
         const activeViewer = [...this.#ppcsStreams.keys()].some(serial =>
           (this.#devices.get(serial)?.parentSerial || serial) === peer.serial);
         if (!viewer && activeViewer) throw new Error("Close live view before using pan controls");
@@ -7093,7 +7094,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const selected = this.#devices.get(serial);
     const Controller = selected && panTiltDevice(selected, ppcsStreamRoute(selected, this.#devices));
     if (selected && Controller && this.#panTiltAdmitted(selected, Controller) && ["left", "right", "up", "down"].includes(direction)) {
-      return this.#panTiltThroughHomeBase(selected, direction, Controller);
+      return this.#runRegisteredPanTilt(selected, direction, Controller);
     }
     if (!["left", "right", "up", "down"].includes(direction) || !selected || !this.#c37ControlRouteReady(selected)) {
       return Promise.reject(new Error("Direct camera movement is unavailable"));
@@ -7324,7 +7325,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         ? !device.model.toUpperCase().startsWith("T817L") && !supportsSoloCamPresetControl(device, route, true)
           && !(PanTiltController && this.#panTiltAdmitted(device, PanTiltController))
         : !supportsStandalonePanControl(device, route, true) && !supportsStandaloneC31Presets(device, route, true)
-          && !this.#c37ControlRouteReady(device))) {
+          && !this.#c37ControlRouteReady(device)
+          && !(PanTiltController && this.#panTiltAdmitted(device, PanTiltController)))) {
       throw new Error("Camera pan controls require a verified ready route");
     }
     return new FirstPartyPpcsSession({
