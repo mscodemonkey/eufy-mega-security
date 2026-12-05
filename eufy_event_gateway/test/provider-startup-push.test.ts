@@ -13,7 +13,7 @@ import { MegaClient } from "../src/mega/client.js";
 import { MegaPushReceiver, parsePushEvent, type MegaPushEvent } from "../src/mega/push.js";
 import { PushClient } from "../src/mega/android-push/push-client.js";
 import { EufyProvider } from "../src/provider/eufy-provider.js";
-import type { ProviderEvents } from "../src/provider/provider.js";
+import { VerificationCodeCooldownError, type ProviderEvents } from "../src/provider/provider.js";
 import { FirstPartyPpcsSession, PpcsLookupTimeoutError, PpcsVideoFrameDecoder } from "../src/stream/first-party-ppcs.js";
 import { LiveStreamManager } from "../src/stream/live-stream-manager.js";
 
@@ -1426,5 +1426,154 @@ test("a refused automatic sign-in recovery is visible and does not loop", async 
     poll(); poll(); await settleDiscovery();
     assert.equal(logins, 2);
     assert.equal(reads, 3);
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
+test("a restored verification asks for a new code with one forced sign-in and spaces repeats", async context => {
+  const f = discoveryFixture(context);
+  const nativeNow = performance.now.bind(performance);
+  let offset = 0;
+  context.mock.method(performance, "now", () => nativeNow() + offset);
+  const calls: unknown[][] = [];
+  context.mock.method(MegaClient.prototype, "connect", async (...args: unknown[]) => {
+    calls.push(args);
+    return { state: "verification-required" as const };
+  });
+  const inventory = context.mock.method(MegaClient.prototype, "inventory");
+  const cooldown = (seconds: number) => (error: unknown) => error instanceof VerificationCodeCooldownError && error.retryAfterSeconds === seconds;
+  try {
+    await f.provider.start(f.events);
+    assert.equal(f.provider.isVerificationRequired(), true);
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 0, "a restored verification's email time is unknown, so it may be replaced at once");
+    await f.provider.requestVerificationCode();
+    assert.deepEqual(calls, [[undefined], [undefined, undefined, true]]);
+    assert.equal(f.provider.isVerificationRequired(), true);
+    assert.equal(f.provider.getCaptchaChallenge(), null);
+    assert.equal(f.connections.at(-1)?.state, "authentication-required");
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 60);
+    await assert.rejects(f.provider.requestVerificationCode(), cooldown(60));
+    offset = 59_000;
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 1);
+    await assert.rejects(f.provider.requestVerificationCode(), cooldown(1));
+    assert.equal(calls.length, 2);
+    offset = 60_001;
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 0);
+    await f.provider.requestVerificationCode();
+    assert.deepEqual(calls.at(-1), [undefined, undefined, true]);
+    assert.equal(inventory.mock.callCount(), 0);
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
+test("the new code countdown runs from the last code email, which the spacing also enforces", async context => {
+  const f = discoveryFixture(context);
+  let age: number | null = 20_000;
+  context.mock.method(MegaClient.prototype, "verificationEmailAgeMilliseconds", () => age);
+  const calls: unknown[][] = [];
+  context.mock.method(MegaClient.prototype, "connect", async (...args: unknown[]) => {
+    calls.push(args);
+    if (args[2] === true) age = 0;
+    return { state: "verification-required" as const };
+  });
+  try {
+    await f.provider.start(f.events);
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 40, "the email sent by the start-up sign-in counts");
+    await assert.rejects(f.provider.requestVerificationCode(),
+      (error: unknown) => error instanceof VerificationCodeCooldownError && error.retryAfterSeconds === 40);
+    assert.equal(calls.length, 1, "the spacing refuses before signing in");
+    age = 59_500;
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 1);
+    age = 60_000;
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 0);
+    await f.provider.requestVerificationCode();
+    assert.deepEqual(calls.at(-1), [undefined, undefined, true]);
+    assert.equal(f.provider.verificationCodeRequestDelaySeconds(), 60, "and so does the replacement email");
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
+for (const refusal of ["error", "challenge"] as const) {
+  test(`a refused code (${refusal}) keeps the prompt and a new code completes sign-in`, async context => {
+    const f = discoveryFixture(context);
+    const calls: unknown[][] = [];
+    context.mock.method(MegaClient.prototype, "connect", async (...args: unknown[]) => {
+      calls.push(args);
+      if (args[0] === "111111" && refusal === "error") throw new Error("Mega request failed (26006: Failed to login.) operation=login");
+      return args[0] === "222222" ? { state: "authenticated" as const } : { state: "verification-required" as const };
+    });
+    try {
+      await f.provider.start(f.events);
+      await assert.rejects(f.provider.submitVerification("111111"), refusal === "error" ? /26006/ : /did not accept/);
+      assert.equal(f.provider.isVerificationRequired(), true);
+      await f.provider.requestVerificationCode();
+      await f.provider.submitVerification("222222");
+      assert.deepEqual(calls, [[undefined], ["111111"], [undefined, undefined, true], ["222222"]]);
+      assert.equal(f.provider.isVerificationRequired(), false);
+      assert.equal(f.connections.at(-1)?.state, "connected");
+    } finally { await f.provider.close(); f.state.close(); }
+  });
+}
+
+test("a code Eufy reports as invalid or expired reads as a plain refusal and keeps the prompt", async context => {
+  const f = discoveryFixture(context);
+  const invalid = new Error("Mega request failed (26051: fixture) operation=login");
+  context.mock.method(MegaClient.prototype, "connect", async (...args: unknown[]) => {
+    if (args[0] === "111111") throw invalid;
+    return { state: "verification-required" as const };
+  });
+  context.mock.method(MegaClient.prototype, "isVerificationCodeRefusedError", (error: unknown) => error === invalid);
+  try {
+    await f.provider.start(f.events);
+    await assert.rejects(f.provider.submitVerification("111111"),
+      (error: unknown) => error instanceof Error && error.message === "Eufy did not accept the verification code");
+    assert.equal(f.provider.isVerificationRequired(), true);
+    assert.equal(f.connections.at(-1)?.state, "authentication-required");
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
+for (const state of ["authenticated", "captcha-required"] as const) {
+  test(`a new code is refused without sign-in when ${state === "authenticated" ? "already signed in" : "a CAPTCHA is waiting"}`, async context => {
+    const f = discoveryFixture(context);
+    const connect = context.mock.method(MegaClient.prototype, "connect", async () => state === "authenticated"
+      ? { state } : { state, captcha: { id: "fixture", image: "AA==" } });
+    try {
+      await assert.rejects(f.provider.requestVerificationCode(), /No Eufy verification is waiting/);
+      await f.provider.start(f.events);
+      await assert.rejects(f.provider.requestVerificationCode(), /No Eufy verification is waiting/);
+      assert.equal(connect.mock.callCount(), 1);
+    } finally { await f.provider.close(); f.state.close(); }
+  });
+}
+
+test("a login attempt limit on a new code request retires the prompt without another sign-in", async context => {
+  const f = discoveryFixture(context);
+  const rejection = new Error(attemptLimitMessage);
+  let calls = 0;
+  const connect = context.mock.method(MegaClient.prototype, "connect", async () => {
+    if (++calls === 1) return { state: "verification-required" as const };
+    throw rejection;
+  });
+  context.mock.method(MegaClient.prototype, "isLoginAttemptLimitError", (error: unknown) => error === rejection);
+  try {
+    await f.provider.start(f.events);
+    await assert.rejects(f.provider.requestVerificationCode(), error => error === rejection);
+    assert.equal(f.provider.isVerificationRequired(), false);
+    assert.deepEqual(f.connections.at(-1), { state: "error", detail: attemptLimitDetail });
+    await assert.rejects(f.provider.requestVerificationCode(), /No Eufy verification is waiting/);
+    assert.equal(connect.mock.callCount(), 2);
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
+test("close during a new code request cannot restart a retired provider", async context => {
+  const f = discoveryFixture(context);
+  context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "verification-required" as const }));
+  const pending = Promise.withResolvers<unknown>();
+  try {
+    await f.provider.start(f.events);
+    context.mock.method(MegaClient.prototype, "connect", () => pending.promise);
+    const requesting = f.provider.requestVerificationCode();
+    await f.provider.close();
+    pending.resolve({ state: "authenticated" });
+    await assert.doesNotReject(requesting);
+    assert.equal(f.push.mock.callCount(), 0);
+    assert.equal(f.connections.some(({ state }) => state === "connected"), false);
   } finally { await f.provider.close(); f.state.close(); }
 });
