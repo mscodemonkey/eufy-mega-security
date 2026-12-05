@@ -2638,7 +2638,7 @@ export class FirstPartyPpcsSession {
           commandKey(this.#options.stationSerial, this.#options.p2pDid), this.#level2Key);
       },
       sendJson: async (command, value, channel, check) => {
-        await this.#waitForLevel2Key();
+        if (this.#options.homeBaseAttached) await this.#waitForLevel2Key();
         check();
         if (this.#closed || this.#panTiltController !== controller || channel !== targetChannel) throw new Error("Pan control session retired");
         const sequence = this.#level2Seq++;
