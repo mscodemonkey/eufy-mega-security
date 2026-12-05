@@ -1095,6 +1095,35 @@ export class GatewayServer {
         return;
       }
       if (request.method === "POST" && segments[0] === "api" && segments[1] === "cameras"
+        && segments[3] === "saved-event-history" && segments.length === 4) {
+        response.setHeader("cache-control", "no-store");
+        if (!this.config.apiToken || !this.config.experimentalNvrLive || !this.provider.readNvrSavedEventHistory) {
+          return json(response, 409, { error: "Saved event history requires experimental NVR live and gateway authentication" });
+        }
+        const serial = segments[2]!;
+        if (!this.state.hasCamera(serial)) return json(response, 404, { error: "Camera not found" });
+        if (this.#nvrTrialJobs.size || this.streams.hasActiveSession(serial)) {
+          return json(response, 409, { error: "Saved event history is unavailable while video or another NVR request is active" });
+        }
+        const controller = new AbortController(); this.#nvrTrialJobs.add(controller);
+        const deadline = setTimeout(() => controller.abort(), Math.min(60_000, this.nvrTrialDeadlineMilliseconds));
+        const abort = (): void => { if (!response.writableEnded) controller.abort(); };
+        response.once("close", abort); request.once("aborted", abort);
+        try {
+          const result = await this.provider.readNvrSavedEventHistory(serial, controller.signal);
+          controller.signal.throwIfAborted();
+          json(response, 200, result);
+        } catch (error) {
+          const stage = error instanceof NvrTrialError ? error.stage : controller.signal.aborted ? "cancelled" : "history";
+          logger.warn("nvr_saved_event_history_failed", `stage=${stage}`);
+          if (!response.destroyed) json(response, 409, { error: "Saved event history is unavailable", stage });
+        } finally {
+          controller.abort(); clearTimeout(deadline);
+          response.removeListener("close", abort); request.removeListener("aborted", abort); this.#nvrTrialJobs.delete(controller);
+        }
+        return;
+      }
+      if (request.method === "POST" && segments[0] === "api" && segments[1] === "cameras"
         && segments[3] === "nvr-state-trial" && segments.length === 4) {
         response.setHeader("cache-control", "no-store");
         if (!this.config.apiToken || !this.config.experimentalNvrLive || !this.provider.readNvrStateTrial) return json(response, 409, { error: "Experimental NVR state tests are disabled" });
