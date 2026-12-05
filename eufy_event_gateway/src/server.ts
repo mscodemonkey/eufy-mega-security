@@ -475,7 +475,7 @@ export class GatewayServer {
       if (generalTrial || generalPreparation) response.setHeader("Cache-Control", "no-store");
       if (segments[0] === "api" && this.config.apiToken) {
         const multiViewAuthorized = request.method === "GET" && segments[1] === "stations"
-          && segments[3] === "live-multiview-native.annexb" && segments.length === 4
+          && (segments[3] === "live-multiview-native.annexb" || segments[3] === "live-multiview-doorbell-native.annexb") && segments.length === 4
           && url.searchParams.getAll(STREAM_TOKEN_QUERY).length === 1
           && validateNativeStreamToken(segments[2]!, url.searchParams.get(STREAM_TOKEN_QUERY), this.config.apiToken);
         const streamAuthorized = multiViewAuthorized ||
@@ -1374,14 +1374,16 @@ export class GatewayServer {
       if (request.method === "POST" && segments[0] === "api" && segments[1] === "stations" && segments[3] === "stream-token" && segments.length === 4) {
         return await this.#multiViewStreamToken(request, segments[2]!, response);
       }
-      if (request.method === "GET" && segments[0] === "api" && segments[1] === "stations" && segments[3] === "live-multiview-native.annexb" && segments.length === 4) {
-        const serial = segments[2]!;
+      if (request.method === "GET" && segments[0] === "api" && segments[1] === "stations" && segments.length === 4
+        && (segments[3] === "live-multiview-native.annexb" || segments[3] === "live-multiview-doorbell-native.annexb")) {
+        const serial = segments[2]!, doorbell = segments[3] === "live-multiview-doorbell-native.annexb";
         if (!this.state.hasStation(serial)) return json(response, 404, { error: "HomeBase not found" });
-        if (this.state.getStation(serial).nvrMultiViewSupported !== true || !this.provider.nvrMultiViewAdmitted?.(serial)) {
+        if (this.state.getStation(serial).nvrMultiViewSupported !== true || !this.provider.nvrMultiViewAdmitted?.(serial)
+          || doorbell && this.state.getStation(serial).nvrMultiViewDoorbellSupported !== true) {
           return json(response, 409, { error: "The multi-view is unavailable" });
         }
-        logger.info("camera_media_request", `model=${safeCameraModel(this.state.getStation(serial).model)} operation=multiview_native`);
-        return await this.streams.addNativeMultiViewClient(serial, response);
+        logger.info("camera_media_request", `model=${safeCameraModel(this.state.getStation(serial).model)} operation=${doorbell ? "multiview_doorbell_native" : "multiview_native"}`);
+        return await this.streams.addNativeMultiViewClient(serial, response, { doorbell });
       }
       if (request.method === "POST" && segments[0] === "api" && segments[1] === "stations" && segments.length === 4) {
         return await this.#stationCommand(request, segments[2]!, segments[3]!, response);
@@ -1924,8 +1926,10 @@ export class GatewayServer {
 
   async #streamToken(request: IncomingMessage, serial: string, response: ServerResponse): Promise<void> {
     let profile: ViewerProfile | undefined, requestedAudio: "on" | "off" | undefined, lens: SharedLens | "main" | undefined;
-    try { ({ profile, audio: requestedAudio, lens } = await readStreamProfile(request)); }
+    let doorbell: "on" | "off" | undefined;
+    try { ({ profile, audio: requestedAudio, lens, doorbell } = await readStreamProfile(request)); }
     catch { return json(response, 400, { error: "Invalid stream profile request" }); }
+    if (doorbell) return json(response, 400, { error: "Only an NVR's multi-view takes a doorbell choice" });
     if (!this.state.hasCamera(serial)) return json(response, 404, { error: "Camera not found" });
     if (!this.state.getCamera(serial).streamSupported) {
       return json(response, 409, { error: "Livestream control is unavailable for this camera" });
@@ -1946,22 +1950,29 @@ export class GatewayServer {
 
   /**
    * Sign one NVR's multi-view route. The multi-view is native only: the NVR
-   * stitches one H.265 picture, which is passed through unconverted.
+   * stitches one H.265 picture, which is passed through unconverted. With
+   * `"doorbell": "on"` the route is the one that wakes and shows its doorbells,
+   * as the audio choice picks a camera's route; off, doorbells are left out.
    */
   async #multiViewStreamToken(request: IncomingMessage, serial: string, response: ServerResponse): Promise<void> {
     let profile: ViewerProfile | undefined, audio: "on" | "off" | undefined, lens: SharedLens | "main" | undefined;
-    try { ({ profile, audio, lens } = await readStreamProfile(request)); }
+    let doorbell: "on" | "off" | undefined;
+    try { ({ profile, audio, lens, doorbell } = await readStreamProfile(request)); }
     catch { return json(response, 400, { error: "Invalid stream profile request" }); }
     if (profile !== "native" || audio === "on" || lens) return json(response, 400, { error: "The multi-view is native video only" });
     if (!this.state.hasStation(serial)) return json(response, 404, { error: "HomeBase not found" });
     if (this.state.getStation(serial).nvrMultiViewSupported !== true || !this.provider.nvrMultiViewAdmitted?.(serial)) {
       return json(response, 409, { error: "The multi-view is unavailable" });
     }
+    if (doorbell === "on" && this.state.getStation(serial).nvrMultiViewDoorbellSupported !== true) {
+      return json(response, 409, { error: "This multi-view has no doorbell to show" });
+    }
     const expiresAt = Math.floor(Date.now() / 1_000) + STREAM_TOKEN_LIFETIME_SECONDS;
     const token = this.config.apiToken ? createNativeStreamToken(serial, expiresAt, this.config.apiToken) : null;
-    const path = `/api/stations/${encodeURIComponent(serial)}/live-multiview-native.annexb${token ? `?${STREAM_TOKEN_QUERY}=${encodeURIComponent(token)}` : ""}`;
+    const media = doorbell === "on" ? "live-multiview-doorbell-native.annexb" : "live-multiview-native.annexb";
+    const path = `/api/stations/${encodeURIComponent(serial)}/${media}${token ? `?${STREAM_TOKEN_QUERY}=${encodeURIComponent(token)}` : ""}`;
     response.setHeader("Cache-Control", "no-store");
-    return json(response, 200, { path, expiresAt, profile: "native", view: "multiview" });
+    return json(response, 200, { path, expiresAt, profile: "native", view: "multiview", ...doorbell === "on" ? { doorbell: "on" } : {} });
   }
 
   async #captureSnapshot(serial: string, response: ServerResponse): Promise<void> {
@@ -2176,6 +2187,9 @@ interface StreamRequest {
   readonly profile: ViewerProfile | undefined;
   readonly audio: "on" | "off" | undefined;
   readonly lens?: SharedLens | "main";
+
+  /** An NVR multi-view's choice to wake and show its doorbells; refused for a camera. */
+  readonly doorbell?: "on" | "off";
 }
 
 async function readStreamProfile(request: IncomingMessage): Promise<StreamRequest> {
@@ -2211,7 +2225,7 @@ async function readStreamProfile(request: IncomingMessage): Promise<StreamReques
     if (offset === body.length) break;
     if (body[offset++] !== "," || offset === body.length) throw new SyntaxError("Invalid stream profile");
   }
-  if ([...fields.keys()].some(key => key !== "profile" && key !== "audio" && key !== "lens")) throw new SyntaxError("Invalid stream profile");
+  if ([...fields.keys()].some(key => key !== "profile" && key !== "audio" && key !== "lens" && key !== "doorbell")) throw new SyntaxError("Invalid stream profile");
   const profile = fields.get("profile"), audio = fields.get("audio");
   if (profile !== undefined && profile !== "native" && profile !== "compatible") throw new SyntaxError("Invalid stream profile");
   if (audio !== undefined && audio !== "on" && audio !== "off") throw new SyntaxError("Invalid stream profile");
@@ -2219,7 +2233,9 @@ async function readStreamProfile(request: IncomingMessage): Promise<StreamReques
   if (lens !== undefined && lens !== "fixed" && lens !== "movable" && lens !== "main") throw new SyntaxError("Invalid lens");
   if (lens && audio === "on") throw new SyntaxError("Lens views are video only");
   if (lens === "main" && profile === "native") throw new SyntaxError("Main lens views require the checked crop");
-  return { profile, audio, ...(lens ? { lens } : {}) };
+  const doorbell = fields.get("doorbell");
+  if (doorbell !== undefined && doorbell !== "on" && doorbell !== "off") throw new SyntaxError("Invalid stream profile");
+  return { profile, audio, ...(lens ? { lens } : {}), ...(doorbell ? { doorbell } : {}) };
 }
 
 const STREAM_TOKEN_QUERY = "access_token";

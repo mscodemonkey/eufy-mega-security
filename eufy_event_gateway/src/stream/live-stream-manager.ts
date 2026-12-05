@@ -24,7 +24,7 @@ import { SnapshotStore } from "../storage/snapshot-store.js";
 import { ViewerStartupTimeline, type ViewerStartupMilestones } from "./viewer-startup-timeline.js";
 import { spawnE340MainLensConverter } from "./e340-main-lens.js";
 import { SharedLensViews, spawnSharedLensConverter, type SharedLens, type SharedLensConverterFactory } from "./shared-lens-views.js";
-import { NativeLensView, type NvrLensCall } from "./native-lens-views.js";
+import { NativeLensView, type NvrLensCall, type NvrMultiViewOptions } from "./native-lens-views.js";
 import { JpegParser } from "./jpeg-parser.js";
 import { qualifiedS340LiveSource } from "./live-frame-clock.js";
 import { MediaInputBound } from "./media-input-bound.js";
@@ -53,7 +53,7 @@ export interface StreamController {
   openNvrLensCall?(serial: string, lens: SharedLens): Promise<NvrLensCall>;
 
   /** Open one T8N00's stitched multi-view on its own native call, or reject without opening one. */
-  openNvrMultiViewCall?(stationSerial: string): Promise<NvrLensCall>;
+  openNvrMultiViewCall?(stationSerial: string, options?: NvrMultiViewOptions): Promise<NvrLensCall>;
 }
 
 /** Bounded timing counters for one side of a viewer conversion session. */
@@ -821,19 +821,23 @@ export class LiveStreamManager extends EventEmitter {
   /**
    * Give a multi-view viewer the NVR's own stitched native call, shared by
    * every multi-view viewer of that NVR, as a pane's viewers share its call.
-   * It never joins a camera's source and never transcodes.
+   * It never joins a camera's source and never transcodes. Viewers asking for
+   * the doorbell share their own view; the NVR still has one multi-view call,
+   * so the other choice waits until that call is released.
    */
-  async addNativeMultiViewClient(stationSerial: string, response: VideoViewerResponse): Promise<void> {
+  async addNativeMultiViewClient(stationSerial: string, response: VideoViewerResponse, options: NvrMultiViewOptions = {}): Promise<void> {
     if (this.#closed || response.destroyed || response.writableEnded) return;
     const open = this.controller.openNvrMultiViewCall?.bind(this.controller);
     if (!open) throw new Error("The multi-view is unavailable");
+    const doorbell = options.doorbell === true;
     const admitted = (): boolean => !this.#closed && this.state.hasStation(stationSerial)
-      && this.state.getStation(stationSerial).nvrMultiViewSupported === true;
+      && this.state.getStation(stationSerial).nvrMultiViewSupported === true
+      && (!doorbell || this.state.getStation(stationSerial).nvrMultiViewDoorbellSupported === true);
     if (!admitted()) throw new Error("The multi-view is unavailable");
-    const key = JSON.stringify([stationSerial, "multiview"]);
+    const key = JSON.stringify([stationSerial, "multiview", ...doorbell ? ["doorbell"] : []]);
     let view = this.#nativeLensViews.get(key);
     if (!view || view.closed) {
-      const owned: NativeLensView = new NativeLensView("multiview", () => open(stationSerial), new VideoParameterSetCache(),
+      const owned: NativeLensView = new NativeLensView("multiview", () => open(stationSerial, { doorbell }), new VideoParameterSetCache(),
         this.stopGraceMilliseconds, admitted, reason => {
           if (this.#nativeLensViews.get(key) === owned) this.#nativeLensViews.delete(key);
           this.emit("native-multiview-closed", { model: "T8N00", reason });

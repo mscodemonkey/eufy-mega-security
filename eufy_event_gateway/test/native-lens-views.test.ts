@@ -189,3 +189,28 @@ test("the multi-view's viewers share one call of their own, and closing it leave
   } finally { await manager.close(); }
   assert.equal(panes[0]!.closes(), 1);
 });
+
+test("multi-view viewers asking for the doorbell share a view of their own, which asks the provider to wake it", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const state = new GatewayState();
+  const station = { ...initialHomeBaseState({ serial: "station", name: "Synthetic NVR", model: "T8N00", parentSerial: "", deviceType: 300,
+    category: "eufy_security", channel: null, p2pDid: null, p2pConnection: null, localAddress: null, cipherId: null, adminUserId: null,
+    userName: null, firmware: null, paramTypes: [], reads: {} } as never, false), nvrMultiViewSupported: true, nvrMultiViewDoorbellSupported: true };
+  state.registerStation(station);
+  const asked: unknown[] = [], grids: ReturnType<typeof callFixture>[] = [];
+  const manager = new LiveStreamManager(state, {} as never, {
+    async startStream() {}, async stopStream() {},
+    async openNvrMultiViewCall(serial: string, options?: { doorbell?: boolean }) { asked.push([serial, options]); const fake = callFixture(); grids.push(fake); return fake.call; },
+  }, 10_000);
+  try {
+    const first = new Viewer(), second = new Viewer();
+    await Promise.all([manager.addNativeMultiViewClient("station", first, { doorbell: true }), manager.addNativeMultiViewClient("station", second, { doorbell: true })]);
+    assert.deepEqual(asked, [["station", { doorbell: true }]], "one call, with the doorbell asked for");
+    grids[0]!.output.write(keyframe); await settle();
+    assert.ok(first.chunks.length && second.chunks.length);
+    await manager.addNativeMultiViewClient("station", new Viewer());
+    assert.deepEqual(asked.at(-1), ["station", { doorbell: false }], "the plain multi-view is its own view");
+    state.registerStation({ ...station, nvrMultiViewDoorbellSupported: false });
+    await assert.rejects(manager.addNativeMultiViewClient("station", new Viewer(), { doorbell: true }), /multi-view is unavailable/);
+  } finally { await manager.close(); }
+});

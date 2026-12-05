@@ -421,6 +421,12 @@ export interface HomeBaseState {
    */
   readonly nvrMultiViewSupported?: boolean;
 
+  /**
+   * Whether this NVR's multi-view can hold a doorbell when asked to wake it:
+   * one it plays natively falls within the grid. Absent where there is no multi-view.
+   */
+  readonly nvrMultiViewDoorbellSupported?: boolean;
+
   /** Whether the station may receive confirmed guard-mode writes. */
   readonly guardModeControlSupported: boolean;
 

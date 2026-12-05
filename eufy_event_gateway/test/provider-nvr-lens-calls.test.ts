@@ -17,7 +17,8 @@ import { NvrRtcSession } from "../src/stream/nvr-rtc-session.js";
 import { NvrTrialError } from "../src/stream/nvr-protocol.js";
 import { GatewayState } from "../src/domain/gateway-state.js";
 
-type Options = { sensor?: unknown; cells?: unknown; camera: string; maximumLifetimeMilliseconds?: number | null; liveControls?: boolean; audio?: boolean };
+type Options = { sensor?: unknown; cells?: unknown; wake?: unknown; onWake?: (firstPicture: number | null, attempts: number) => void; camera: string;
+  maximumLifetimeMilliseconds?: number | null; liveControls?: boolean; audio?: boolean };
 
 /** A synthetic camera behind the NVR, on one channel. */
 const child = (serial: string, channel: number, model: string, type: number) => ({ device_sn: serial, parent_sn: "synthetic-nvr",
@@ -402,14 +403,87 @@ test("the multi-view is one 3x3 call at 3840x2160 of the first nine cameras the 
   assert.equal(options.camera, "synthetic-cam0");
   assert.ok(options.maximumLifetimeMilliseconds === null && options.liveControls === false && options.audio === false,
     "viewer-owned, video only, no controls");
+  assert.equal(options.wake, undefined, "nothing is woken unless asked");
   await call.close();
   assert.equal(value.closed.length, 1);
 });
 
-test("the NVR's station state says whether it offers the multi-view", async context => {
+test("asked to, the multi-view puts the doorbell in its channel's cell and wakes it first, and the first nine by channel still make the grid", async context => {
+  const value = await fixture(context, allChannels);
+  const call = await value.provider.openNvrMultiViewCall("synthetic-nvr", { doorbell: true });
+  assert.equal(value.started.length, 1, "still one call for the whole grid");
+  const options = value.started[0]!;
+  const channels = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+  assert.deepEqual(options.sensor, { ...multiView, cells: channels.map(channel => ({ channel, sensor: 0 })) },
+    "the doorbell on 7 shows its top lens, and the S4 on 9 is now the tenth camera");
+  assert.deepEqual((options.cells as { camera: string; channel: number; cameraType: number }[])[7], { camera: "synthetic-doorbell", channel: 7, cameraType: 94 });
+  assert.deepEqual(options.wake, [7], "the doorbell is started alone first");
+  await call.close();
+  assert.equal(value.closed.length, 1);
+});
+
+test("a doorbell multi-view that fails while waking releases its call, and isn't taken as the NVR refusing the stitch", async context => {
+  const value = await fixture(context, allChannels);
+  for (const failure of [new NvrTrialError("wake"), new NvrTrialError("stop"), new NvrTrialError("cancelled")]) {
+    value.failStarts(failure);
+    await assert.rejects(value.provider.openNvrMultiViewCall("synthetic-nvr", { doorbell: true }), (error: unknown) => error === failure);
+  }
+  value.failStarts(null);
+  assert.equal(value.closed.length, 3, "each failed call was hung up");
+  assert.equal(value.provider.nvrMultiViewAdmitted("synthetic-nvr"), true, "the multi-view is not withdrawn");
+  const call = await value.provider.openNvrMultiViewCall("synthetic-nvr", { doorbell: true });
+  assert.equal(value.started.length, 1, "nothing was left reserved");
+  await call.close();
+  assert.equal(value.closed.length, 4);
+});
+
+test("asked for a doorbell the NVR doesn't have, the multi-view is the plain grid and wakes nothing", async context => {
+  const value = await fixture(context);
+  const call = await value.provider.openNvrMultiViewCall("synthetic-nvr", { doorbell: true });
+  const options = value.started[0]!;
+  assert.deepEqual((options.sensor as { cells: { channel: number }[] }).cells.map(cell => cell.channel), [8, 9, 10]);
+  assert.equal(options.wake, undefined);
+  await call.close();
+});
+
+test("the doorbell's wake is logged: its first picture and how many starts it took, or a miss that leaves the multi-view open", async context => {
+  const value = await fixture(context, allChannels);
+  const lines: string[] = [];
+  const write = process.stderr.write.bind(process.stderr);
+  context.mock.method(process.stderr, "write", (chunk: unknown, ...rest: unknown[]) => {
+    lines.push(String(chunk)); return (write as (...args: unknown[]) => boolean)(chunk, ...rest);
+  });
+  const out = process.stdout.write.bind(process.stdout);
+  context.mock.method(process.stdout, "write", (chunk: unknown, ...rest: unknown[]) => {
+    lines.push(String(chunk)); return (out as (...args: unknown[]) => boolean)(chunk, ...rest);
+  });
+  const call = await value.provider.openNvrMultiViewCall("synthetic-nvr", { doorbell: true });
+  const report = value.started[0]!.onWake!;
+  report(3900, 1);
+  report(12400, 2);
+  report(null, 2);
+  const woken = lines.filter(line => line.includes("nvr_multiview_doorbell_woken"));
+  assert.match(woken[0]!, /cells=9 wake=1 attempts=1 first_video_ms=3900/);
+  assert.match(woken[1]!, /cells=9 wake=1 attempts=2 first_video_ms=12400/, "woken on the retry");
+  assert.match(lines.find(line => line.includes("nvr_multiview_doorbell_wake_missed"))!, /cells=9 wake=1 attempts=2/);
+  assert.equal(value.closed.length, 0, "a missed wake doesn't end the call");
+  await call.close();
+  const plain = await value.provider.openNvrMultiViewCall("synthetic-nvr");
+  assert.equal(value.started.at(-1)!.onWake, undefined, "nothing to report when nothing is woken");
+  await plain.close();
+});
+
+test("the NVR's station state says whether it offers the multi-view, and whether it can hold a doorbell", async context => {
   const value = await fixture(context, allChannels);
   const nvr = value.stations.filter(station => station.serial === "synthetic-nvr").at(-1);
   assert.equal(nvr?.nvrMultiViewSupported, true);
+  assert.equal(nvr?.nvrMultiViewDoorbellSupported, true);
+});
+
+test("an NVR with no doorbell in reach says its multi-view can't hold one", async context => {
+  const value = await fixture(context);
+  const nvr = value.stations.filter(station => station.serial === "synthetic-nvr").at(-1);
+  assert.deepEqual([nvr?.nvrMultiViewSupported, nvr?.nvrMultiViewDoorbellSupported], [true, false]);
 });
 
 test("an NVR with fewer than two cameras it can stitch offers no multi-view, and asking places no call", async context => {
