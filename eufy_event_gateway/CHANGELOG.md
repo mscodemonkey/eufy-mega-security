@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.287
+
+- Fix guest/shared-account discovery when Eufy returns no directly owned devices. The existing per-house lookup now handles that reply while retaining partial-result and failure handling.
+- Record the reported T8425 Floodlight Cam E340 live view, snapshots, motion and person results through HomeBase 3.
+
 ## 0.1.286
 
 - Correct legacy and V2 event-picture identity selection when the image header names the notified camera. Only the notified camera or station can supply the matching inventory identity. Actual T8224 picture recovery remains unconfirmed.
