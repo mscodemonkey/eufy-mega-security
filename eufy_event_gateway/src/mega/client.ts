@@ -64,6 +64,12 @@ const LOGIN_CREDENTIALS_REJECTED = 26108;
 const LOGIN_CREDENTIALS_REJECTED_LEGACY = 26006;
 const LOGIN_ATTEMPTS_REJECTED = 10019;
 
+// Eufy refuses a submitted email code with these login codes: "verify code
+// invalid" for a code it won't accept, including one a newer email replaced,
+// and "verify code expired" for a code past its five minutes.
+const VERIFICATION_CODE_INVALID = 26050;
+const VERIFICATION_CODE_EXPIRED = 26051;
+
 /**
  * Marks only an inventory application's temporary refusal, without response data.
  * The client owns classification and the provider owns paced startup recovery.
@@ -84,6 +90,14 @@ class MegaLoginAttemptLimitError extends Error {
   constructor() {
     super("Mega request failed (10019: Eufy rejected the login, which the inspected official app version classifies as too many incorrect password attempts. Stop repeated login attempts) operation=login");
     this.name = "MegaLoginAttemptLimitError";
+  }
+}
+
+/** Marks Eufy's refusal of a submitted email code, so the provider can say so plainly. */
+class MegaVerificationCodeRefusedError extends Error {
+  constructor(code: typeof VERIFICATION_CODE_INVALID | typeof VERIFICATION_CODE_EXPIRED) {
+    super(`Mega request failed (${code}: Eufy reports the verification code as ${code === VERIFICATION_CODE_EXPIRED ? "expired" : "invalid"}) operation=login`);
+    this.name = "MegaVerificationCodeRefusedError";
   }
 }
 
@@ -213,6 +227,9 @@ export class MegaClient {
   readonly #experimentalGeneralRtc: boolean;
   #lastRequestAt = 0;
   #connectionFlight: { readonly arguments: string; readonly promise: Promise<MegaAuthResult> } | null = null;
+
+  /** When this process last asked Eufy to email a code; a restored verification's email time is unknown. */
+  #verificationEmailSentAt: number | null = null;
   #requestTail: Promise<unknown> = Promise.resolve();
   #requestLifetime = new AbortController();
   readonly #identityFlights = new Map<string, Promise<MegaIdentity>>();
@@ -411,6 +428,11 @@ export class MegaClient {
     return this.#pendingCaptcha;
   }
 
+  /** Milliseconds since this process last asked Eufy to email a verification code, or null if it has not. */
+  verificationEmailAgeMilliseconds(): number | null {
+    return this.#verificationEmailSentAt === null ? null : Math.max(0, this.#now() - this.#verificationEmailSentAt);
+  }
+
   /** Return true only while the cached token has a one-minute safety margin. */
   get isAuthenticated(): boolean {
     return this.#session !== null && this.#session.verificationPending !== true && this.#session.authToken.length > 0 &&
@@ -503,11 +525,14 @@ export class MegaClient {
     }
 
     if (verificationPending) {
-      if (!verificationCode) await this.#call("push", "/app/sendmsg/verify_code", {
-        message_type: 2,
-        biz_type: 1004,
-        transaction: `${this.#now()}`,
-      }, false);
+      if (!verificationCode) {
+        await this.#call("push", "/app/sendmsg/verify_code", {
+          message_type: 2,
+          biz_type: 1004,
+          transaction: `${this.#now()}`,
+        }, false);
+        this.#verificationEmailSentAt = this.#now();
+      }
       await this.#save();
       return { state: "verification-required" };
     }
@@ -810,6 +835,11 @@ export class MegaClient {
   /** Permit paced startup reads only for this client's fixed inventory-refusal marker. */
   isInventoryTemporarilyUnavailable(error: unknown): boolean {
     return error instanceof MegaInventoryUnavailableError;
+  }
+
+  /** Return true only for the client's own marker of Eufy refusing a submitted email code. */
+  isVerificationCodeRefusedError(error: unknown): boolean {
+    return error instanceof MegaVerificationCodeRefusedError;
   }
 
   /** Classify only this client's terminal login marker, without changing state or retrying. */
@@ -1504,6 +1534,9 @@ export class MegaClient {
       if (operation === "login" && result.code === LOGIN_ATTEMPTS_REJECTED) {
         this.#pendingCaptcha = null;
         throw new MegaLoginAttemptLimitError();
+      }
+      if (operation === "login" && (result.code === VERIFICATION_CODE_INVALID || result.code === VERIFICATION_CODE_EXPIRED)) {
+        throw new MegaVerificationCodeRefusedError(result.code);
       }
       if (operation === "login" && result.code === LOGIN_CREDENTIALS_REJECTED) {
         throw new Error("Mega request failed (26108: Eufy rejected the login, which the official app reports as an incorrect email or password) operation=login");
