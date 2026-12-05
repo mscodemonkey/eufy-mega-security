@@ -319,6 +319,8 @@ entity:
       name: Live audio
     camera_live_audio_experimental:
       name: Live audio (Experimental)
+    nvr_multiview_doorbell:
+      name: Multi-view doorbell
     auto_night_vision:
       name: Auto night vision
     camera_microphone:

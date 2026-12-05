@@ -16,7 +16,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from . import EufyGatewayConfigEntry
 from .client import GatewayClientError
 from .coordinator import EufyGatewayCoordinator
-from .entity import EufyGatewayEntity
+from .entity import EufyGatewayEntity, EufyStationEntity
 from .preferences import camera_preference_value
 from homeassistant.helpers.entity import EntityCategory
 from .lock import EufyLockSettingEntity
@@ -37,8 +37,13 @@ async def async_setup_entry(
     known_audio_recording: set[str] = set()
     known_auto_night_vision: set[str] = set()
     known_live_audio: set[str] = set()
+    known_multiview_doorbells: set[str] = set()
 
     def add_new() -> None:
+        for serial, station in getattr(coordinator, "stations", {}).items():
+            if serial not in known_multiview_doorbells and station.get("nvrMultiViewDoorbellSupported") is True:
+                known_multiview_doorbells.add(serial)
+                async_add_entities([EufyNvrMultiViewDoorbellSwitch(coordinator, serial)])
         for serial, lock in getattr(coordinator, "locks", {}).items():
             for setting in ("autoLock", "notifications", "lockedNotifications", "unlockedNotifications"):
                 key = (serial, setting)
@@ -307,6 +312,54 @@ class EufyLiveAudioSwitch(EufyGatewayEntity, SwitchEntity, RestoreEntity):
     async def async_turn_off(self, **kwargs: object) -> None:
         """Open views on video alone from the next view on."""
         await self.coordinator.async_set_live_audio(self.serial, False)
+        self.async_write_ha_state()
+
+
+class EufyNvrMultiViewDoorbellSwitch(EufyStationEntity, SwitchEntity, RestoreEntity):
+    """Choose whether an NVR's multi-view shows its doorbell, off by default.
+
+    A Home Assistant choice, not an NVR or camera setting: nothing is written
+    to either. A battery doorbell sleeps, and the NVR's grid doesn't wake it.
+    On, each multi-view starts the doorbell alone for a few seconds to wake
+    it, then shows it in its cell for as long as anyone watches, which uses
+    its battery. Off, the doorbell is left out. The change applies the next
+    time the multi-view opens.
+    """
+
+    _attr_translation_key = "nvr_multiview_doorbell"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator: EufyGatewayCoordinator, serial: str) -> None:
+        """Bind the choice to one NVR's multi-view."""
+        EufyStationEntity.__init__(self, coordinator, serial)
+        SwitchEntity.__init__(self)
+        self._attr_unique_id = f"{serial}_multiview_doorbell"
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last choice, or leave the doorbell out."""
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        await self.coordinator.async_set_multiview_doorbell(self.serial, last is not None and last.state == "on")
+
+    @property
+    def available(self) -> bool:
+        """Offer the choice while the NVR's multi-view can hold a doorbell; it is local, so a brief gateway gap doesn't hide it."""
+        return self.station.get("nvrMultiViewDoorbellSupported") is True
+
+    @property
+    def is_on(self) -> bool:
+        """Return this NVR's Multi-view doorbell choice."""
+        return self.coordinator.multiview_doorbell.get(self.serial, False)
+
+    async def async_turn_on(self, **kwargs: object) -> None:
+        """Wake and show the doorbell from the next multi-view on."""
+        await self.coordinator.async_set_multiview_doorbell(self.serial, True)
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: object) -> None:
+        """Leave the doorbell out from the next multi-view on."""
+        await self.coordinator.async_set_multiview_doorbell(self.serial, False)
         self.async_write_ha_state()
 
 

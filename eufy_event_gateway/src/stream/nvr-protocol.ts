@@ -10,7 +10,7 @@ import { decodePpcsAac } from "./ppcs-audio.js";
 /** Fixed diagnostic stages contain no vendor messages or private connection data. */
 export type NvrTrialStage = "admission" | "region_or_authorization_rejected" | "sign" | "join" | "call" | "busy"
   | "negotiation" | "offer_compact" | "channel" | "inventory" | "identity_field_missing" | "identity_unmatched"
-  | "start" | "video" | "stop" | "cancelled" | "deadline" | "framing" | "timing" | "state";
+  | "start" | "wake" | "video" | "stop" | "cancelled" | "deadline" | "framing" | "timing" | "state";
 
 const nvrTrialReasons = [
   "call_timeout", "call_unexpected_action",
@@ -156,14 +156,15 @@ export function nvrStitchValid(stitch: unknown): stitch is NvrStitch {
 
 /**
  * The lenses a camera can show in a stitched cell, first lens first, or none
- * for a model the recorder's stitcher cannot carry. The T8214 (E340) doorbell
- * streams on its own as both its lenses stacked, but leaves its cell on
- * "Please wait…" in every grid and stack, with either sensor (measured on a
- * T8N00). The S4 can show its Fixed (0) or Movable (1) lens; every other
- * camera shows its only lens.
+ * for a model the recorder's stitcher cannot carry. The S4 can show its Fixed
+ * (0) or Movable (1) lens; every other camera shows its only lens. The T8214
+ * (E340) doorbell, on battery, shows its top lens only once it is awake: left
+ * to the stitcher it stays on "Please wait…" in every grid and stack, but
+ * started alone first on the same call it fills its cell (measured on a T8N00).
+ * So the provider leaves doorbells out of a stitch unless asked to wake them.
  */
 export function nvrStitchLenses(model: string, deviceType: number | null): readonly (0 | 1)[] {
-  if (model === "T8214" && deviceType === 94 || nvrTrialSensor(model, deviceType) === null) return [];
+  if (nvrTrialSensor(model, deviceType) === null) return [];
   return model === "T8E00" && deviceType === 301 ? [0, 1] : [0];
 }
 
