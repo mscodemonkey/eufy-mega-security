@@ -251,7 +251,7 @@ class CloudMetadataTest(unittest.IsolatedAsyncioTestCase):
         """Pin response-only action names and exclude media and refresh calls."""
         setup = next(n for n in self.tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "async_setup_entry")
         services = [n for n in ast.walk(setup) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "async_register_entity_service"]
-        self.assertEqual([n.args[0].value for n in services], ["capture_snapshot", "play_audio", "record_clip", "get_stream_url", "list_cloud_recordings", "get_cloud_recording_dates"])
+        self.assertEqual([n.args[0].value for n in services], ["capture_snapshot", "play_audio", "record_clip", "get_stream_url", "set_nvr_layout", "list_cloud_recordings", "get_cloud_recording_dates"])
         yaml = (ROOT / "custom_components/eufy_event_gateway/services.yaml").read_text()
         for service, field in [(services[-2], "day"), (services[-1], "month")]:
             self.assertEqual(service.keywords[0].arg, "supports_response")

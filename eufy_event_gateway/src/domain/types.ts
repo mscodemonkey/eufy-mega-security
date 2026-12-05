@@ -227,6 +227,9 @@ export interface CameraState {
   readonly nvrMultiViewLensOptions?: readonly string[];
   readonly nvrMultiViewLens?: number | null;
 
+  /** How many lenses this camera can show in a layout cell on its NVR: 2 for an S4, 1, or 0 when it can't be in one. */
+  readonly nvrLayoutLenses?: number;
+
   /** Exact-profile NVR controls are admitted, whether or not the profile offers a view choice. */
   readonly nvrLiveControlsSupported?: boolean;
 
@@ -656,6 +659,9 @@ export interface CameraIdentity {
    */
   readonly nvrMultiViewLensOptions?: readonly string[];
   readonly nvrMultiViewLens?: number | null;
+
+  /** How many lenses this camera can show in a layout cell on its NVR: 2 for an S4, 1, or 0 when it can't be in one. */
+  readonly nvrLayoutLenses?: number;
 
   /** Exact-profile NVR controls are admitted, whether or not the profile offers a view choice. */
   readonly nvrLiveControlsSupported?: boolean;

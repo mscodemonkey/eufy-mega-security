@@ -14,6 +14,8 @@ entity:
       name: Fixed lens
     multiview:
       name: Multi-view
+    nvr_layout:
+      name: Layout
     shared_movable:
       name: Movable lens
     event_image:
@@ -223,6 +225,22 @@ entity:
     nvr_multiview_lens:
       name: Multi-view lens
       state:
+        fixed: Fixed
+        movable: Movable
+    nvr_layout:
+      name: Layout
+      state:
+        auto: Auto
+        single: Single camera
+        stacked_2: Two stacked
+        stacked_3: Three stacked
+        grid_2x2: 2x2 grid
+        grid_3x3: 3x3 grid
+    nvr_layout_cell:
+      name: In layout
+      state:
+        "off": "Off"
+        "on": "On"
         fixed: Fixed
         movable: Movable
   sensor:

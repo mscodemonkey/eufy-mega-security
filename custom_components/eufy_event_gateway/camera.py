@@ -50,6 +50,7 @@ from homeassistant.helpers.entity_platform import (
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.network import get_url
+from homeassistant.helpers.restore_state import RestoreEntity, RestoredExtraData
 from homeassistant.util import dt as dt_util
 
 from . import EufyGatewayConfigEntry
@@ -62,6 +63,7 @@ from .const import (
     CONF_PLANNED_HLS_HANDOVER,
     CONF_SHORT_HLS_IDLE,
     DOMAIN,
+    NVR_LAYOUTS,
 )
 from .playback_diagnostics import serialize_stream
 from .hls_activity import HlsViewActivity
@@ -128,6 +130,7 @@ async def async_setup_entry(
     known_lenses: set[str] = set()
     known_main_lenses: set[str] = set()
     known_multiviews: set[str] = set()
+    known_layouts: set[str] = set()
     live_modes: dict[str, bool] = {}
     reload_pending = False
     registry = er.async_get(hass)
@@ -179,6 +182,13 @@ async def async_setup_entry(
                 async_add_entities([EufyGatewayMultiViewCamera(coordinator, serial,
                     h264_compatibility=entry.options.get(CONF_H264_COMPATIBILITY) is True)])
 
+            # Only a gateway that offers layouts says how many lenses each of the NVR's cameras can show in one.
+            if (serial not in known_layouts and isinstance(station.get("nvrMultiViewSupported"), bool)
+                    and any(camera.get("stationSerial") == serial and "nvrLayoutLenses" in camera for camera in coordinator.cameras.values())):
+                known_layouts.add(serial)
+                async_add_entities([EufyGatewayLayoutCamera(coordinator, serial,
+                    h264_compatibility=entry.options.get(CONF_H264_COMPATIBILITY) is True)])
+
         for serial, camera in coordinator.cameras.items():
             if serial not in known_lenses and _shared_lens_profile(camera):
                 known_lenses.add(serial)
@@ -218,6 +228,16 @@ async def async_setup_entry(
         None,
         "async_get_stream_url",
         supports_response=SupportsResponse.ONLY,
+    )
+    platform.async_register_entity_service(
+        "set_nvr_layout",
+        {
+            vol.Required("cameras"): vol.All(cv.entity_ids, vol.Length(min=1, max=9)),
+            vol.Optional("layout"): vol.In(NVR_LAYOUTS),
+            vol.Optional("lenses", default={}): {cv.entity_id: vol.In(("fixed", "movable"))},
+        },
+        "async_set_nvr_layout",
+        supports_response=SupportsResponse.OPTIONAL,
     )
 
     platform.async_register_entity_service(
@@ -909,6 +929,11 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
         except (GatewayClientError, OSError) as error:
             raise HomeAssistantError(f"Could not record clip: {error}") from error
 
+    async def async_set_nvr_layout(self, cameras: list[str], layout: str | None = None,
+                                   lenses: dict[str, str] | None = None) -> None:
+        """Refuse a layout here: only an NVR's Layout camera takes one."""
+        raise HomeAssistantError("Choose a layout on the NVR's Layout camera")
+
 
 def _shared_lens_profile(camera: dict[str, Any]) -> bool:
     """Discover panes only for the gateway's exact experimental dual-lens profile."""
@@ -1049,6 +1074,11 @@ class EufyGatewayMultiViewCamera(EufyStationEntity, Camera):
         """The multi-view has no speaker."""
         raise HomeAssistantError("Speaker playback is unavailable for the multi-view")
 
+    async def async_set_nvr_layout(self, cameras: list[str], layout: str | None = None,
+                                   lenses: dict[str, str] | None = None) -> None:
+        """The multi-view always shows every camera it can; layouts are the Layout camera's."""
+        raise HomeAssistantError("Choose a layout on the NVR's Layout camera")
+
     async def async_added_to_hass(self) -> None:
         """Renew the stream credentials while a stream has a consumer."""
         await super().async_added_to_hass()
@@ -1072,6 +1102,251 @@ class EufyGatewayMultiViewCamera(EufyStationEntity, Camera):
             _LOGGER.debug("Multi-view URL renewal failed, keeping the previous URL")
         finally:
             self._stream_source_refreshing = False
+
+
+def _layout_choice(value: Any) -> dict[str, Any] | None:
+    """Accept a restored layout choice only in the shape the Layout camera saves."""
+    if not isinstance(value, dict) or value.get("layout") not in NVR_LAYOUTS or not isinstance(value.get("cells"), list):
+        return None
+    cells = value["cells"]
+    if len(cells) > 9 or not all(isinstance(cell, list) and len(cell) == 2 and type(cell[0]) is str and cell[0]
+                                 and cell[1] in (None, "fixed", "movable") for cell in cells):
+        return None
+    return {"layout": value["layout"], "cells": [list(cell) for cell in cells]}
+
+
+class EufyGatewayLayoutCamera(EufyStationEntity, Camera, RestoreEntity):
+    """Own one optional layout camera on an NVR's existing HA device.
+
+    It shows the cameras chosen with ``set_nvr_layout`` or the In layout
+    selects, in the chosen layout (Auto: the cheapest for the count), as one
+    native picture on one NVR call, passed through unconverted. Its attributes
+    carry the cell map. The choice is Home Assistant's and survives restarts;
+    the gateway keeps none, and places nothing until the stream opens. A new
+    choice replaces the picture for every viewer: the last one wins.
+    """
+
+    _attr_entity_registry_enabled_default = False
+    _attr_translation_key = "nvr_layout"
+    _attr_content_type = "image/jpeg"
+
+    def __init__(self, coordinator: EufyGatewayCoordinator, serial: str, *, h264_compatibility: bool = False) -> None:
+        """Bind one NVR's layout until the next entry reload, with nothing chosen yet."""
+        EufyStationEntity.__init__(self, coordinator, serial)
+        Camera.__init__(self)
+        self._attr_unique_id = f"{serial}_layout_camera"
+        self._h264_compatibility = h264_compatibility
+        self._choice: dict[str, Any] = {"layout": "auto", "cells": []}
+        self._map: dict[str, Any] | None = None
+        self._lock = asyncio.Lock()
+        self._stream_source_refreshing = False
+        self._placeholder: bytes | None = None
+
+        # Raw video carries no timestamps HA can use, so it times frames on arrival.
+        self.stream_options[CONF_USE_WALLCLOCK_AS_TIMESTAMPS] = True
+
+    @property
+    def available(self) -> bool:
+        """Offer layouts while the gateway admits them on this NVR and no conversion is asked for.
+
+        It stays available with nothing chosen, so the action can choose.
+        """
+        return (super().available and self.coordinator.last_update_success and not self._h264_compatibility
+                and any(camera.get("stationSerial") == self.serial and type(camera.get("nvrLayoutLenses")) is int
+                        and camera["nvrLayoutLenses"] > 0 for camera in self.coordinator.cameras.values()))
+
+    @property
+    def supported_features(self) -> CameraEntityFeature:
+        """Stream only once cameras are chosen."""
+        return CameraEntityFeature.STREAM if self.available and self._choice["cells"] else CameraEntityFeature(0)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """The cell map: the layout, the stream's size, and which camera is in which cell."""
+        return dict(self._map) if self._map else {}
+
+    @property
+    def extra_restore_state_data(self) -> RestoredExtraData:
+        """Keep the choice by camera serial, which outlives entity renames."""
+        return RestoredExtraData({"layout": self._choice["layout"], "cells": [list(cell) for cell in self._choice["cells"]]})
+
+    async def stream_source(self) -> str | None:
+        """Return a short-lived signed URL for the chosen layout."""
+        if not self.available or not self._choice["cells"]:
+            return None
+        return await self._async_layout_url()
+
+    async def _async_layout_url(self) -> str:
+        """Ask the gateway to place the choice, keeping the cell map it answers with."""
+        answer = await self.coordinator.client.nvr_layout(
+            self.serial, self._choice["layout"], [(serial, lens) for serial, lens in self._choice["cells"]])
+        cell_map = self._cell_map(answer)
+        if cell_map != self._map:
+            self._map = cell_map
+            if self.hass is not None:
+                self.async_write_ha_state()
+        return answer["url"]
+
+    def _cell_map(self, answer: dict[str, Any]) -> dict[str, Any]:
+        """Name each cell's camera by its entity, never its serial."""
+        registry = er.async_get(self.hass)
+        return {**{key: answer[key] for key in ("layout", "width", "height", "rows", "columns")}, "cells": [
+            {"entity_id": registry.async_get_entity_id("camera", DOMAIN, f"{cell['camera']}_camera"),
+             **{key: cell[key] for key in ("lens", "row", "column", "x", "y", "width", "height")}}
+            for cell in answer["cells"]]}
+
+    async def async_set_nvr_layout(self, cameras: list[str], layout: str | None = None,
+                                   lenses: dict[str, str] | None = None) -> dict[str, Any]:
+        """Choose this NVR's cameras, with an S4's lens and optionally the layout, and return the cell map."""
+        lenses = lenses or {}
+        if set(lenses) - set(cameras):
+            raise HomeAssistantError("A lens was given for a camera that isn't chosen")
+        registry = er.async_get(self.hass)
+        cells: list[tuple[str, str | None]] = []
+        for entity_id in cameras:
+            entry = registry.async_get(entity_id)
+            serial = (entry.unique_id.removesuffix("_camera")
+                      if entry is not None and entry.platform == DOMAIN and entry.domain == "camera" and entry.unique_id.endswith("_camera")
+                      else None)
+            if serial is None or self.coordinator.cameras.get(serial, {}).get("stationSerial") != self.serial:
+                raise HomeAssistantError(f"{entity_id} is not a camera on this NVR")
+            cells.append((serial, lenses.get(entity_id)))
+        return await self.async_apply_layout(layout or self._choice["layout"], cells)
+
+    async def async_apply_layout(self, layout: str, cells: list[tuple[str, str | None]]) -> dict[str, Any]:
+        """Change the layout or cameras for every viewer once the gateway places them.
+
+        Nothing is placed on the NVR here. Home Assistant fixes a stream's
+        source when it creates the stream, so a running one is stopped and
+        dropped, and the next view opens the new picture. A recording refuses
+        the change without dropping its stream, and any refusal leaves the
+        choice as it was.
+        """
+        async with self._lock:
+            if not self.available:
+                raise HomeAssistantError("Layouts are unavailable on this NVR")
+            choice = {"layout": layout, "cells": [[serial, lens] for serial, lens in cells]}
+            answer = None
+            if cells:
+                try:
+                    answer = await self.coordinator.client.nvr_layout(self.serial, layout, list(cells))
+                except GatewayClientError as error:
+                    raise HomeAssistantError(f"Could not set the layout: {error}") from error
+            if choice != self._choice:
+                stream = self.stream
+                if stream is not None and "recorder" in stream.outputs():
+                    raise HomeAssistantError("Wait for the recording to finish before changing the layout")
+                if stream is not None:
+                    self.stream = None
+                    await stream.stop()
+                self._choice = choice
+                self.coordinator.nvr_layouts[self.serial] = choice
+            self._map = self._cell_map(answer) if answer else None
+            self.async_write_ha_state()
+            self.coordinator.async_update_listeners()
+            return dict(self._map) if self._map else {}
+
+    async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes:
+        """Show the waiting picture: a layout has no retained still, and a still would need a call."""
+        if self._placeholder is None:
+            self._placeholder = await self.hass.async_add_executor_job(
+                Path(__file__).with_name("waiting-image.jpg").read_bytes)
+        return self._placeholder
+
+    async def _async_get_supported_webrtc_provider(self, fn: Any) -> None:
+        """Keep the expiring gateway URL on HA's renewing HLS worker, as the cameras do."""
+        return None
+
+    async def async_get_stream_url(self) -> dict[str, str]:
+        """Start Home Assistant's HLS provider for the layout and return its temporary URL."""
+        if not self.available or not self._choice["cells"]:
+            raise HomeAssistantError("Choose the layout's cameras first")
+        path = await async_request_stream(self.hass, self.entity_id, "hls")
+        return {"url": f"{get_url(self.hass)}{path}", "content_type": "application/vnd.apple.mpegurl"}
+
+    async def async_record_clip(self, filename: str, duration: int) -> None:
+        """Refuse the gateway clip route, which records one camera's own source."""
+        raise HomeAssistantError("Use camera.record to record the layout")
+
+    async def async_capture_snapshot(self, filename: str) -> None:
+        """Refuse a fresh capture: it would need a call of its own."""
+        raise HomeAssistantError("Fresh snapshots are unavailable for the layout")
+
+    async def async_play_audio(self, filename: str) -> None:
+        """A layout has no speaker."""
+        raise HomeAssistantError("Speaker playback is unavailable for the layout")
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the choice, register for the selects, and renew the stream credentials while watched."""
+        await super().async_added_to_hass()
+        last = await self.async_get_last_extra_data()
+        restored = _layout_choice(last.as_dict() if last is not None else None)
+        if restored is not None:
+            self._choice = restored
+        self.coordinator.nvr_layouts[self.serial] = self._choice
+        self.coordinator.nvr_layout_cameras[self.serial] = self
+        self.async_on_remove(self._async_unregister)
+        self.async_on_remove(async_track_time_interval(
+            self.hass, self._async_refresh_stream_source, STREAM_SOURCE_REFRESH_INTERVAL))
+        if self._choice["cells"] and self.available:
+            self.hass.async_create_task(self._async_restore_map())
+
+    @callback
+    def _async_unregister(self) -> None:
+        """Let the selects know the Layout camera has gone."""
+        if self.coordinator.nvr_layout_cameras.get(self.serial) is self:
+            del self.coordinator.nvr_layout_cameras[self.serial]
+
+    async def _async_restore_map(self) -> None:
+        """Fill the cell map for a restored choice; nothing is placed on the NVR."""
+        try:
+            await self._async_layout_url()
+        except GatewayClientError:
+            _LOGGER.debug("Layout cell map unavailable after restore")
+
+    async def _async_refresh_stream_source(self, now: datetime) -> None:
+        """Store a fresh URL for HA's next reconnect, without restarting a running view."""
+        del now
+        stream = self.stream
+        if self.hass is None or stream is None or self._stream_source_refreshing:
+            return
+        if not stream.outputs() and not stream.dynamic_stream_settings.preload_stream:
+            return
+        self._stream_source_refreshing = True
+        try:
+            source = await self._async_layout_url()
+            if self.hass is not None and self.stream is stream:
+                stream.source = source
+        except GatewayClientError:
+            _LOGGER.debug("Layout URL renewal failed, keeping the previous URL")
+        finally:
+            self._stream_source_refreshing = False
+
+    async def async_create_stream(self) -> Stream | None:
+        """Give a view that comes back to an unwatched stream a fresh URL before it starts.
+
+        Home Assistant keeps the stream after the last viewer leaves and later
+        starts it again with the URL it stored, which the gateway refuses once
+        its token has expired. The timer renews only a watched stream, so a
+        view that returns to one with no output, or whose worker is down, asks
+        for a fresh URL here. A recording or preload keeps its source.
+        """
+        cached = self.stream
+        stream = await super().async_create_stream()
+        if (stream is None or stream is not cached or self._stream_source_refreshing
+                or stream.dynamic_stream_settings.preload_stream or "recorder" in stream.outputs()
+                or stream.outputs() and stream.available):
+            return stream
+        self._stream_source_refreshing = True
+        try:
+            source = await asyncio.wait_for(self._async_layout_url(), timeout=STREAM_URL_RENEWAL_TIMEOUT)
+            if self.hass is not None and self.stream is stream:
+                stream.source = source
+        except (GatewayClientError, asyncio.TimeoutError):
+            _LOGGER.debug("Layout URL renewal failed, keeping the previous URL")
+        finally:
+            self._stream_source_refreshing = False
+        return stream
 
 
 class EufyGatewayMainLensCamera(EufyGatewayCamera):

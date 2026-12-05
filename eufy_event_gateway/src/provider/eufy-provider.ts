@@ -49,6 +49,7 @@ import { NvrRtcSession, type NvrSwitchTarget } from "../stream/nvr-rtc-session.j
 import type { NvrLensCall } from "../stream/native-lens-views.js";
 import type { SharedLens } from "../stream/shared-lens-views.js";
 import { NVR_STITCH_CELLS, NvrTrialError, nvrStitchLenses, nvrTrialSensor, type NvrSource, type NvrStateSummary, type NvrStitch } from "../stream/nvr-protocol.js";
+import { nvrLayoutPlan, type NvrLayoutAnswer, type NvrLayoutCallRefusal, type NvrLayoutRequest } from "../stream/nvr-protocol.js";
 import { modelControlTrialActions, parseModelControlTrial, runModelControlTrial, type ModelControlRoute, type ModelControlTrial, type ModelControlTrialAdmission, type ModelControlTrialFailureStage, type ModelControlTrialResult, type AlarmStateTrialResult } from "./model-control-trials.js";
 import { join } from "node:path";
 import { setTimeout as cancellableDelay } from "node:timers/promises";
@@ -717,16 +718,16 @@ interface NvrTrialEntry {
 interface NvrOwnCallEntry {
   readonly key: string; readonly controller: AbortController; readonly station: MegaInventoryDevice;
 
-  /** The pane's camera, or the NVR itself for the multi-view. */
+  /** The pane's camera, or the NVR itself for the multi-view and a layout. */
   readonly device: MegaInventoryDevice;
-  readonly view: SharedLens | "multiview"; readonly generation: number; session: NvrRtcSession | null;
+  readonly view: SharedLens | "multiview" | "layout"; readonly generation: number; session: NvrRtcSession | null;
   idleCall: NvrIdleCall | null; releasing: boolean;
 
   /** The camera, lens or stitch this call shows, fixed at admission. */
   readonly source: Pick<NvrSwitchTarget, "camera" | "channel" | "cameraType" | "sensor" | "cells">;
 
   /** Log event prefix and the detail each line carries. */
-  readonly event: "nvr_lens_call" | "nvr_multiview_call"; readonly detail: string;
+  readonly event: "nvr_lens_call" | "nvr_multiview_call" | "nvr_layout_call"; readonly detail: string;
 
   /** Whether what this call shows is still admitted on current inventory. */
   readonly admitted: () => boolean;
@@ -2151,6 +2152,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       nvrOpticalZoomControlSupported: !!profile?.opticalZoom && (profile.movementView === null || view === profile.movementView || view === profile.stackedView),
       nvrViewOptions: profile?.views ?? [], nvrSelectedView: profile?.views.length ? view : null, nvrLiveControlsSupported: !!profile,
       nvrMultiViewLensOptions: lensOptions, nvrMultiViewLens: lensOptions.length ? this.#nvrMultiViewLens(device) : null,
+      nvrLayoutLenses: this.#nvrLayoutLenses(device),
       autoNightVisionEnabled: null, aiTrackingEnabled: values.tracking === null ? null : values.tracking === 1, battery: batteryState(device),
       streamSupported: this.#normalNvrLiveBinding(device, station), startupSnapshotSupported: false,
       hlsIdleHandoverSupported: this.#normalNvrLiveBinding(device, station),
@@ -2573,7 +2575,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       await entry.release();
 
       // The NVR answered the call but refused, or never acknowledged, the stitched start itself.
-      if (entry.view === "multiview" && failure.stage === "start") this.#refuseNvrMultiView(entry.station.serial, failure);
+      if ((entry.view === "multiview" || entry.view === "layout" && typeof entry.source.sensor === "object") && failure.stage === "start") {
+        this.#refuseNvrMultiView(entry.station.serial, failure);
+      }
       throw failure;
     }
   }
@@ -2831,10 +2835,128 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     logger.warn("nvr_multiview_unavailable", `reason=stitched_start_refused stage=${failure.stage} detail=${failure.reason} model=${safeLogModel(station.model)} firmware=${firmware}`);
     const state = this.#stations.get(stationSerial);
     if (state) try { this.#events?.station(this.#publishedStation(state)); } catch {}
+
+    // Each camera's layout lenses depend on that admission too, so HA hears its cameras withdrawn at once.
+    for (const device of this.#devices.values()) {
+      if (device.parentSerial !== stationSerial || device.serial === stationSerial) continue;
+      const identity = this.#normalNvrIdentity(device) ?? (isSupportedMegaCamera(device) ? this.#cameraIdentity(device) : this.#nvrTrialIdentity(device));
+      if (identity) try { this.#events?.camera(identity); } catch {}
+    }
   }
 
   #nvrMultiViewRefusalKey(station: MegaInventoryDevice): string {
     return JSON.stringify([station.firmware, station.adminUserId, this.#startupGeneration]);
+  }
+
+  /**
+   * Admit layouts on one T8N00: native NVR live view is on, the NVR hasn't
+   * refused a stitched start (which withdraws its multi-view and layouts
+   * together), and it has at least one camera a layout can hold.
+   */
+  nvrLayoutsAdmitted(stationSerial: string): boolean {
+    const station = this.#devices.get(stationSerial);
+    return !!station && station.model === "T8N00" && station.deviceType === 300
+      && station.category === "eufy_security" && !!this.config.experimentalNvrLive && !!this.config.normalNvrLive
+      && this.#nvrMultiViewRefusals.get(stationSerial) !== this.#nvrMultiViewRefusalKey(station)
+      && this.#nvrLayoutCameras(station).size > 0;
+  }
+
+  /**
+   * Place a requested layout on current inventory, and say whether a call for
+   * it could be admitted now, without placing one. Every camera must be one
+   * this NVR plays natively and can stitch, with a lens it has.
+   */
+  nvrLayout(stationSerial: string, request: NvrLayoutRequest): NvrLayoutAnswer | { readonly refusal: NvrLayoutCallRefusal } {
+    const answer = this.#placeNvrLayout(stationSerial, request);
+    if ("refusal" in answer) return answer;
+    const open = this.#nvrOwnCalls.get(JSON.stringify([stationSerial, "layout"]));
+
+    // A new layout replaces the one open, so the open one's call doesn't count against it.
+    const calls = this.#nvrCallCount(stationSerial) - (open && !open.releasing ? 1 : 0);
+    const refusal = this.#nvrOwnCallGatewayRefusal() ?? this.#nvrOwnCallStationRefusal(stationSerial, calls);
+    return !refusal || refusal === "hang_up_pending" ? answer : { refusal: refusal === "call_budget" ? "call_budget" : "busy" };
+  }
+
+  /**
+   * Open one T8N00's layout on its own native call: one camera's own picture,
+   * or a stitch of up to nine. It counts as one call in the budget, and is
+   * admitted, parked and hung up as the multi-view is. The NVR has one layout
+   * call, and the last request wins: one still open, or still starting, is
+   * released first (parked beside other calls, or hung up), then this one is
+   * admitted.
+   */
+  async openNvrLayoutCall(stationSerial: string, request: NvrLayoutRequest): Promise<NvrLensCall> {
+    this.#assertRtcPreparationIdle();
+    await this.#nvrOwnCalls.get(JSON.stringify([stationSerial, "layout"]))?.release();
+    await this.#nvrOwnCallHangUpsFinished(stationSerial);
+    return await this.#runNvrOwnCall(this.#reserveNvrLayoutCall(stationSerial, request));
+  }
+
+  /**
+   * The cameras a layout on this NVR can hold, by serial: those it plays
+   * natively and can stitch, on a channel of their own. Doorbells sleep on
+   * battery and a stitch doesn't wake them, so they are left out.
+   */
+  #nvrLayoutCameras(station: MegaInventoryDevice): Map<string, MegaInventoryDevice> {
+    const children = [...this.#devices.values()].filter(device => device.parentSerial === station.serial && device.serial !== station.serial);
+    return new Map(children.filter(device => this.#normalNvrLiveBinding(device, station) && !isDoorbellDevice(device)
+      && nvrStitchLenses(device.model, device.deviceType).length > 0 && children.filter(other => other.channel === device.channel).length === 1)
+      .map(device => [device.serial, device]));
+  }
+
+  /** How many lenses this camera can show in a layout cell on its NVR: 2 for an S4, 1, or 0 when it can't be in one. */
+  #nvrLayoutLenses(device: MegaInventoryDevice): number {
+    const station = this.#devices.get(device.parentSerial);
+    return station && this.nvrLayoutsAdmitted(station.serial) && this.#nvrLayoutCameras(station).has(device.serial)
+      ? nvrStitchLenses(device.model, device.deviceType).length : 0;
+  }
+
+  /** Check a request's cameras and lenses against this NVR, then place them. */
+  #placeNvrLayout(stationSerial: string, request: NvrLayoutRequest): NvrLayoutAnswer | { readonly refusal: NvrLayoutCallRefusal } {
+    const station = this.#devices.get(stationSerial);
+    if (!station || !this.nvrLayoutsAdmitted(stationSerial)) return { refusal: "unavailable" };
+    const allowed = this.#nvrLayoutCameras(station), cameras = new Map<string, MegaInventoryDevice>();
+    const cells: { channel: number; sensor: 0 | 1 }[] = [];
+    for (const asked of request.cells) {
+      const device = allowed.get(asked.camera);
+      if (!device) return { refusal: this.#devices.get(asked.camera)?.parentSerial === stationSerial ? "not_stitchable" : "not_on_nvr" };
+      const lenses = nvrStitchLenses(device.model, device.deviceType), sensor = asked.lens ?? lenses[0]!;
+      if (!lenses.includes(sensor)) return { refusal: "not_stitchable" };
+      cameras.set(String(device.channel), device);
+      cells.push({ channel: device.channel!, sensor });
+    }
+    const plan = nvrLayoutPlan(request.layout, cells);
+    if ("refusal" in plan) return plan;
+    const placed = plan.cells.map(cell => cameras.get(String(cell.channel))!);
+    return { plan, cameras: placed.map(device => device.serial),
+      key: JSON.stringify([plan.layout, plan.cells.map((cell, index) => [placed[index]!.serial, cell.sensor, this.#nvrBindingKey(placed[index]!)])]) };
+  }
+
+  /**
+   * Admit one T8N00's layout call within its call budget, or refuse it with the
+   * reason logged. Its cells are fixed here: a camera rebound or no longer
+   * stitchable afterwards ends the call.
+   */
+  #reserveNvrLayoutCall(stationSerial: string, request: NvrLayoutRequest): NvrOwnCallEntry {
+    const station = this.#devices.get(stationSerial), key = JSON.stringify([stationSerial, "layout"]);
+    const answer = this.#placeNvrLayout(stationSerial, request);
+    const calls = station ? this.#nvrCallCount(stationSerial) : 0;
+    const refusal = this.#nvrOwnCallGatewayRefusal() ?? ("refusal" in answer ? answer.refusal
+      : this.#nvrOwnCalls.has(key) ? "view_reserved" : this.#nvrOwnCallStationRefusal(stationSerial, calls));
+    if (refusal || !station || "refusal" in answer) {
+      const layout = "refusal" in answer ? request.layout : answer.plan.layout;
+      try { logger.warn("nvr_layout_call_refused", `reason=${refusal ?? "binding"} layout=${layout} cells=${request.cells.length} calls=${calls} budget=${NVR_CALL_BUDGET}`); } catch {}
+      throw new NvrTrialError("admission");
+    }
+    const { plan, cameras } = answer, devices = cameras.map(serial => this.#devices.get(serial)!), first = devices[0]!;
+    return this.#admitNvrOwnCall({ key, device: station, station, view: "layout", event: "nvr_layout_call",
+      detail: `layout=${plan.layout} cells=${plan.cells.length}`,
+      source: { camera: first.serial, channel: first.channel!, cameraType: first.deviceType!, sensor: plan.source,
+        ...typeof plan.source === "object" ? { cells: devices.map(device => ({ camera: device.serial, channel: device.channel!, cameraType: device.deviceType! })) } : {} },
+      admitted: () => {
+        const now = this.#placeNvrLayout(stationSerial, request);
+        return !("refusal" in now) && now.key === answer.key;
+      } });
   }
 
   /** Everything that binds a call to this entry's camera, for a new call or one moved here. */
@@ -6704,6 +6826,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       streamSupported: nvrLive || isPpcsStreamSupported(device, this.#devices, dskPeerSerials) || this.#doorbellRtcBinding(device),
       hlsIdleHandoverSupported: nvrLive,
       mainLensViewSupported: this.mainLensViewAdmitted(device.serial),
+      nvrLayoutLenses: this.#nvrLayoutLenses(device),
       ...(device.model === "T85V0" && device.deviceType === 203 || nvrLive || this.config.experimentalT8420Live && device.model === "T8420" && device.deviceType === 3
         && route?.homeBaseAttached === false ? { startupSnapshotSupported: false } : {}),
       liveAudioExperimental: supportsExperimentalHb2LiveAudio(device, route, isPpcsStreamSupported(device, this.#devices, dskPeerSerials)),
