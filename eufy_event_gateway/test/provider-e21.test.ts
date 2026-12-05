@@ -203,6 +203,9 @@ test("an unrelated care notification cannot cancel the accepted picture", async 
 });
 
 test("a newer attributable care alert retires the old picture without losing care detections", async context => {
+
+  // Keep the synthetic 25 ms detection lifetime from expiring while picture work drains.
+  context.mock.timers.enable({ apis: ["setTimeout"] });
   const f = await fixture(context);
   let oldSignal: AbortSignal | undefined;
   let requests = 0;

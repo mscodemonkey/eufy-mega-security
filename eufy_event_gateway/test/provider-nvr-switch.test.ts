@@ -364,6 +364,9 @@ for (const parent of ["T9000", "T8N00"] as const) {
       assert.equal(second.destroyed, true);
       assert.equal(first.ended, false);
       assert.equal(value.manager.hasActiveViewer(a), true);
+
+      // Observe the closed response before the synthetic 5 ms idle grace can retire its source.
+      context.mock.timers.enable({ apis: ["setTimeout"] });
       first.destroy(); await settled();
       assert.equal(value.manager.canYieldSource(a), true);
       const third = await open(value, b, "hls1_synthetic-next-view");
