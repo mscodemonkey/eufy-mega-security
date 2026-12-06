@@ -16,6 +16,7 @@ import type { CameraProvider } from "../src/provider/provider.js";
 import { createNativeStreamToken, createStreamToken, GatewayServer } from "../src/server.js";
 import { SnapshotStore } from "../src/storage/snapshot-store.js";
 import type { LiveStreamManager } from "../src/stream/live-stream-manager.js";
+import { nvrLayoutPlan, type NvrLayoutRequest } from "../src/stream/nvr-protocol.js";
 
 test("pane tokens require explicit admission, stay on one camera, and never fall back to whole-camera video", async () => {
   const directory = await mkdtemp(join(tmpdir(), "shared-lens-http-")), state = new GatewayState();
@@ -189,5 +190,88 @@ test("the multi-view lens choice is a closed body, needs the bearer token, and r
     const camera = await response.json();
     assert.deepEqual([camera.nvrMultiViewLensOptions, camera.nvrMultiViewLens], [["Fixed", "Movable"], 1]);
     assert.deepEqual(chosen, ["test:1"]);
+  } finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a layout token places the cameras, returns the cell map and a route signed for that picture, and opens nothing", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "layout-http-")), state = new GatewayState();
+  state.registerStation({ serial: "station", name: "Synthetic NVR", model: "T8N00", firmware: null, available: true, cameraRouteReady: false,
+    controlsSupported: false, guardModeControlSupported: false, stateReadSupported: false, homeBaseSirenControlSupported: false, connected: false,
+    guardMode: null, guardModeNames: {}, effectiveMode: null, alarmActive: null, alarmVolume: null, promptVolume: null, alarmTone: null,
+    storageSupported: [], storage: { sd: null, emmc: null, hdd: null }, nvrMultiViewSupported: true });
+  state.registerCamera({ serial: "s4", name: "Synthetic", model: "T8E00", stationSerial: "station", streamSupported: true, doorbellSupported: false, nvrLayoutLenses: 2 });
+  state.registerCamera({ serial: "cam0", name: "Synthetic", model: "T8416", stationSerial: "station", streamSupported: true, doorbellSupported: false, nvrLayoutLenses: 1 });
+  const channels: Record<string, number> = { cam0: 0, s4: 9 };
+  let refusal: string | null = null;
+  const asked: NvrLayoutRequest[] = [], opened: [string, NvrLayoutRequest, string][] = [];
+  const provider = { nvrLayout: (serial: string, request: NvrLayoutRequest) => {
+    asked.push(request);
+    if (refusal || serial !== "station") return { refusal: refusal ?? "unavailable" };
+    const plan = nvrLayoutPlan(request.layout, request.cells.map(cell => ({ channel: channels[cell.camera]!, sensor: cell.lens ?? 0 })));
+    if ("refusal" in plan) return plan;
+    return { plan, cameras: plan.cells.map(cell => cell.channel === 9 ? "s4" : "cam0"), key: "synthetic" };
+  } } as unknown as CameraProvider;
+  const streams = { addNativeLayoutClient: async (serial: string, request: NvrLayoutRequest, key: string, response: import("node:http").ServerResponse) => {
+    opened.push([serial, request, key]); response.writeHead(200); response.end("layout");
+  } } as unknown as LiveStreamManager;
+  const snapshots = new SnapshotStore(directory);
+  await snapshots.initialize();
+  const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture" }, state, snapshots, streams, provider, null);
+  try {
+    await server.listen(); const base = `http://127.0.0.1:${server.port}/api/stations`;
+    const headers = { authorization: "Bearer fixture", "content-type": "application/json" };
+    const token = async (body: unknown, serial = "station") => await fetch(`${base}/${serial}/layout-stream-token`, { method: "POST", headers, body: JSON.stringify(body) });
+    for (const body of [{}, { layout: "grid_4x4", cells: [] }, { layout: "auto" }, { layout: "auto", cells: [{ camera: 1 }] },
+      { layout: "auto", cells: [{ camera: "s4", lens: "both" }] }, { layout: "auto", cells: [{ camera: "s4", sensor: 1 }] },
+      { layout: "auto", cells: [], command: "write" }, ["auto"]]) {
+      assert.equal((await token(body)).status, 400, JSON.stringify(body));
+    }
+    assert.equal((await fetch(`${base}/station/layout-stream-token`, { method: "POST", body: "{}" })).status, 401, "the bearer token is needed");
+    assert.equal((await token({ layout: "auto", cells: [{ camera: "cam0" }] }, "nowhere")).status, 404);
+
+    const response = await token({ layout: "auto", cells: [{ camera: "s4", lens: "movable" }, { camera: "cam0" }] });
+    assert.equal(response.status, 200); assert.equal(response.headers.get("cache-control"), "no-store");
+    const result = await response.json();
+    assert.deepEqual([result.profile, result.view, result.layout, result.width, result.height, result.rows, result.columns],
+      ["native", "layout", "stacked_2", 1920, 2160, 2, 1]);
+    assert.deepEqual(result.cells, [
+      { camera: "cam0", lens: null, row: 0, column: 0, x: 0, y: 0, width: 1920, height: 1080 },
+      { camera: "s4", lens: "movable", row: 1, column: 0, x: 0, y: 1080, width: 1920, height: 1080 },
+    ], "cells in channel order, a two-lens camera naming its lens");
+    assert.deepEqual(asked.at(-1), { layout: "auto", cells: [{ camera: "s4", lens: 1 }, { camera: "cam0", lens: null }] });
+    assert.equal(opened.length, 0, "a token opens nothing");
+
+    const url = new URL(result.path, base);
+    assert.equal(url.pathname, "/api/stations/station/live-layout-native.annexb");
+    assert.deepEqual([url.searchParams.get("layout"), url.searchParams.get("cells")], ["stacked_2", "cam0.0,s4.1"], "the route carries the resolved picture");
+    assert.match(url.searchParams.get("access_token") ?? "", /^native\./);
+    assert.equal(await (await fetch(url)).text(), "layout");
+    assert.deepEqual(opened, [["station", { layout: "stacked_2", cells: [{ camera: "cam0", lens: 0 }, { camera: "s4", lens: 1 }] }, "layout=stacked_2&cells=cam0.0%2Cs4.1"]]);
+
+    const tampered = new URL(url); tampered.searchParams.set("cells", "cam0.0,s4.0");
+    assert.equal((await fetch(tampered)).status, 401, "the signature covers the cells");
+    const relaid = new URL(url); relaid.searchParams.set("layout", "grid_2x2");
+    assert.equal((await fetch(relaid)).status, 401, "and the layout");
+    const multiView = createNativeStreamToken("station", Math.floor(Date.now() / 1000) + 60, "fixture");
+    assert.equal((await fetch(`${base}/station/live-layout-native.annexb?layout=stacked_2&cells=cam0.0,s4.1&access_token=${multiView}`)).status, 401,
+      "the multi-view's token is not a layout's");
+    const bare = new URL(url); bare.searchParams.delete("access_token");
+    assert.equal((await fetch(bare)).status, 401);
+
+    const single = await (await token({ layout: "auto", cells: [{ camera: "s4" }] })).json();
+    assert.deepEqual([single.layout, single.width, single.height, single.cells], ["single", null, null,
+      [{ camera: "s4", lens: "fixed", row: 0, column: 0, x: 0, y: 0, width: null, height: null }]], "one camera's own picture has no fixed size");
+
+    for (const reason of ["call_budget", "not_stitchable", "layout_too_small", "busy"]) {
+      refusal = reason;
+      const refused = await token({ layout: "auto", cells: [{ camera: "cam0" }] });
+      assert.equal(refused.status, 409);
+      const body = await refused.json();
+      assert.equal(body.reason, reason); assert.equal(typeof body.error, "string");
+      assert.equal(JSON.stringify(body).includes("cam0"), false, "a refusal names no camera");
+    }
+    refusal = "call_budget";
+    assert.equal((await fetch(url)).status, 409, "a route that can't be admitted now is refused before any call");
+    assert.equal(opened.length, 1);
   } finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
 });

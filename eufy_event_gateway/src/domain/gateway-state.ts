@@ -587,6 +587,7 @@ export class GatewayState extends EventEmitter {
       nvrSelectedView: camera.identity.nvrSelectedView ?? null,
       nvrMultiViewLensOptions: camera.identity.nvrMultiViewLensOptions ?? [],
       nvrMultiViewLens: camera.identity.nvrMultiViewLens ?? null,
+      nvrLayoutLenses: camera.identity.nvrLayoutLenses ?? 0,
       nvrLiveControlsSupported: camera.identity.nvrLiveControlsSupported ?? false,
       hlsIdleHandoverSupported: camera.identity.hlsIdleHandoverSupported ?? false,
       mainLensViewSupported: camera.identity.mainLensViewSupported ?? false,

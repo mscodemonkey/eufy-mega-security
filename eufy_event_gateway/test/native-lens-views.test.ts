@@ -150,6 +150,53 @@ test("the manager gives each lens its own call, and closing one pane leaves the 
   assert.equal(calls.get("movable")!.closes(), 1, "shutdown hangs up every pane call");
 });
 
+test("viewers of one layout share its call, and a different layout replaces it for everyone, last request wins", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const state = new GatewayState();
+  for (const serial of ["cam0", "cam1", "cam2"]) {
+    state.registerCamera({ serial, name: "Synthetic", model: "T8416", stationSerial: "station", streamSupported: true, doorbellSupported: false });
+  }
+  state.registerStation(initialHomeBaseState({ serial: "station", name: "Synthetic NVR", model: "T8N00", parentSerial: "", deviceType: 300,
+    category: "eufy_security", channel: null, p2pDid: null, p2pConnection: null, localAddress: null, cipherId: null, adminUserId: null,
+    userName: null, firmware: null, paramTypes: [], reads: {} } as never, false));
+  const calls: ReturnType<typeof callFixture>[] = [], asked: unknown[] = [];
+  let starts = 0;
+  const manager = new LiveStreamManager(state, {} as never, {
+    async startStream() { starts++; }, async stopStream() {},
+    async openNvrLayoutCall(serial: string, request: unknown) { assert.equal(serial, "station"); asked.push(request); const fake = callFixture(); calls.push(fake); return fake.call; },
+  }, 10_000);
+  const closed: unknown[] = [];
+  manager.on("native-layout-closed", detail => closed.push(detail));
+  const two = { layout: "stacked_2" as const, cells: [{ camera: "cam0", lens: 0 as const }, { camera: "cam1", lens: 0 as const }] };
+  const three = { layout: "stacked_3" as const, cells: [...two.cells, { camera: "cam2", lens: 0 as const }] };
+  try {
+    const first = new Viewer(), second = new Viewer();
+    await Promise.all([manager.addNativeLayoutClient("station", two, "two", first), manager.addNativeLayoutClient("station", two, "two", second)]);
+    assert.equal(calls.length, 1, "viewers asking for the same layout share one call");
+    assert.deepEqual(asked, [two]);
+    assert.equal(starts, 0, "a layout never opens a camera's ordinary source");
+    calls[0]!.output.write(keyframe); await settle();
+    assert.ok(first.chunks.length && second.chunks.length);
+    assert.equal(first.contentType, "video/h265", "unconverted");
+
+    const third = new Viewer();
+    await manager.addNativeLayoutClient("station", three, "three", third);
+    assert.equal(calls.length, 2, "a different layout opens its own call");
+    assert.equal(calls[0]!.closes(), 1, "after the old layout's call is let go");
+    assert.ok(first.destroyed && second.destroyed, "the old layout's viewers end; Home Assistant reopens them on the new picture");
+    assert.deepEqual(closed, [{ model: "T8N00", reason: "replaced" }]);
+    assert.deepEqual(asked, [two, three]);
+
+    third.destroy(); await settle();
+    context.mock.timers.tick(10_000); await settle();
+    assert.equal(calls[1]!.closes(), 1, "hung up once after the idle grace");
+    assert.deepEqual(closed.at(-1), { model: "T8N00", reason: "clients_closed" });
+    await assert.rejects(manager.addNativeLayoutClient("station", { layout: "single", cells: [{ camera: "gone", lens: 0 }] }, "gone", new Viewer()),
+      /layout is unavailable/);
+    assert.equal(calls.length, 2, "a layout naming a camera the gateway no longer has opens no call");
+  } finally { await manager.close(); }
+});
+
 test("the multi-view's viewers share one call of their own, and closing it leaves a pane running", async context => {
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const state = new GatewayState();
