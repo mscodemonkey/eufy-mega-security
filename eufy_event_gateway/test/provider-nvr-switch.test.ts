@@ -391,7 +391,10 @@ test("another HA response or recorder keeps its call when one worker becomes qui
 });
 
 test("reconnecting a tracked view starts protected again without an activity-message race", async context => {
-  const value = await fixture(context);
+
+  // Keep the source alive while checking reconnect protection. Idle-stop timing
+  // belongs to the separate cleanup tests, not the speed of these event-loop turns.
+  const value = await fixture(context, "T8N00", 10_000);
   try {
     const mark = "hls1_synthetic-reconnected-view";
     const first = await open(value, a, mark);
