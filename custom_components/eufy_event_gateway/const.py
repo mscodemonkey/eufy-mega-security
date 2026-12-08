@@ -63,3 +63,9 @@ CONF_LEGACY_NATIVE_VIDEO = "experimental_native_video"
 # Shorten only a new, isolated native HLS stream after explicit entry opt-in.
 CONF_FAST_NATIVE_HLS = "experimental_fast_native_hls"
 CONF_PLANNED_HLS_HANDOVER = "experimental_planned_hls_handover"
+
+
+# NVR layouts on request, as the gateway names them, and the most cameras each
+# holds. "auto" picks the one with the fewest cells for the cameras chosen.
+NVR_LAYOUT_CELLS = {"single": 1, "stacked_2": 2, "stacked_3": 3, "grid_2x2": 4, "grid_3x3": 9}
+NVR_LAYOUTS = ("auto", *NVR_LAYOUT_CELLS)

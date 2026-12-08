@@ -30,6 +30,7 @@ import { qualifiedS340LiveSource } from "./live-frame-clock.js";
 import { MediaInputBound } from "./media-input-bound.js";
 import { LiveTransportMuxer, type VideoViewerResponse } from "./live-transport-muxer.js";
 import { NativeTransportMuxer } from "./live-native-transport.js";
+import type { NvrLayoutRequest } from "./nvr-protocol.js";
 
 /** Provider operations needed to open and close a camera source. */
 export interface StreamController {
@@ -45,6 +46,9 @@ export interface StreamController {
 
   /** Remaining provider lifetime for an admitted planned HLS handover, or null. */
   plannedHlsRemainingMilliseconds?(serial: string): number | null;
+
+  /** Open one T8N00's layout on its own native call, or reject without opening one. */
+  openNvrLayoutCall?(stationSerial: string, request: NvrLayoutRequest): Promise<NvrLensCall>;
 
   /**
    * Open one S4 lens on its own native NVR call for a pane camera. The provider
@@ -659,6 +663,9 @@ export class LiveStreamManager extends EventEmitter {
   readonly #lensViews = new Map<string, SharedLensViews>();
   readonly #mainLensViews = new Map<string, SharedLensViews>();
   readonly #nativeLensViews = new Map<string, NativeLensView>();
+
+  /** The picture each NVR's open layout view shows, keyed as its view is. */
+  readonly #nativeLayoutKeys = new Map<string, string>();
   readonly #deliveredViews = new Set<string>();
   readonly #newViews = new Map<string, number>();
   readonly #heldViews = new Set<string>();
@@ -813,6 +820,35 @@ export class LiveStreamManager extends EventEmitter {
           this.emit("native-lens-closed", { model: "T8E00", lens, reason });
         });
       view = owned; this.#nativeLensViews.set(key, owned);
+    }
+    try { await view.add(response); }
+    catch (error) { response.destroy(error instanceof Error ? error : undefined); }
+  }
+
+  /**
+   * Give a layout viewer its NVR's layout call. An NVR has one, shared by every
+   * viewer asking for the same picture (`key`). A viewer asking for another
+   * replaces it for everyone, as the last request wins: the old view closes,
+   * which parks or hangs up its call, and the new layout opens once that call
+   * is released. It never joins a camera's source and never transcodes.
+   */
+  async addNativeLayoutClient(stationSerial: string, request: NvrLayoutRequest, key: string, response: VideoViewerResponse): Promise<void> {
+    if (this.#closed || response.destroyed || response.writableEnded) return;
+    const open = this.controller.openNvrLayoutCall?.bind(this.controller);
+    if (!open) throw new Error("Layouts are unavailable");
+    const admitted = (): boolean => !this.#closed && this.state.hasStation(stationSerial)
+      && request.cells.every(cell => this.state.hasCamera(cell.camera));
+    if (!admitted()) throw new Error("The layout is unavailable");
+    const slot = JSON.stringify([stationSerial, "layout"]);
+    let view = this.#nativeLensViews.get(slot);
+    if (view && !view.closed && this.#nativeLayoutKeys.get(slot) !== key) view.close("replaced");
+    if (!view || view.closed) {
+      const owned: NativeLensView = new NativeLensView("layout", () => open(stationSerial, request), new VideoParameterSetCache(),
+        this.stopGraceMilliseconds, admitted, reason => {
+          if (this.#nativeLensViews.get(slot) === owned) { this.#nativeLensViews.delete(slot); this.#nativeLayoutKeys.delete(slot); }
+          this.emit("native-layout-closed", { model: "T8N00", reason });
+        });
+      view = owned; this.#nativeLensViews.set(slot, owned); this.#nativeLayoutKeys.set(slot, key);
     }
     try { await view.add(response); }
     catch (error) { response.destroy(error instanceof Error ? error : undefined); }

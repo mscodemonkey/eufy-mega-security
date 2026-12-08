@@ -327,3 +327,135 @@ Software regressions cover the immediate retry across both the idle grace and
 delayed disconnect. Actual HomeBase S1 reopening latency still requires hardware
 confirmation. The earlier confirmation that the active first view remains
 playing is separate from this remaining after-close case.
+
+## Layouts on request
+
+Each owned T8N00/type300 also has one optional **Layout** camera entity on the
+NVR's own HA device, disabled in Home Assistant by default. It shows the cameras
+you choose, in the layout you choose, as one native picture from the NVR on one
+call. The [multi-view camera](#multi-view-camera) is unchanged beside it. A
+dashboard card can use the Layout camera without ever reaching the gateway: it
+plays the camera through Home Assistant and reads the cell map from the
+camera's attributes.
+
+**Choosing.** The `eufy_event_gateway.set_nvr_layout` action targets the Layout
+camera:
+
+```yaml
+action: eufy_event_gateway.set_nvr_layout
+target:
+  entity_id: camera.nvr_layout
+data:
+  cameras: [camera.front, camera.side, camera.s4]
+  layout: auto            # optional; left out, the current choice stays
+  lenses:                 # optional; an S4 shows its Fixed lens otherwise
+    camera.s4: movable
+```
+
+`cameras` takes one to nine of that NVR's own camera entities. Their order
+doesn't matter: cells always go in channel order, a camera's Fixed lens before
+its Movable one, so one set always gives one picture. Without cameras chosen,
+the Layout camera is available but doesn't stream. The choice belongs to Home
+Assistant, which keeps it across restarts. The gateway keeps no layout state.
+
+Two kinds of select, both disabled by default, choose the same thing without
+the action. The NVR's **Layout** select picks the layout. Each camera a layout
+can hold has an **In layout** select: Off or On, or Off, Fixed or Movable on an
+S4. Each select shows the current choice, whichever way it was made.
+
+**The layouts.** `auto` picks the one with the fewest cells for the cameras
+chosen. Each layout is one call:
+
+| Layout | Cameras | `stitch_mode` | Picture | Cell |
+|---|---|---|---|---|
+| `single` | 1 | 1 (a plain start, no stitch) | the camera's own | the whole picture |
+| `stacked_2` | 2 | 5 | 1920x2160 | 1920x1080 |
+| `stacked_3` | 3 | 6 | 1920x3240 | 1920x1080 |
+| `grid_2x2` | 4 | 2 | 3840x2160 | 1920x1080 |
+| `grid_3x3` | 5 to 9 | 3 | 3840x2160 | 1280x720 |
+
+Every size keeps each cell 16:9 on whole pixels within H.265 level 5.1. On one
+T8N00 every layout here ran through the Layout camera at about 20 fps, with
+each camera in the cell its map gives: one camera at its own 1920x1080, two and
+three stacked at 1920x2160 and 1920x3240, and the 2x2 and 3x3 at 3840x2160. The
+4x4 stays out, as for the multi-view.
+
+A layout chosen with more cells than cameras is allowed: the cameras take the
+first cells and the rest are black. On that NVR this held for a 2x2 with three
+cameras, three stacked with two and a 3x3 with five. The 4x4, which isn't
+offered, repeated the first cell in every spare one instead. The cell map lists
+only the cameras chosen, so a card can ignore the rest. A layout with fewer
+cells than cameras is refused, never truncated.
+
+**The cell map.** The action returns it, keyed by the Layout camera's entity
+id, and the camera carries the same map as attributes:
+
+```json
+{
+  "layout": "stacked_3", "width": 1920, "height": 3240, "rows": 3, "columns": 1,
+  "cells": [
+    {"entity_id": "camera.front", "lens": null, "row": 0, "column": 0, "x": 0, "y": 0, "width": 1920, "height": 1080},
+    {"entity_id": "camera.side", "lens": null, "row": 1, "column": 0, "x": 0, "y": 1080, "width": 1920, "height": 1080},
+    {"entity_id": "camera.s4", "lens": "movable", "row": 2, "column": 0, "x": 0, "y": 2160, "width": 1920, "height": 1080}
+  ]
+}
+```
+
+Rows and columns count from 0, row by row, which is how the NVR fills them.
+`x`, `y`, `width` and `height` are the cell's pixels in the stream. `lens` is
+named only for a camera with two. For `single`, the picture is the camera's own
+size, which isn't known before it arrives, so `width` and `height` are null and
+the one cell is the whole picture. The map names cameras by entity, never by
+serial.
+
+**Changing it.** A new choice replaces the picture for every viewer, so the last
+choice wins: Home Assistant drops the running stream, the next view opens the
+new picture, and the map changes with it. Two dashboards asking for different
+layouts of one NVR take turns, so a card reads the current map from the camera
+rather than keeping its own. A change is refused while Home Assistant records
+the Layout camera.
+
+**The call budget.** The NVR has one layout call at a time. It counts as one
+call within the [call budget](#call-budget) beside the panes, the multi-view and
+views, and is admitted, shared, parked and hung up as the multi-view's is. Every
+viewer of one layout shares its call. A new layout replaces the open one: its
+call is let go first, parked beside another call on that NVR or hung up, and the
+new layout takes a parked call where there is one. A choice is checked when it
+is made and again when the stream opens. Either refusal places no call. With
+both panes and the multi-view open, the Layout camera is refused, as any fourth
+gateway call would be.
+
+**Refusals.** Choosing raises an error that says why: a camera that isn't one of
+this NVR's own cameras, a lens given for a camera that isn't chosen, more than
+nine cameras, a layout with too few cells, a camera the stitch can't carry or a
+lens it hasn't (the T8214 doorbell is left out, because a stitch doesn't wake
+it), no free call in the budget, or the NVR busy with controls or other media.
+The gateway's answer carries a fixed `reason` for each: `no_cameras`,
+`too_many_cameras`, `layout_too_small`, `duplicate_camera`, `unavailable`,
+`not_on_nvr`, `not_stitchable`, `call_budget` and `busy`.
+
+**Shared limits.** With H.264 compatibility on, the Layout camera is unavailable,
+as the multi-view is. An NVR that refuses a stitched start, from the multi-view
+or a stitched layout, withdraws both until the gateway restarts or the firmware
+changes. One camera's own start failing is not such a refusal. As for the
+multi-view, `camera.record` records the Layout camera, and `record_clip`,
+`capture_snapshot` and `play_audio` are refused on it.
+
+**Gateway routes.** `POST /api/stations/<NVR>/layout-stream-token` with
+`{"layout": "auto", "cells": [{"camera": "<serial>", "lens": "movable"}]}` places
+the layout and returns the map with camera serials, plus `path`, `expiresAt`,
+`profile: "native"` and `view: "layout"`. It places nothing on the NVR. A
+refusal is HTTP 409 with `error` and `reason`. The path is
+`/api/stations/<NVR>/live-layout-native.annexb` with the resolved `layout` and
+`cells` in its query, and its native signature covers both, so a changed query
+is refused. The gateway's log lines are `nvr_layout_call_completed`,
+`nvr_layout_call_failed`, `nvr_layout_call_refused`, `nvr_layout_call_idle_used`,
+`nvr_layout_call_observer_used` and `native_layout_view_closed`, with the layout
+and the number of cells, and no camera names.
+
+Local tests cover the layout chosen for each count, the cell map of each layout,
+spare cells and the too-small refusal, the order of cells, every refusal before
+any call, the budget beside both panes and the multi-view, viewers sharing one
+call, a new layout replacing the old with its call parked or hung up first, the
+fail-safe on a refused stitch, the signed route, the action and selects in Home
+Assistant, and release on every exit.

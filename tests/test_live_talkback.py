@@ -229,7 +229,7 @@ class LiveTalkbackTests(unittest.IsolatedAsyncioTestCase):
                    DOMAIN="fixture", CONF_SHORT_HLS_IDLE="short", CONF_FAST_NATIVE_HLS="fast", CONF_PLANNED_HLS_HANDOVER="handover", CONF_H264_COMPATIBILITY="compat",
                    async_get_current_platform=lambda: SimpleNamespace(async_register_entity_service=lambda *args, **kwargs: None),
                    vol=Schema(), cv=Schema(), CONF_FILENAME="filename", CONF_DURATION="duration",
-                   SupportsResponse=SimpleNamespace(ONLY="only"), _shared_lens_profile=lambda value: False)
+                   SupportsResponse=SimpleNamespace(ONLY="only", OPTIONAL="optional"), NVR_LAYOUTS=("auto",), _shared_lens_profile=lambda value: False)
         future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
         exec(compile(ast.fix_missing_locations(ast.Module(body=[future, setup], type_ignores=[])), str(SOURCE), "exec"), env)
         await env["async_setup_entry"](hass, entry, added.extend)

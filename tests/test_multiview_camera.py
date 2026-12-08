@@ -205,7 +205,7 @@ class MultiViewCameraTests(unittest.IsolatedAsyncioTestCase):
                    DOMAIN="fixture", CONF_SHORT_HLS_IDLE="short", CONF_FAST_NATIVE_HLS="fast", CONF_H264_COMPATIBILITY="compat",
                    async_get_current_platform=lambda: SimpleNamespace(async_register_entity_service=lambda *args, **kwargs: None),
                    vol=Schema(), cv=Schema(), CONF_FILENAME="filename", CONF_DURATION="duration",
-                   SupportsResponse=SimpleNamespace(ONLY="only"))
+                   SupportsResponse=SimpleNamespace(ONLY="only", OPTIONAL="optional"), NVR_LAYOUTS=("auto",))
         await env["async_setup_entry"](None, entry, added.extend)
         self.assertEqual(added, [], "a HomeBase reports no multi-view")
         coordinator.stations["nvr"] = {"model": "T8N00", "nvrMultiViewSupported": False}

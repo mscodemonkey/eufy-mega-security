@@ -59,6 +59,11 @@ class EufyGatewayCoordinator(
         # Recordings whose NVR call the gateway has not confirmed it will keep.
         # While any is open, cameras give new views no mark, so none takes a call.
         self.recording_holds: set[object] = set()
+
+        # Each NVR's chosen layout and cameras, owned and restored by its Layout
+        # camera, which registers here so its action and selects change it.
+        self.nvr_layouts: dict[str, dict[str, Any]] = {}
+        self.nvr_layout_cameras: dict[str, Any] = {}
         self.image_cache = CameraImageCache(
             Path(hass.config.path(".storage", DOMAIN, "camera-images")),
             hass.async_add_executor_job,

@@ -534,6 +534,49 @@ class GatewayClient:
             raise GatewayClientError("Gateway returned an invalid multi-view path")
         return self._url(path)
 
+    async def nvr_layout(self, station: str, layout: str, cells: list[tuple[str, str | None]]) -> dict[str, Any]:
+        """Place a layout of one NVR's cameras, returning its signed route and cell map.
+
+        Nothing starts on the NVR until the route is opened. Every response must
+        name this NVR's own layout route, the native profile and one cell for
+        each camera asked for. A refusal keeps only the gateway's own message.
+        """
+        try:
+            payload = await self._json(
+                f"/api/stations/{quote(station, safe='')}/layout-stream-token", method="POST",
+                payload={"layout": layout, "cells": [{"camera": camera, **({"lens": lens} if lens else {})} for camera, lens in cells]})
+        except GatewayClientError as error:
+            if error.status == 409:
+                raise GatewayClientError(str(error).removeprefix("Gateway returned HTTP 409: "), status=409) from None
+            raise
+        invalid = GatewayClientError("Gateway returned an invalid layout")
+        if (not isinstance(payload, dict) or payload.get("profile") != "native" or payload.get("view") != "layout"
+                or payload.get("layout") not in ("single", "stacked_2", "stacked_3", "grid_2x2", "grid_3x3") or not isinstance(payload.get("path"), str) or "\\" in payload["path"]):
+            raise invalid
+        parts = urlsplit(payload["path"])
+        if (parts.scheme or parts.netloc or parts.fragment
+                or parts.path != f"/api/stations/{quote(station, safe='')}/live-layout-native.annexb"):
+            raise invalid
+        sized = payload["layout"] != "single"
+        dimensions = [payload.get(key) for key in ("width", "height")]
+        grid = [payload.get(key) for key in ("rows", "columns")]
+        if (not all(type(value) is int and value > 0 for value in grid)
+                or not all(type(value) is int and value > 0 if sized else value is None for value in dimensions)):
+            raise invalid
+        asked = {camera for camera, _lens in cells}
+        placed = payload.get("cells")
+        if not isinstance(placed, list) or len(placed) != len(cells):
+            raise invalid
+        map_cells = []
+        for cell in placed:
+            if (not isinstance(cell, dict) or cell.get("camera") not in asked or cell.get("lens") not in (None, "fixed", "movable")
+                    or not all(type(cell.get(key)) is int and cell[key] >= 0 for key in ("row", "column", "x", "y"))
+                    or not all(type(cell.get(key)) is int and cell[key] > 0 if sized else cell.get(key) is None for key in ("width", "height"))):
+                raise invalid
+            map_cells.append({key: cell[key] for key in ("camera", "lens", "row", "column", "x", "y", "width", "height")})
+        return {"url": self._url(payload["path"]), "layout": payload["layout"], "width": dimensions[0], "height": dimensions[1],
+                "rows": grid[0], "columns": grid[1], "cells": map_cells}
+
     async def event_image(self, serial: str) -> bytes | None:
         """Read the latest event picture, returning None before one arrives."""
         try:
