@@ -221,6 +221,12 @@ async def async_setup_entry(
     )
 
     platform.async_register_entity_service(
+        "list_saved_event_history",
+        None,
+        "async_list_saved_event_history",
+        supports_response=SupportsResponse.ONLY,
+    )
+    platform.async_register_entity_service(
         "list_cloud_recordings",
         {vol.Required("day"): cv.string},
         "async_list_cloud_recordings",
@@ -353,6 +359,13 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
             }
         except Exception:
             return {"unavailable": True}
+
+    async def async_list_saved_event_history(self) -> dict[str, Any]:
+        """Return this camera's event timestamps without opening video."""
+        try:
+            return await self.coordinator.client.saved_event_history(self.serial)
+        except GatewayClientError as error:
+            raise HomeAssistantError(str(error)) from None
 
     async def async_list_cloud_recordings(self, day: str) -> dict[str, Any]:
         """Return activity times only, leaving media access to explicit Diagnostics."""

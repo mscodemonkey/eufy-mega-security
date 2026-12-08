@@ -50,7 +50,7 @@ function keyframePackets(frame: Buffer, sequence: number): Buffer[] {
   });
 }
 
-for (const scenario of ['repaired-gap', 'missing-gap', 'missing-video-gap', 'full-queue', 'start-no-ack-recording', 'start-late-video', 'start-s1-late-video', 'start-s1-empty', 'start-s1-receipt-diagnostic', 'start-s1-cancel-no-ack', 'start-s1-negative-ack', 'start-s1-wrong-type', 'start-s1-other-view', 'start-s1-stale-no-ack', 'start-s1-ack-empty', 'start-s1-after-deadline', 'start-stale-no-ack', 'start-no-ack-h264', 'start-no-ack-h265', 'start-parameters-only', 'start-empty', 'start-negative-ack', 'start-cancel-no-ack', 'observer', 'observer-signalling-close', 'continuous-modes', 'continuous-parameters', 'continuous-h265', 'continuous-controls', 'continuous-video', 'continuous-signalling-close', 'continuous-stall', 'continuous-heartbeat', 'continuous-gap', 'continuous-cancel', 'live-zero-identity', 'live-abort', 'live-read-close', 'live-lifetime', 'live-encode-failure', 'live-pan-child', 'live-pan-ackonly', 'live-pan-receiptonly', 'live-pan-nonzero', 'live-tracking', 'live-badcontrol', 'live-budget', 'live-controls', 'live-malformed-read', 'live-oversized-read', 'h264', 'inventory-repeat', 'h265', 'sequence-gap', 'legacy-first-lens', 'power', 'power-noop', 'power-cancel', 'guard', 'legacy-zero-segment', 'power-unordered', 'power-undefined', 'state-read', 'state-bad-ack-padding', 'state-cancel', 'state-uncorrelated-push', 'state-uncorrelated-error', 'state-matching-error', 'state-uncorrelated-cancel', 'state-uncorrelated-timeout', 'zero-segment-lifecycle', 'identity', 'wrong-channel', 'wrong-type', 'fingerprint', 'unknown-channel', 'cancel-start', 'framing-flags', 'heartbeat-changed', 'heartbeat-short', 'heartbeat-long'] as const) test(`real peers exercise ${scenario} with bounded cleanup`, { timeout: 45000 }, async context => {
+for (const scenario of ['repaired-gap', 'missing-gap', 'missing-video-gap', 'full-queue', 'start-no-ack-recording', 'start-late-video', 'start-s1-late-video', 'start-s1-empty', 'start-s1-receipt-diagnostic', 'start-s1-cancel-no-ack', 'start-s1-negative-ack', 'start-s1-wrong-type', 'start-s1-other-view', 'start-s1-stale-no-ack', 'start-s1-ack-empty', 'start-s1-after-deadline', 'start-stale-no-ack', 'start-no-ack-h264', 'start-no-ack-h265', 'start-parameters-only', 'start-empty', 'start-negative-ack', 'start-cancel-no-ack', 'observer', 'observer-signalling-close', 'continuous-modes', 'continuous-parameters', 'continuous-h265', 'continuous-controls', 'continuous-video', 'continuous-signalling-close', 'continuous-stall', 'continuous-heartbeat', 'continuous-gap', 'continuous-cancel', 'live-zero-identity', 'live-abort', 'live-read-close', 'live-lifetime', 'live-encode-failure', 'live-pan-child', 'live-pan-ackonly', 'live-pan-receiptonly', 'live-pan-nonzero', 'live-tracking', 'live-badcontrol', 'live-budget', 'live-controls', 'live-malformed-read', 'live-oversized-read', 'h264', 'inventory-repeat', 'h265', 'sequence-gap', 'legacy-first-lens', 'power', 'power-noop', 'power-cancel', 'guard', 'legacy-zero-segment', 'power-unordered', 'power-undefined', 'history-read', 'history-refused', 'history-cancel', 'state-read', 'state-bad-ack-padding', 'state-cancel', 'state-uncorrelated-push', 'state-uncorrelated-error', 'state-matching-error', 'state-uncorrelated-cancel', 'state-uncorrelated-timeout', 'zero-segment-lifecycle', 'identity', 'wrong-channel', 'wrong-type', 'fingerprint', 'unknown-channel', 'cancel-start', 'framing-flags', 'heartbeat-changed', 'heartbeat-short', 'heartbeat-long'] as const) test(`real peers exercise ${scenario} with bounded cleanup`, { timeout: 45000 }, async context => {
   const s1Grace = scenario.startsWith('start-s1-');
   const cameraType = s1Grace && scenario !== 'start-s1-wrong-type' ? 89 : scenario === 'legacy-first-lens' ? 14 : 301;
   let mediaRequested = false;
@@ -171,6 +171,33 @@ for (const scenario of ['repaired-gap', 'missing-gap', 'missing-video-gap', 'ful
           const receipt=application(1350,request.segment,Buffer.alloc(132,0x55));receipt[12]=3;
           for(const packet of nvrPackets(receipt,sequence++,1))channel.send(packet);
         },20);
+        return;
+      }
+      if (body.cmd === 1306) {
+        assert.ok(scenario.startsWith('history-'));
+        assert.equal(request.channel, 255);
+        assert.equal(request.command, 1350);
+        assert.equal(body.account_id, 'synthetic-administrator');
+        assert.equal(body.payload.cmd, 10000);
+        assert.equal(body.payload.table, 'history_record_info');
+        assert.equal(body.payload.payload.start_date, '');
+        assert.equal(body.payload.payload.res_unzip, 1);
+        const ack = application(1350, request.segment, Buffer.alloc(4)); ack[14] = 1;
+        if (scenario === 'history-refused') ack.writeInt32LE(-6001, 16);
+        for (const packet of nvrPackets(ack, sequence++, 1)) channel.send(packet);
+        if (scenario === 'history-refused') return;
+        if (scenario === 'history-cancel') {
+          setTimeout(() => controller.abort(), 100);
+          return;
+        }
+        const reply = (transaction: string, data: Record<string, unknown>[]): Buffer =>
+          application(1306, 0, Buffer.from(JSON.stringify({ cmd: 10000, table: 'history_record_info', transaction, data })));
+        const foreignRow = { device_sn: 'other-camera', start_time: '20261206170000', time_zone: '+1000', trigger_type: 1 };
+        for (const packet of nvrPackets(zstdCompressSync(reply('stale', [])), sequence++, 1, 2)) channel.send(packet);
+        for (const packet of nvrPackets(zstdCompressSync(reply(body.payload.transaction, [foreignRow, {
+          device_sn: 'synthetic-camera', start_time: '20261206150000', time_zone: '+1000', trigger_type: 2,
+          thumb_path: '/private/site/location.jpg',
+        }])), sequence++, 1, 2)) channel.send(packet);
         return;
       }
       if (body.cmd === 1224) {
@@ -373,7 +400,7 @@ for (const scenario of ['repaired-gap', 'missing-gap', 'missing-video-gap', 'ful
     powerTrial: scenario.startsWith('power'), liveControls: scenario.startsWith('live-') || scenario === 'continuous-controls', panReceiptOnly: ['live-pan-receiptonly', 'live-pan-nonzero'].includes(scenario),
     ...(scenario.startsWith('continuous-') || scenario.startsWith('start-') ? { maximumLifetimeMilliseconds: null, videoProgressNow: () => nativeVideoNow() + videoProgressOffset } : {}),
     guardTrial: scenario === 'guard', ...(scenario === 'guard' ? { userName: 'Synthetic' } : {}),
-    cameraType, ...(s1Grace ? { s1FirstPictureGrace: true } : {}), sensor: scenario === 'legacy-first-lens' || s1Grace && cameraType === 89 && scenario !== 'start-s1-other-view' ? 0 : 1,
+    cameraType: scenario.startsWith('history-') ? 105 : cameraType, historyOnly: scenario.startsWith('history-'), ...(s1Grace ? { s1FirstPictureGrace: true } : {}), sensor: scenario === 'legacy-first-lens' || s1Grace && cameraType === 89 && scenario !== 'start-s1-other-view' ? 0 : 1,
     administrator: scenario === 'live-encode-failure' ? 'invalid owner!' : 'synthetic-administrator', context: { host: 'security-smart-ie.eufylife.com', region: 'IE',
       authToken: 'synthetic-token', gtoken: 'synthetic-gtoken', sign: 'synthetic-sign' },
     signal: controller.signal, current: () => current, ready: (output, hint) => { attached++; if (scenario === 'missing-video-gap') { output.resume(); return; } if (scenario.startsWith('start-') && scenario !== 'start-no-ack-recording') {
@@ -551,6 +578,20 @@ for (const scenario of ['repaired-gap', 'missing-gap', 'missing-video-gap', 'ful
       assert.equal(attached, 0); assert.equal(snapshots, 0); assert.equal(diagnosticMedia, 0);
       assert.ok(session.stats.staleReplies >= 2);
       await session.close(); return;
+    }
+    if (scenario.startsWith('history-')) {
+      await assert.rejects(session.start(), { stage: 'admission' });
+      if (scenario === 'history-read') {
+        assert.deepEqual(await session.readSavedEventHistory(), { events: [{
+          local_start_time: '2026-12-06T15:00:00', utc_start_time: '2026-12-06T05:00:00.000Z', trigger_type: 2,
+        }], truncated: false });
+      } else {
+        await assert.rejects(session.readSavedEventHistory(), { stage: scenario === 'history-refused' ? 'history' : 'cancelled' });
+      }
+      await session.close();
+      assert.deepEqual(commands, [1306]);
+      assert.equal(attached, 0);
+      return;
     }
     if (scenario.startsWith('state-')) {
       if (['state-cancel', 'state-uncorrelated-cancel', 'state-uncorrelated-timeout', 'state-matching-error'].includes(scenario)) {

@@ -9,6 +9,7 @@
  * declines unused media, with no data-channel inventory or control requests.
  * Vendor assets and captures are not dependencies, and hardware needs testing.
  */
+import { nextNvrSavedEventTransaction, nvrSavedEventReply, nvrSavedEventRequest, type NvrSavedEventHistory } from "./nvr-saved-event-history.js";
 import { observeRawPeer, observeRawDataChannel } from "../diagnostics/raw-rtc.js";
 import { observeRawSocket } from "../diagnostics/raw-network.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -126,6 +127,9 @@ export interface NvrRtcOptions {
 
   /** Provider-admitted receive-only connection. Media and all control/trial methods are unavailable. */
   readonly modeObserver?: boolean;
+
+  /** Provider-admitted, dedicated station call for one current-day history read. */
+  readonly historyOnly?: boolean;
   readonly station: string;
   readonly camera: string;
   readonly channel: number;
@@ -393,6 +397,7 @@ export class NvrRtcSession {
   #socket: WebSocket | null = null;
   #peer: RTCPeerConnection | null = null;
   #pending: PendingRequest | null = null;
+  #historyPending: { notify: (bytes: Buffer, channel: number) => void; cancel: () => void } | null = null;
   #segment = 0;
   #lifetimeStartedAt = 0;
   #settingsFlight: Promise<NvrLiveSettings> | null = null;
@@ -466,6 +471,9 @@ export class NvrRtcSession {
     if (!["security-smart.eufylife.com", "security-smart-eu.eufylife.com", "security-smart-ie.eufylife.com"].includes(options.context.host)) throw new NvrTrialError("admission");
     this.#maximumLifetimeMilliseconds = options.maximumLifetimeMilliseconds === null ? null
       : options.maximumLifetimeMilliseconds ?? 75_000;
+    if (options.historyOnly && (this.#maximumLifetimeMilliseconds === null || options.cameraType !== 105
+      || options.station === options.camera || options.audio || options.liveControls || options.e10RtpTrial
+      || options.powerTrial || options.guardTrial || options.modeObserver || options.cells)) throw new NvrTrialError("admission");
     if (options.modeObserver && (this.#maximumLifetimeMilliseconds !== null || !options.onEffectiveMode
       || options.powerTrial || options.guardTrial || options.liveControls)) throw new NvrTrialError("admission");
     if (this.#maximumLifetimeMilliseconds === null ? options.powerTrial || options.guardTrial
@@ -525,6 +533,7 @@ export class NvrRtcSession {
    * remains separate. Rejection, cancellation and stale ownership still fail.
    */
   async start(): Promise<void> {
+    if (this.options.historyOnly) throw new NvrTrialError("admission");
     if (this.options.modeObserver) throw new NvrTrialError("admission");
     if (this.options.powerTrial || this.options.guardTrial) throw this.options.guardTrial
       ? new NvrGuardError("admission") : new NvrPowerError("admission");
@@ -965,6 +974,49 @@ export class NvrRtcSession {
     if (error) pending.reject(error); else pending.resolve();
   }
 
+  /** Read one station response without camera discovery, media start or a state change. */
+  async readSavedEventHistory(): Promise<NvrSavedEventHistory> {
+    if (!this.options.historyOnly || this.#started) throw new NvrTrialError("admission");
+    await this.#connectAndDiscover();
+    this.#guard();
+    this.#stage = "history";
+    const channel = this.#channels.get("WebrtcDataChannel");
+    if (channel?.readyState !== "open" || channel.bufferedAmount > 1024 * 1024) throw new NvrTrialError("history");
+    const transaction = nextNvrSavedEventTransaction();
+    const segment = ++this.#segment;
+    const request = nvrSavedEventRequest(this.options.administrator, segment, transaction);
+    let packets: Buffer[];
+    try { packets = nvrPackets(request, this.#outSequence++ % 65536, Date.now()); }
+    finally { request.fill(0); }
+    return new Promise((resolve, reject) => {
+      const finish = (result: NvrSavedEventHistory | NvrTrialError): void => {
+        clearTimeout(timer); this.#historyPending = null;
+        if (result instanceof NvrTrialError) reject(result); else resolve(result);
+      };
+      const timer = setTimeout(() => finish(new NvrTrialError("history")), 15_000);
+      this.#historyPending = {
+        cancel: () => finish(new NvrTrialError("cancelled")),
+        notify: (bytes, link) => {
+          try {
+            this.#guard();
+            if (link === 0 && bytes.subarray(0, 4).equals(XZYH)) {
+              const ack = nvrApplication(bytes);
+              if (ack.command === 1350 && ack.segment === segment && ack.stream !== 0
+                && ack.payload.length >= 4 && ack.payload.readInt32LE(0) !== 0) {
+                finish(new NvrTrialError("history"));
+              }
+              return;
+            }
+            const result = nvrSavedEventReply(bytes, link, transaction, this.options.camera);
+            if (result) finish(result);
+          } catch (error) { finish(error instanceof NvrTrialError ? error : new NvrTrialError("history")); }
+        },
+      };
+      try { for (const packet of packets) channel.send(packet); }
+      catch { finish(new NvrTrialError("history")); }
+    });
+  }
+
   async #connectAndDiscover(): Promise<void> {
     if (this.#started || this.options.signal.aborted) throw new NvrTrialError("cancelled");
     this.#started = true;
@@ -991,7 +1043,7 @@ export class NvrRtcSession {
       this.#socket.on("close", () => {
         if (!this.#retired && !this.#canRetireSignalling()) this.#fail(this.#stage, "signalling_closed");
       });
-      observeRawSocket(this.#socket, "nvr_rtc_signal", "ws");
+      if (!this.options.historyOnly) observeRawSocket(this.#socket, "nvr_rtc_signal", "ws");
       this.#socket.on("message", data => {
         if (this.#retired) return;
         if (++this.#operations > 32) { this.#fail("negotiation", "signalling_queue_limit"); return; }
@@ -1005,7 +1057,7 @@ export class NvrRtcSession {
       await this.close();
       throw error instanceof NvrTrialError ? error : new NvrTrialError(this.#stage);
     } finally { clearTimeout(timer); }
-    if (this.#e10Offer) { this.#guard(); return; }
+    if (this.#e10Offer || this.options.historyOnly) { this.#guard(); return; }
     this.#stage = "inventory";
     let discovery: Record<string, unknown>;
     try { discovery = await this.#request(9100, 5000); }
@@ -1031,6 +1083,7 @@ export class NvrRtcSession {
     if (this.#closing) return this.#closing;
     this.#livePending?.reject(new NvrLiveControlError("outcome_unknown", "dispatch"));
     this.#retired = true;
+    this.#historyPending?.cancel();
     if (this.#modeObserved) {
       this.#modeObserved = false;
       try { this.options.onEffectiveMode?.(null); } catch { /* State listeners must not prevent retirement. */ }
@@ -1240,7 +1293,7 @@ export class NvrRtcSession {
       this.#markTiming("offer");
       let peer: RTCPeerConnection;
       try { peer = this.#peer = this.dependencies.peer(this.#turn, this.#e10Offer ?? undefined);
-        observeRawPeer(peer, { station: this.options.station, camera: this.options.camera }); }
+        if (!this.options.historyOnly) observeRawPeer(peer, { station: this.options.station, camera: this.options.camera }); }
       catch { throw new NvrTrialError("negotiation", "peer_setup"); }
       peer.connectionStateChange.subscribe(state => { this.#retainE10PeerEvidence(); if (state === "failed" || state === "disconnected") this.#fail(this.#stage, state === "failed" ? "peer_failed" : "peer_disconnected"); });
       peer.onIceCandidate.subscribe(candidate => {
@@ -1379,7 +1432,7 @@ export class NvrRtcSession {
       } catch { this.#fail("channel"); }
     };
     channel.onclose = () => { if (!this.#retired) this.#fail("channel"); };
-    observeRawDataChannel(channel, { station: this.options.station, camera: this.options.camera });
+    if (!this.options.historyOnly) observeRawDataChannel(channel, { station: this.options.station, camera: this.options.camera });
     channel.onmessage = event => {
       if (this.#retired && this.#pending?.command !== 1004) return;
       if (!Buffer.isBuffer(event.data)) { this.stats.rejected++; return; }
@@ -1414,6 +1467,10 @@ export class NvrRtcSession {
     // Exact heartbeat echoes carry no camera identity and may arrive on any channel.
     if (packet.equals(HEARTBEAT_ECHO)) { this.stats.controlPackets++; return; }
     if (packet.length >= 5 && packet.subarray(0, 4).toString() === "PTCS" && packet[4] !== 3) { this.stats.controlPackets++; return; }
+    if (this.options.historyOnly && packet.subarray(0, 4).equals(XZYH)) {
+      this.#historyPending?.notify(packet, 0);
+      return;
+    }
     const result = this.#reassembler.push(packet, this.#now());
     if (result.status === "rejected") {
       if (result.reason !== "replay" && ++this.stats.rejected >= 32) {
@@ -1525,6 +1582,10 @@ export class NvrRtcSession {
 
   #frame(bytes: Buffer, transportChannel: number): void {
     this.stats.frames++;
+    if (this.options.historyOnly) {
+      this.#historyPending?.notify(bytes, transportChannel);
+      return;
+    }
     const frame = nvrApplication(bytes);
     const mode = nvrEffectiveModeBroadcast(frame, transportChannel);
     if (mode) {

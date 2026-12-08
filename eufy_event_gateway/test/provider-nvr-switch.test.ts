@@ -364,6 +364,9 @@ for (const parent of ["T9000", "T8N00"] as const) {
       assert.equal(second.destroyed, true);
       assert.equal(first.ended, false);
       assert.equal(value.manager.hasActiveViewer(a), true);
+
+      // Observe the closed response before the synthetic 5 ms idle grace can retire its source.
+      context.mock.timers.enable({ apis: ["setTimeout"] });
       first.destroy(); await settled();
       assert.equal(value.manager.canYieldSource(a), true);
       const third = await open(value, b, "hls1_synthetic-next-view");
@@ -388,7 +391,10 @@ test("another HA response or recorder keeps its call when one worker becomes qui
 });
 
 test("reconnecting a tracked view starts protected again without an activity-message race", async context => {
-  const value = await fixture(context);
+
+  // Keep the source alive while checking reconnect protection. Idle-stop timing
+  // belongs to the separate cleanup tests, not the speed of these event-loop turns.
+  const value = await fixture(context, "T8N00", 10_000);
   try {
     const mark = "hls1_synthetic-reconnected-view";
     const first = await open(value, a, mark);

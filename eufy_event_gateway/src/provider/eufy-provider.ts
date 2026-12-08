@@ -70,6 +70,7 @@ import { decodeEventImage, eventImageIdentity, isJpeg } from "../mega/image.js";
 import { EventImageKeyUnavailableError } from "../mega/event-image-key-error.js";
 import { parseV8EventImage, decodeV8EventImage } from "../mega/v8-image.js";
 import { MegaPushReceiver, type MegaPushEvent } from "../mega/push.js";
+import type { NvrSavedEventHistory } from "../stream/nvr-saved-event-history.js";
 import { CloudRecordingError } from "../stream/cloud-recordings.js";
 import { DoorbellRtcSession } from "../stream/doorbell-rtc-session.js";
 import { DoorbellRtcError } from "../stream/doorbell-rtc-offer.js";
@@ -696,7 +697,7 @@ export interface PpcsStreamRoute {
 
 /** One NVR call and the camera it currently serves. */
 interface NvrTrialEntry {
-  controller: AbortController; device: MegaInventoryDevice; station: MegaInventoryDevice; stateOnly: boolean; diagnostic: boolean;
+  controller: AbortController; device: MegaInventoryDevice; station: MegaInventoryDevice; stateOnly: boolean; diagnostic: boolean; historyOnly?: boolean;
   generation: number; sensor: number; connecting: boolean; retiring: boolean; terminalRetirement: boolean; sourceReported: boolean;
   startOwner: { promise: Promise<void>; cancelled: boolean } | undefined; session: NvrRtcSession | null;
 
@@ -2257,7 +2258,18 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
   }
 
-  #reserveNvrTrial(serial: string, signal: AbortSignal, stateOnly: boolean, diagnostic: boolean, handover: NvrTrialEntry | null = null): () => Promise<void> {
+  #nvrHistoryBinding(device: MegaInventoryDevice | undefined, station: MegaInventoryDevice | undefined): boolean {
+    const account = this.#client.authenticatedUserId();
+    return !!account && !!this.config.apiAuthenticationConfigured && !!device && !!station
+      && device.model === "T8417" && device.deviceType === 105 && station.model === "T9000" && station.deviceType === 27
+      && device.category === "eufy_security" && station.category === "eufy_security"
+      && device.serial !== station.serial && device.parentSerial === station.serial
+      && device.channel !== null && Number.isInteger(device.channel) && device.channel >= 0 && device.channel <= 254
+      && station.adminUserId === account && (device.adminUserId === null || device.adminUserId === account);
+  }
+
+  #reserveNvrTrial(serial: string, signal: AbortSignal, stateOnly: boolean, diagnostic: boolean,
+    handover: NvrTrialEntry | null = null, historyOnly = false): () => Promise<void> {
     const device = this.#devices.get(serial), station = device ? this.#devices.get(device.parentSerial) : undefined;
 
     // Pane and multi-view calls and parked calls share the station reservation, so only what else holds it refuses a view.
@@ -2268,7 +2280,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       : signal.aborted ? "cancelled" : !this.#client.isAuthenticated ? "unauthenticated"
         : this.#localMotionAborters.size ? "motion_reserved" : !handover && this.#nvrTrials.size ? "call_reserved"
           : !device ? "missing_device" : !station ? "missing_station" : this.#nvrControlReserved(station.serial) ? "controls_reserved"
-            : !(diagnostic ? this.#nvrBinding(device, station) : this.#normalNvrLiveBinding(device, station)) ? "binding"
+            : !(historyOnly ? this.#nvrHistoryBinding(device, station) : diagnostic ? this.#nvrBinding(device, station) : this.#normalNvrLiveBinding(device, station)) ? "binding"
               : !handover && this.#nvrHangUps.has(station.serial) ? "hang_up_pending"
               : !handover && besideOwnCalls && (diagnostic || stateOnly) ? "call_reserved"
                 : !handover && (besideOwnCalls ? this.#stationReservedBesideNvrCalls(station.serial) : this.#recordingPeerReserved(serial)) ? "recording_reserved"
@@ -2292,8 +2304,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const deadline = diagnostic
       ? setTimeout(() => { controller.abort(); void entry.session?.close().catch(() => {}); }, 85_000)
       : null;
-    const entry: NvrTrialEntry = { controller, device, station, stateOnly, diagnostic, generation: this.#startupGeneration,
-      sensor: diagnostic ? nvrTrialSensor(device.model, device.deviceType)! : this.#nvrView(device), connecting: false, retiring: false, terminalRetirement: false,
+    const entry: NvrTrialEntry = { controller, device, station, stateOnly, diagnostic, historyOnly, generation: this.#startupGeneration,
+      sensor: historyOnly ? 0 : diagnostic ? nvrTrialSensor(device.model, device.deviceType)! : this.#nvrView(device), connecting: false, retiring: false, terminalRetirement: false,
       sourceReported: false, startOwner: this.#streamStarts.get(serial), takenOver: null, idleCall: null, idleUsed: false, retireStart: (): void => {
         entry.terminalRetirement = true;
 
@@ -2335,7 +2347,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           // viewer may now be waiting here, so old cleanup must not stop it.
           const handingOff = entry.terminalRetirement && waiting && !waiting.cancelled
             && entry.generation === this.#startupGeneration;
-          if (owned && !handingOff) this.#events?.streamStopped(serial);
+          if (owned && !handingOff && !entry.historyOnly) this.#events?.streamStopped(serial);
         }
       })();
       return closed;
@@ -2847,7 +2859,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       const device = this.#devices.get(serial), station = this.#devices.get(entry.station.serial);
       return this.#nvrTrials.get(serial) === entry && entry.generation === this.#startupGeneration
         && (entry.diagnostic || this.#nvrView(entry.device) === entry.sensor) && !this.#recordingClosing && !entry.controller.signal.aborted
-        && !!device && !!station && (entry.diagnostic ? this.#nvrBinding(device, station) : this.#normalNvrLiveBinding(device, station)) && !inventoryBindingChanged(entry.device, device)
+        && !!device && !!station && (entry.historyOnly ? this.#nvrHistoryBinding(device, station) : entry.diagnostic ? this.#nvrBinding(device, station) : this.#normalNvrLiveBinding(device, station)) && !inventoryBindingChanged(entry.device, device)
         && station.deviceType === entry.station.deviceType && station.model === entry.station.model && station.adminUserId === entry.station.adminUserId;
     };
     return { camera: serial, channel: entry.device.channel!,
@@ -2919,7 +2931,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           entry.controller.signal.addEventListener("abort", phaseAbort, { once: true }); }),
       ]);
       if (!binding.current()) throw new NvrTrialError("cancelled");
-      const session = new NvrRtcSession({ ...binding, station: entry.station.serial,
+      const session = new NvrRtcSession({ ...binding, station: entry.station.serial, historyOnly: entry.historyOnly === true,
         e10RtpTrial: !entry.stateOnly && this.#e10RtcTrialBinding(entry.device, entry.station),
         ...(!entry.diagnostic && !entry.stateOnly && entry.sensor === 0 && entry.device.model === "T8172" && entry.device.deviceType === 89
           && entry.station.model === "T9000" && entry.station.deviceType === 27 ? { s1FirstPictureGrace: true } : {}),
@@ -2996,6 +3008,35 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (!entry.diagnostic && !entry.stateOnly && entry.sourceReported) entry.retireStart();
       await entry.release(); throw failure;
     }
+  }
+
+  /** Read the selected owner's current-day T8417 history under an exclusive T9000 lease. */
+  async readNvrSavedEventHistory(serial: string, signal: AbortSignal): Promise<NvrSavedEventHistory> {
+    this.#assertRtcPreparationIdle();
+    const release = this.#reserveNvrTrial(serial, signal, true, true, null, true);
+    const entry = this.#nvrTrials.get(serial)!;
+    const { current } = this.#nvrSessionBinding(serial, entry);
+    const checkFreshInventory = async (): Promise<void> => {
+      if (!current()) throw new NvrTrialError("cancelled");
+      const inventory = await this.#client.inventory(entry.controller.signal);
+      const devices = parseMegaInventory(inventory);
+      const children = devices.filter(device => device.serial === serial);
+      const stations = devices.filter(device => device.serial === entry.station.serial);
+      const [child] = children, [station] = stations;
+      if (!current() || !child || !station || children.length !== 1 || stations.length !== 1
+        || inventory.devices.filter(device => device.device_sn === serial).length !== 1
+        || inventory.devices.filter(device => device.device_sn === station.serial).length !== 1
+        || !this.#nvrHistoryBinding(child, station)
+        || inventoryBindingChanged(entry.device, child) || inventoryBindingChanged(entry.station, station)) {
+        throw new NvrTrialError("history", "state_binding_changed");
+      }
+    };
+    try {
+      await checkFreshInventory();
+      const result = await (await this.#nvrTrialSession(serial)).readSavedEventHistory();
+      await checkFreshInventory();
+      return result;
+    } finally { await release(); }
   }
 
   /** Query selected NVR settings under an exclusive lease, without media or writes. */
@@ -7089,9 +7130,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return viewer;
   }
 
-  /** Borrow a ready HomeBase viewer, or use the existing isolated-control lifecycle. */
-  #panTiltThroughHomeBase(device: MegaInventoryDevice, direction: "left" | "right" | "up" | "down", Controller: PanTiltDevice): Promise<void> {
-    const peer = ppcsStreamRoute(device, this.#devices)!.peer;
+  /** Borrow an eligible HomeBase viewer or own an isolated control session on an idle peer. */
+  #runRegisteredPanTilt(device: MegaInventoryDevice, direction: "left" | "right" | "up" | "down", Controller: PanTiltDevice): Promise<void> {
+    const route = ppcsStreamRoute(device, this.#devices)!;
+    const peer = route.peer;
     const generation = this.#startupGeneration, account = this.#client.authenticatedBinding();
     const checkRequest = (): void => {
       if (!account?.()) throw new Error("Pan request changed or retired");
@@ -7107,7 +7149,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return (async () => {
       let ownedSession: FirstPartyPpcsSession | undefined;
       try {
-        const viewer = this.#homeBaseViewerForPanTilt(device);
+        const viewer = route.homeBaseAttached ? this.#homeBaseViewerForPanTilt(device) : null;
         const activeViewer = [...this.#ppcsStreams.keys()].some(serial =>
           (this.#devices.get(serial)?.parentSerial || serial) === peer.serial);
         if (!viewer && activeViewer) throw new Error("Close live view before using pan controls");
@@ -7148,7 +7190,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const selected = this.#devices.get(serial);
     const Controller = selected && panTiltDevice(selected, ppcsStreamRoute(selected, this.#devices));
     if (selected && Controller && this.#panTiltAdmitted(selected, Controller) && ["left", "right", "up", "down"].includes(direction)) {
-      return this.#panTiltThroughHomeBase(selected, direction, Controller);
+      return this.#runRegisteredPanTilt(selected, direction, Controller);
     }
     if (!["left", "right", "up", "down"].includes(direction) || !selected || !this.#c37ControlRouteReady(selected)) {
       return Promise.reject(new Error("Direct camera movement is unavailable"));
@@ -7379,7 +7421,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         ? !device.model.toUpperCase().startsWith("T817L") && !supportsSoloCamPresetControl(device, route, true)
           && !(PanTiltController && this.#panTiltAdmitted(device, PanTiltController))
         : !supportsStandalonePanControl(device, route, true) && !supportsStandaloneC31Presets(device, route, true)
-          && !this.#c37ControlRouteReady(device))) {
+          && !this.#c37ControlRouteReady(device)
+          && !(PanTiltController && this.#panTiltAdmitted(device, PanTiltController)))) {
       throw new Error("Camera pan controls require a verified ready route");
     }
     return new FirstPartyPpcsSession({

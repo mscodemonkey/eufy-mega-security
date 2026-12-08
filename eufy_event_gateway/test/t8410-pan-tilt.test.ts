@@ -1,4 +1,4 @@
-/** Synthetic HomeBase fixtures never contact or move a real camera. */
+/** Synthetic pan/tilt route fixtures never contact or move a real camera. */
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { MegaClient } from "../src/mega/client.js";
@@ -83,7 +83,7 @@ test("lost movement receipts time out without replay", async context => {
   context.mock.timers.tick(10_000); await pending; assert.equal(sends, 1); controller.close();
 });
 
-async function fixture(context: TestContext, mode = "ready") {
+async function fixture(context: TestContext, mode = "ready", c210 = false) {
   const owner = "synthetic-owner";
   let authenticatedSession = 0;
   const cameras = new Map<string, CameraIdentity>(), sessions: FirstPartyPpcsSession[] = [];
@@ -98,9 +98,10 @@ async function fixture(context: TestContext, mode = "ready") {
   context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [
     { device_sn: "base", device_model: mode === "hb2" ? "T8001" : "T8030", device_type: mode === "peer-type" ? 17 : 18, category: "eufy_security",
       p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic", member: { admin_user_id: owner } },
-    ...["camera", "other"].map((serial, index) => ({ device_sn: serial, device_model: mode === "model" ? "T8413" : "T8410",
-      device_type: mode === "type" ? 30 : 31, category: "eufy_security", parent_sn: mode === "standalone" ? serial : "base",
-      device_channel: mode === "channel" ? 255 : mode === "duplicate-channel" ? 2 : index + 2, p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic",
+    ...["camera", "other"].map((serial, index) => ({ device_sn: serial, device_model: c210 ? "T8419" : mode === "model" ? "T8413" : "T8410",
+      device_type: c210 ? mode === "type" ? 10008 : 10009 : mode === "type" ? 30 : 31,
+      category: "eufy_security", parent_sn: mode === "standalone" || c210 && mode !== "attached" ? serial : "base",
+      device_channel: mode === "channel" ? 255 : c210 ? 0 : mode === "duplicate-channel" ? 2 : index + 2, p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic",
       member: { admin_user_id: owner }, params: [] })),
   ] }));
   context.mock.method(MegaClient.prototype, "dskKeys", async () => mode === "no-dsk" ? {} : ({
@@ -336,4 +337,40 @@ for (const borrowed of [false, true]) test(`authenticated-session replacement pr
     assert.equal(sends, 1, "only a fresh request may dispatch under the replacement session");
     assert.equal(f.closes.mock.callCount(), borrowed ? 0 : 2);
   } finally { release(); await failed; }
+});
+
+
+for (const mode of ["attached", "type", "channel", "guest", "disabled", "no-auth", "no-dsk"]) {
+  test(`Standalone T8419 excludes ${mode}`, async context => {
+    const f = await fixture(context, mode, true);
+    assert.notEqual(f.cameras.get("camera")?.directionalPanControlSupported, true);
+    await assert.rejects(f.provider.panCamera("camera", "left"), /unavailable|unknown|not found/i);
+    assert.equal(f.sessions.length, 0);
+  });
+}
+
+test("Standalone T8419 exposes only directional movement on its isolated channel-zero session", async context => {
+  const f = await fixture(context, "ready", true);
+  context.mock.method(FirstPartyPpcsSession.prototype, "movePanTilt", async function(this: FirstPartyPpcsSession,
+    ...[direction, current, create, channel]: Parameters<FirstPartyPpcsSession["movePanTilt"]>) {
+    assert.equal(channel, 0);
+    const controller = create({
+      isConnected: () => true,
+      decodeResult: (_header, _payload, command, target) => command === 1700 && target === 0 ? 0 : null,
+      sendJson: async (command, value, target, check) => {
+        check();
+        assert.equal(command, 1700);
+        assert.equal(target, 0);
+        assert.deepEqual(JSON.parse(value), { commandType: 6030, data: { cmd_type: 1, rotate_type: 3, zoom: 1 } });
+        assert.equal(controller.handleFrame(Buffer.alloc(16), Buffer.alloc(4), 2), false);
+        assert.equal(controller.handleFrame(Buffer.alloc(16), Buffer.alloc(4), 0), true);
+      },
+    });
+    await controller.movePanTilt(direction, current);
+  });
+  assert.equal(f.cameras.get("camera")?.directionalPanControlSupported, true);
+  assert.equal(f.cameras.get("camera")?.presetPositionControlSupported, false);
+  await f.provider.panCamera("camera", "up");
+  assert.equal(f.sessions.length, 1);
+  assert.equal(f.closes.mock.callCount(), 1);
 });

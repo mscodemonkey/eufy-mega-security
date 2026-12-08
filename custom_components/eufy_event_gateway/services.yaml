@@ -65,6 +65,13 @@ play_audio:
       selector:
         text:
 
+list_saved_event_history:
+  name: List saved event history
+  description: Read today's saved event times for an owned Indoor Cam E30 (T8417) attached to HomeBase S1 (T9000). Requires experimental NVR live and a gateway API token.
+  target:
+    entity:
+      integration: eufy_event_gateway
+      domain: camera
 list_cloud_recordings:
   name: List cloud recording metadata
   description: Read activity times for one day. Returns metadata only, without playable media.

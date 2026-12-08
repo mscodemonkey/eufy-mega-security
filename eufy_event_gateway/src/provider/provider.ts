@@ -23,6 +23,7 @@ import type { NvrLensCall } from "../stream/native-lens-views.js";
 import type { SharedLens } from "../stream/shared-lens-views.js";
 import type { CameraSettingChange } from "./camera-settings.js";
 import type { E30LockSettingChange } from "../domain/types.js";
+import type { NvrSavedEventHistory } from "../stream/nvr-saved-event-history.js";
 import type { NvrStateSummary } from "../stream/nvr-protocol.js";
 import type { SmartLockState } from "../domain/types.js";
 import type { ModelControlTrial, ModelControlTrialAdmission, ModelControlTrialResult } from "./model-control-trials.js";
@@ -178,6 +179,9 @@ export interface CameraProvider {
 
   /** Query private NVR settings once, retiring the exclusive session before returning. */
   readNvrStateTrial?(serial: string, signal: AbortSignal): Promise<NvrStateSummary>;
+
+  /** Read the station's current-day saved timestamps for one camera, without media. */
+  readNvrSavedEventHistory?(serial: string, signal: AbortSignal): Promise<NvrSavedEventHistory>;
 
   /** List default-off exact-model trials, independently of verified capabilities. */
   modelControlTrials?(serial: string): readonly ModelControlTrial["action"][];

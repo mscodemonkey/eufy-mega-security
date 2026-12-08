@@ -59,7 +59,7 @@ class CloudMetadataTest(unittest.IsolatedAsyncioTestCase):
         self.tree = ast.parse(CAMERA.read_text())
         camera = next(n for n in self.tree.body if isinstance(n, ast.ClassDef) and n.name == "EufyGatewayCamera")
         nodes = [n for n in self.tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("_cloud_")]
-        nodes += [n for n in camera.body if isinstance(n, ast.AsyncFunctionDef) and n.name in ("async_list_cloud_recordings", "async_get_cloud_recording_dates")]
+        nodes += [n for n in camera.body if isinstance(n, ast.AsyncFunctionDef) and n.name in ("async_list_saved_event_history", "async_list_cloud_recordings", "async_get_cloud_recording_dates")]
         self.zone = timezone.utc
         self.namespace = {"date": date, "datetime": datetime, "timedelta": timedelta, "re": re, "Any": Any,
                           "HomeAssistantError": RuntimeError, "GatewayClientError": self.client_module.GatewayClientError,
@@ -251,8 +251,13 @@ class CloudMetadataTest(unittest.IsolatedAsyncioTestCase):
         """Pin response-only action names and exclude media and refresh calls."""
         setup = next(n for n in self.tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "async_setup_entry")
         services = [n for n in ast.walk(setup) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "async_register_entity_service"]
-        self.assertEqual([n.args[0].value for n in services], ["capture_snapshot", "play_audio", "record_clip", "get_stream_url", "list_cloud_recordings", "get_cloud_recording_dates"])
+        self.assertEqual([n.args[0].value for n in services], ["capture_snapshot", "play_audio", "record_clip", "get_stream_url", "list_saved_event_history", "list_cloud_recordings", "get_cloud_recording_dates"])
         yaml = (ROOT / "custom_components/eufy_event_gateway/services.yaml").read_text()
+        history = services[-3]
+        self.assertEqual(history.keywords[0].arg, "supports_response")
+        self.assertEqual(ast.unparse(history.keywords[0].value), "SupportsResponse.ONLY")
+        self.assertIsNone(history.args[1].value)
+        self.assertIn("list_saved_event_history:", yaml)
         for service, field in [(services[-2], "day"), (services[-1], "month")]:
             self.assertEqual(service.keywords[0].arg, "supports_response")
             self.assertEqual(ast.unparse(service.keywords[0].value), "SupportsResponse.ONLY")
