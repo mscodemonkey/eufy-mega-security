@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.288
+
+- Clarify labels in the Home Assistant app options.
+- Add default-off directional pan and tilt trials for standalone T8419 C210 cameras. Physical movement remains unconfirmed.
+- Add an experimental read-only action for today's saved T8417 event times on HomeBase S1. Home Assistant hardware confirmation remains outstanding.
+- Report fixed compatible-stream failure categories without logging raw FFmpeg output. Playback failure remains under investigation.
+
 ## 0.1.287
 
 - Fix guest/shared-account discovery when Eufy returns no directly owned devices. The existing per-house lookup now handles that reply while retaining partial-result and failure handling.
