@@ -1191,8 +1191,11 @@ class EufyGatewayLayoutCamera(EufyStationEntity, Camera, RestoreEntity):
 
     async def _async_layout_url(self) -> str:
         """Ask the gateway to place the choice, keeping the cell map it answers with."""
+        choice = self._choice
         answer = await self.coordinator.client.nvr_layout(
-            self.serial, self._choice["layout"], [(serial, lens) for serial, lens in self._choice["cells"]])
+            self.serial, choice["layout"], [(serial, lens) for serial, lens in choice["cells"]])
+        if choice is not self._choice:
+            raise GatewayClientError("The NVR layout changed while its URL was being refreshed")
         cell_map = self._cell_map(answer)
         if cell_map != self._map:
             self._map = cell_map

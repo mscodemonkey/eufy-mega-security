@@ -1,0 +1,38 @@
+/**
+ * Checks fixed FFmpeg diagnostic categories and chunk-boundary privacy handling.
+ * Tests own synthetic stderr only and never start a camera or subprocess.
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+import { FfmpegFailureClassifier } from "../src/stream/ffmpeg-failure-classifier.js";
+
+test("split FFmpeg errors yield a fixed category without returning private text", () => {
+  const classifier = new FfmpegFailureClassifier();
+  classifier.accept(Buffer.from("private-url Bitstream filter not fou"));
+  assert.equal(classifier.category, undefined);
+  classifier.accept(Buffer.from("nd: private-filter"));
+  assert.equal(classifier.category, "ffmpeg_bitstream_filter");
+  classifier.accept(Buffer.from("Could not write header private-url"));
+  assert.equal(classifier.category, "ffmpeg_bitstream_filter");
+  classifier.clear();
+  assert.equal(classifier.category, undefined);
+});
+
+for (const [message, category] of [
+  ["Unrecognized option 'private-option'", "ffmpeg_option"],
+  ["Invalid data found when processing input", "ffmpeg_invalid_input"],
+  ["Could not write header for output file", "ffmpeg_output_header"],
+  ["Application provided non monotonically increasing dts", "ffmpeg_timestamp"],
+] as const) {
+  test(`classifies ${category} across a large chunk`, () => {
+    const classifier = new FfmpegFailureClassifier();
+    classifier.accept(Buffer.from("x".repeat(10000) + message + "y".repeat(10000)));
+    assert.equal(classifier.category, category);
+  });
+}
+
+test("unrecognized stderr remains unclassified", () => {
+  const classifier = new FfmpegFailureClassifier();
+  classifier.accept(Buffer.from("private-address secret-token".repeat(10000)));
+  assert.equal(classifier.category, undefined);
+});

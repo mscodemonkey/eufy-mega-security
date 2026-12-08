@@ -233,6 +233,34 @@ class LayoutCameraTests(unittest.IsolatedAsyncioTestCase):
         recorder.stop.assert_not_awaited()
         self.assertEqual(self.coordinator.nvr_layouts["nvr"]["cells"], [["cam1", None], ["s4", None]])
 
+    async def test_late_url_refresh_cannot_restore_an_old_cell_map(self):
+        """A renewal that overlaps a new layout leaves its old map and URL unused."""
+        camera = self.entity()
+        old_answer = answer("single", (("cam1", None),))
+        self.client.nvr_layout.return_value = old_answer
+        await camera.async_set_nvr_layout(["camera.cam1"], layout="single")
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def respond(_station, layout, _cells):
+            """Leave the old request pending until the replacement has committed."""
+            if layout == "single":
+                started.set()
+                await finish.wait()
+                return old_answer
+            return answer("grid_3x3")
+
+        self.client.nvr_layout.side_effect = respond
+        old_source = asyncio.create_task(camera.stream_source())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        try:
+            current = await camera.async_set_nvr_layout(["camera.cam1", "camera.s4"], layout="grid_3x3")
+        finally:
+            finish.set()
+        with self.assertRaisesRegex(GatewayError, "layout changed"):
+            await old_source
+        self.assertEqual(camera.extra_state_attributes, current)
+        self.assertEqual(current["layout"], "grid_3x3")
+
     async def test_a_view_coming_back_to_an_unwatched_stream_gets_a_fresh_url(self):
         camera = self.entity()
         await camera.async_set_nvr_layout(["camera.cam1"])
