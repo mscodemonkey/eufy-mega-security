@@ -113,6 +113,8 @@ test("every public effect method refuses before inspecting its arguments", async
   f.provider.retireManualLightState("missing");
   const guarded = new Set(["getQuickResponses", "playQuickResponse", "readReportedParameters", "refreshLock", "setLockState", "setLockSetting", "cloudHistory", "cloudCalendar", "cloudRecordingTrial", "readRecordingIndexTrial", "readC31ContinuousTrial", "readLocalMotionTrial", "readT85V0StatusTrial", "listStoredRecordings", "diagnoseEventNames", "diagnoseEventPicture", "downloadStoredRecording", "start", "reserveGeneralRtcTrial", "reserveDoorbellRtcTrial", "reserveNvrLiveTrial", "openNvrLensCall", "openNvrMultiViewCall", "readNvrSavedEventHistory", "readNvrStateTrial", "testNvrCameraPower", "testNvrGuardMode", "startStream", "setNvrView", "setNvrMultiViewLens", "performNvrLiveControl", "stopStream", "playCameraAudio", "streamCameraAudio", "setCameraEnabled", "setE21Preference", "setCameraPreference", "setCameraSetting", "performModelControlTrial", "setCameraMotionDetection", "setCameraAudioRecording", "setCameraStreamingQuality", "refreshCameraCapabilities", "setCameraGuardMode", "setCameraNightVision", "refreshStation", "setGuardMode", "setAlarmVolume", "setPromptVolume", "setAlarmTone", "setCameraLight", "panCamera", "setCameraSiren", "getCameraPresetPositions", "selectCameraPresetPosition", "setCameraAiTracking", "setCameraAutoCruise", "setHomeBaseSiren"]);
   const actual = Object.getOwnPropertyNames(EufyProvider.prototype);
+  permitted.add("verificationCodeRequestDelaySeconds");
+  guarded.add("requestVerificationCode");
   assert.deepEqual(new Set(actual), new Set([...permitted, ...guarded]));
   for (const name of guarded) {
     const operation = Reflect.get(f.provider, name) as (...args: unknown[]) => unknown;

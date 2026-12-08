@@ -84,7 +84,7 @@ import { cameraCapabilityLogSummaries, describeCameraCapabilities, cameraDetecti
 import { generalRtcBinding, GeneralRtcTrial, GeneralRtcPinLimiter, type GeneralRtcTrialLease, type GeneralRtcBinding } from "./general-rtc-trial.js";
 import { GeneralRtcError } from "../stream/general-rtc-protocol.js";
 import { catalogueIntegrationStatus, hasMainsBatterySentinel } from "./camera-capability-core.js";
-import { GeneralRtcPreparationError, type GeneralRtcPreparationState, type CameraProvider, type CaptchaChallenge, type CaptchaProvider, type ProviderEvents } from "./provider.js";
+import { GeneralRtcPreparationError, VerificationCodeCooldownError, type GeneralRtcPreparationState, type CameraProvider, type CaptchaChallenge, type CaptchaProvider, type ProviderEvents } from "./provider.js";
 import { GeneralRtcPreparation } from "./general-rtc-preparation.js";
 import { T8417ReadShapeTracker } from "./t8417-read-shape.js";
 import { PushEventDeduplicator } from "./push-event-deduplicator.js";
@@ -903,6 +903,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   #events: ProviderEvents | null = null;
   #captchaChallenge: CaptchaChallenge | null = null;
   #verificationRequired = false;
+
+  // Each new code request is a full login, so requests are spaced to keep
+  // repeated presses well short of Eufy's login attempt limit.
+  #verificationCodeRequestAllowedAt = 0;
   #stationRefreshTimer: ReturnType<typeof setInterval> | null = null;
   #inventoryRefreshTimer: ReturnType<typeof setInterval> | null = null;
   #inventoryReadyGeneration: number | null = null;
@@ -5856,12 +5860,63 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     catch (error) {
       if (generation !== this.#startupGeneration) return;
       if (this.#client.isLoginAttemptLimitError(error)) this.#retireRejectedLoginChallenge();
+
+      // An expired, mistyped or replaced code (26051 or 26050) leaves the
+      // prompt pending; the page pairs this plain refusal with the newest-email hint.
+      if (this.#client.isVerificationCodeRefusedError(error)) {
+        logger.info("verification_code_refused", `Eufy refused the verification code: error=${safeError(error)}`);
+        throw new Error("Eufy did not accept the verification code");
+      }
       throw error;
     }
     if (generation !== this.#startupGeneration || !this.#events) return;
     if (result.state !== "authenticated") throw new Error("Eufy did not accept the verification code");
     this.#verificationRequired = false;
     await this.#completeStartup(this.#events);
+  }
+
+  /**
+   * Whole seconds until another code may be requested: 60 s after the last
+   * request and after the last code email this process asked for. A restored
+   * verification's email time is unknown, so only the request spacing applies.
+   */
+  verificationCodeRequestDelaySeconds(): number {
+    const emailAge = this.#client.verificationEmailAgeMilliseconds();
+    const remaining = Math.max(this.#verificationCodeRequestAllowedAt - performance.now(), emailAge === null ? 0 : 60_000 - emailAge);
+    return Math.max(0, Math.ceil(remaining / 1_000));
+  }
+
+  /**
+   * Ask Eufy to email a replacement code. Eufy sends a code only after a login
+   * without one, and neither a pending verification restored at startup nor a
+   * refused code logs in again. The forced login keeps the installed device
+   * identity and replaces the old limited token with the new one.
+   */
+  async requestVerificationCode(): Promise<void> {
+    this.#assertRtcPreparationIdle();
+    if (!this.#verificationRequired || !this.#events) throw new Error("No Eufy verification is waiting for a code");
+    const wait = this.verificationCodeRequestDelaySeconds();
+    if (wait > 0) throw new VerificationCodeCooldownError(wait);
+    this.#verificationCodeRequestAllowedAt = performance.now() + 60_000;
+    const generation = this.#startupGeneration;
+    logger.info("verification_code_requested", "Signing in again so Eufy emails a new code");
+    let result;
+    try { result = await this.#client.connect(undefined, undefined, true); }
+    catch (error) {
+      if (generation !== this.#startupGeneration) return;
+      if (this.#client.isLoginAttemptLimitError(error)) this.#retireRejectedLoginChallenge();
+      throw error;
+    }
+    if (generation !== this.#startupGeneration || !this.#events) return;
+    this.#captchaChallenge = result.state === "captcha-required" ? result.captcha ?? null : null;
+    this.#verificationRequired = result.state === "verification-required";
+    if (result.state === "authenticated") {
+      await this.#completeStartup(this.#events);
+      return;
+    }
+    this.#events.connection("authentication-required", result.state === "captcha-required"
+      ? "Open the add-on web interface to complete Eufy's CAPTCHA"
+      : "Open the add-on web interface to enter Eufy's email verification code");
   }
 
   #retireRejectedLoginChallenge(): void {
