@@ -242,6 +242,29 @@ const post = (url: string, body: string): Promise<Response> => fetch(url, {
   method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body,
 });
 
+/** Submit the current gateway form rather than inventing a resend request. */
+async function requestNewCode(url: string): Promise<Response> {
+  const page = await (await fetch(url)).text();
+  const form = /name="resend_version" value="([A-Za-z0-9_-]+)"/.exec(page);
+  assert.ok(form?.[1]);
+  return post(url, new URLSearchParams({ resend: "1", resend_version: form[1] }).toString());
+}
+
+test("a new code requires the gateway's sign-in form", async () => {
+  const captcha: CaptchaProvider = {
+    getCaptchaChallenge: () => null,
+    isVerificationRequired: () => true,
+    submitCaptcha: async () => { assert.fail("CAPTCHA must not be submitted"); },
+    submitVerification: async () => { assert.fail("verification must not be submitted"); },
+    requestVerificationCode: async () => { assert.fail("an invalid form must not request a code"); },
+  };
+  await withAuthServer(captcha, async url => {
+    for (const body of ["resend=1", "resend=1&resend_version=wrong"]) {
+      assert.match(await (await post(url, body)).text(), /Open the current sign-in page/);
+    }
+  });
+});
+
 test("offers a new code only while a verification is pending", async () => {
   let pending = true;
   const captcha: CaptchaProvider = {
@@ -283,7 +306,7 @@ test("greys out Send a new code with a countdown until it can be used", async ()
     const waiting = await (await fetch(url)).text();
     assert.match(waiting, /<button id="resend-submit" type="submit" data-wait="42" disabled>Send a new code in 42 s<\/button>/);
     assert.match(waiting, /button\.disabled=false;button\.textContent="Send a new code"/, "the page enables it when the countdown ends");
-    const sent = await (await post(url, "resend=1")).text();
+    const sent = await (await requestNewCode(url)).text();
     assert.match(sent, /<p role="status">A new code was requested\./);
     assert.match(sent, /data-wait="60" disabled>Send a new code in 60 s</);
     for (const value of [0, -5, Number.NaN]) {
@@ -309,14 +332,14 @@ test("reports a new code request, its spacing and a refusal without submitting a
     requestVerificationCode: () => outcomes[requests++]!(),
   };
   await withAuthServer(captcha, async url => {
-    const sent = await (await post(url, "resend=1")).text();
+    const sent = await (await requestNewCode(url)).text();
     assert.match(sent, /<p role="status">A new code was requested\. It replaces the earlier code, so enter the code from the newest Eufy email\.<\/p>/);
     assert.match(sent, /id="verification-form"/);
-    const spaced = await (await post(url, "resend=1")).text();
+    const spaced = await (await requestNewCode(url)).text();
     assert.match(spaced, /Eufy sent a code less than a minute ago\. Check your email, or try again in 42 seconds\./);
     assert.doesNotMatch(spaced, /could not send/);
-    assert.match(await (await post(url, "resend=1")).text(), /Eufy could not send a new code: Mega request failed \(100: fixture\) operation=login/);
-    assert.match(await (await post(url, "resend=1")).text(), /Video sign-in preparation is waiting for this code\. Restart the app to ask for a new one\./);
+    assert.match(await (await requestNewCode(url)).text(), /Eufy could not send a new code: Mega request failed \(100: fixture\) operation=login/);
+    assert.match(await (await requestNewCode(url)).text(), /Video sign-in preparation is waiting for this code\. Restart the app to ask for a new one\./);
     assert.equal(requests, 4);
   });
 });
@@ -356,9 +379,9 @@ test("shares one in-flight new code request and keeps codes local until it finis
   };
   try {
     await withAuthServer(captcha, async url => {
-      const first = post(url, "resend=1");
+      const first = requestNewCode(url);
       await started.promise;
-      const second = post(url, "resend=1");
+      const second = requestNewCode(url);
       assert.match(await (await post(url, "code=123456")).text(), /A new code is being requested\. Enter the code from the newest Eufy email once it arrives\./);
       await new Promise(resolve => setTimeout(resolve, 25));
       assert.equal(requests, 1);
@@ -382,7 +405,7 @@ test("does not request a new code while a code is being checked", async () => {
     await withAuthServer(captcha, async url => {
       const checking = post(url, "code=123456");
       await started.promise;
-      assert.match(await (await post(url, "resend=1")).text(), /A verification code is already being checked\./);
+      assert.match(await (await requestNewCode(url)).text(), /A verification code is already being checked\./);
       verification.resolve();
       assert.match(await (await checking).text(), /Verification accepted\./);
     });

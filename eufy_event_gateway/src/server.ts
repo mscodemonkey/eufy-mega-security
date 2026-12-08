@@ -84,6 +84,9 @@ export class GatewayServer {
   #server: Server | null = null;
   #verificationSubmission: Promise<void> | null = null;
   #verificationCodeRequest: Promise<void> | null = null;
+
+  /** Require the gateway's own sign-in form before requesting another email. */
+  readonly #verificationResendFormToken = randomBytes(32).toString("base64url");
   readonly #captchaFormKey = randomBytes(32);
   #captchaSubmission: Promise<void> | null = null;
   #bundle: BundleCapture | null = null;
@@ -570,7 +573,12 @@ export class GatewayServer {
         const values = new URLSearchParams(body);
         if (values.has("answer")) return await this.#submitCaptchaValues(values, response);
         if (values.has("code")) return await this.#submitVerificationValues(values, response);
-        if (values.has("resend")) return await this.#requestVerificationCode(response);
+        if (values.has("resend")) {
+          if (values.get("resend") !== "1" || !equalSecret(values.get("resend_version") ?? "", this.#verificationResendFormToken)) {
+            return this.#authenticationPage(response, "Open the current sign-in page before requesting a new code.");
+          }
+          return await this.#requestVerificationCode(response);
+        }
         return this.#authenticationPage(response, "The submitted authentication response was incomplete.");
       }
       if (request.method === "POST" && url.pathname === "/auth/captcha") {
@@ -1558,7 +1566,7 @@ export class GatewayServer {
     const button = wait > 0
       ? `<button id="resend-submit" type="submit" data-wait="${wait}" disabled>Send a new code in ${wait} s</button>`
       : `<button id="resend-submit" type="submit">Send a new code</button>`;
-    return `<p>If the code has expired or no email arrived, ask Eufy for a new one. Each new code replaces the one before.</p><form id="resend-form" method="post" action=""><input type="hidden" name="resend" value="1">${button}</form><script>{const form=document.getElementById("resend-form"),button=document.getElementById("resend-submit"),until=Date.now()+Number(button.dataset.wait||0)*1000;const tick=()=>{const left=Math.ceil((until-Date.now())/1000);if(left>0){button.textContent="Send a new code in "+left+" s";setTimeout(tick,500);}else{button.disabled=false;button.textContent="Send a new code";}};if(button.disabled)tick();form.addEventListener("submit",()=>{button.disabled=true;button.textContent="Requesting code...";});}</script>`;
+    return `<p>If the code has expired or no email arrived, ask Eufy for a new one. Each new code replaces the one before.</p><form id="resend-form" method="post" action=""><input type="hidden" name="resend" value="1"><input type="hidden" name="resend_version" value="${this.#verificationResendFormToken}">${button}</form><script>{const form=document.getElementById("resend-form"),button=document.getElementById("resend-submit"),until=Date.now()+Number(button.dataset.wait||0)*1000;const tick=()=>{const left=Math.ceil((until-Date.now())/1000);if(left>0){button.textContent="Send a new code in "+left+" s";setTimeout(tick,500);}else{button.disabled=false;button.textContent="Send a new code";}};if(button.disabled)tick();form.addEventListener("submit",()=>{button.disabled=true;button.textContent="Requesting code...";});}</script>`;
   }
 
   async #submitCaptcha(request: IncomingMessage, response: ServerResponse): Promise<void> {
