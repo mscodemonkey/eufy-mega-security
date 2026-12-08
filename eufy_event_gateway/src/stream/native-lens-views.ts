@@ -28,6 +28,15 @@ export interface NvrLensCall {
   close(): Promise<void>;
 }
 
+/**
+ * What a multi-view asks of its NVR. `doorbell` puts the NVR's doorbells in
+ * their cells, each started alone first on the same call to wake it. Off, as
+ * by default, doorbells are left out.
+ */
+export interface NvrMultiViewOptions {
+  readonly doorbell?: boolean;
+}
+
 /** Manager-supplied decoder start for new viewers, fed only by this view's call. */
 export interface NativeLensCache {
   push(chunk: Buffer, hint: VideoCodec): void;

@@ -1030,7 +1030,29 @@ class EufyGatewayMultiViewCamera(EufyStationEntity, Camera):
         """Return a short-lived signed URL for the NVR's multi-view."""
         if not self.available:
             return None
+        return await self._async_multiview_url()
+
+    async def _async_multiview_url(self) -> str:
+        """Ask for the doorbell too while its switch is on and the gateway can wake one."""
+        if (self.coordinator.multiview_doorbell.get(self.serial, False)
+                and self.station.get("nvrMultiViewDoorbellSupported") is True):
+            return await self.coordinator.client.multiview_stream_url(self.serial, doorbell=True)
         return await self.coordinator.client.multiview_stream_url(self.serial)
+
+    async def _async_doorbell_changed(self) -> None:
+        """Open the next multi-view with the new doorbell choice.
+
+        Home Assistant fixes a stream's source when it creates the stream, so a
+        running one is stopped and dropped, and the next view starts afresh.
+        A recording refuses the change without dropping its stream.
+        """
+        stream = self.stream
+        if stream is None:
+            return
+        if "recorder" in stream.outputs():
+            raise HomeAssistantError("Wait for the recording to finish before changing the multi-view doorbell")
+        self.stream = None
+        await stream.stop()
 
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes:
         """Show the waiting picture: the grid has no retained still, and a still would need a call."""
@@ -1063,10 +1085,12 @@ class EufyGatewayMultiViewCamera(EufyStationEntity, Camera):
         raise HomeAssistantError("Speaker playback is unavailable for the multi-view")
 
     async def async_added_to_hass(self) -> None:
-        """Renew the stream credentials while a stream has a consumer."""
+        """Renew the stream credentials while a stream has a consumer, and follow the doorbell choice."""
         await super().async_added_to_hass()
         self.async_on_remove(async_track_time_interval(
             self.hass, self._async_refresh_stream_source, STREAM_SOURCE_REFRESH_INTERVAL))
+        self.coordinator.multiview_doorbell_changed[self.serial] = self._async_doorbell_changed
+        self.async_on_remove(lambda: self.coordinator.multiview_doorbell_changed.pop(self.serial, None))
 
     async def _async_refresh_stream_source(self, now: datetime) -> None:
         """Store a fresh URL for HA's next reconnect, without restarting a running view."""
@@ -1078,7 +1102,7 @@ class EufyGatewayMultiViewCamera(EufyStationEntity, Camera):
             return
         self._stream_source_refreshing = True
         try:
-            source = await self.coordinator.client.multiview_stream_url(self.serial)
+            source = await self._async_multiview_url()
             if self.hass is not None and self.stream is stream:
                 stream.source = source
         except GatewayClientError:

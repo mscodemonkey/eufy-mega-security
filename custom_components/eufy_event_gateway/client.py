@@ -511,22 +511,26 @@ class GatewayClient:
             raise GatewayClientError("Gateway returned an invalid shared lens path")
         return self._url(path)
 
-    async def multiview_stream_url(self, station: str) -> str:
+    async def multiview_stream_url(self, station: str, *, doorbell: bool = False) -> str:
         """Ask for one NVR's native multi-view, never falling back to another route.
 
         The multi-view is native video only. Every response must name the
-        requested NVR's multi-view route and the native profile.
+        requested NVR's multi-view route and the native profile. With
+        ``doorbell`` it must be the route that wakes and shows the NVR's
+        doorbell, and without it the route that leaves the doorbell out.
         """
-        payload = await self._json(f"/api/stations/{quote(station, safe='')}/stream-token", method="POST",
-                                   payload={"profile": "native", "audio": "off"})
-        if not isinstance(payload, dict) or payload.get("profile") != "native" or payload.get("view") != "multiview":
+        request = {"profile": "native", "audio": "off", **({"doorbell": "on"} if doorbell else {})}
+        payload = await self._json(f"/api/stations/{quote(station, safe='')}/stream-token", method="POST", payload=request)
+        if (not isinstance(payload, dict) or payload.get("profile") != "native" or payload.get("view") != "multiview"
+                or (payload.get("doorbell") == "on") is not doorbell):
             raise GatewayClientError("Gateway returned an invalid multi-view path")
         path = payload.get("path")
         if not isinstance(path, str) or "\\" in path:
             raise GatewayClientError("Gateway returned an invalid multi-view path")
         parts = urlsplit(path)
+        media = "live-multiview-doorbell-native.annexb" if doorbell else "live-multiview-native.annexb"
         if (parts.scheme or parts.netloc or parts.fragment
-                or parts.path != f"/api/stations/{quote(station, safe='')}/live-multiview-native.annexb"):
+                or parts.path != f"/api/stations/{quote(station, safe='')}/{media}"):
             raise GatewayClientError("Gateway returned an invalid multi-view path")
         return self._url(path)
 
