@@ -8,6 +8,9 @@ configuration:
   experimental_s340_smooth_live:
     name: Smooth S340 live view (experimental)
     description: Add six seconds of buffering for smoother SoloCam S340 live view through HomeBase 3. Keeps live audio. Off by default. Hardware behaviour needs confirmation.
+  experimental_fixed_h265_resolution:
+    name: Fixed 1080p output for H.265 live view (experimental)
+    description: Convert H.265 live video to a fixed 1920 by 1080 output to help players that drop when the camera changes resolution. Off by default.
   experimental_low_cpu_h265_conversion:
     name: Low-CPU H.265 live view conversion (experimental)
     description: For hosts whose converted H.265 live views fall behind. Converts every second picture, at most 720 lines high. A 1080p view becomes 1280x720 at half the picture rate; an NVR Both view becomes 640x720, so each lens is 640x360. Off by default. Confirmed only on a Home Assistant Green with an S350.
@@ -45,8 +48,11 @@ configuration:
     name: Experimental NVR mode watcher
     description: Keep a read-only connection for mode changes without opening live video. Limited to one T8N00 with a T8E00 camera. The initial mode stays unknown until it changes. Hardware support is unconfirmed. Off by default. Disable before manual NVR power or arming trials.
   experimental_nvr_region:
-    name: Experimental video service region
+    name: NVR video service region (experimental)
     description: Select auto, us, eu or ie. GB-style accounts may require ie even when auto selects eu. This is a service region, not the account country.
+  experimental_e30_locks:
+    name: Smart Lock E30 and C33 support (experimental)
+    description: Enable the supported US cloud lock trial for a standalone E30 or reported lock status for a standalone C33. Requires gateway API authentication. Off by default.
   experimental_model_controls:
     name: Experimental model controls
     description: Enable exact-model control trials in the diagnostics page. Requires manual observation and restoration. Hardware support is unconfirmed. Off by default.
@@ -63,10 +69,10 @@ configuration:
     name: Eufy password
     description: Password for the dedicated guest Eufy account.
   country:
-    name: Country
+    name: Eufy account country
     description: Two-letter country code for the Eufy account, such as AU.
   verification_code:
-    name: Verification code
-    description: Temporary email code requested by Eufy during first sign-in. Remove it after the app connects.
+    name: Eufy email verification code
+    description: Restart-based fallback for the temporary Eufy email code. Use the gateway Web UI when available. Remove the fallback code after the app connects.
 network:
   3218/tcp: Gateway API

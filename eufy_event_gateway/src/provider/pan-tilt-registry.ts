@@ -10,7 +10,9 @@ export interface PanTiltDevice {
   new(transport: PpcsControlTransport, channel: number): PanTiltController;
 }
 
-const PAN_TILT_DEVICES: readonly PanTiltDevice[] = [T8410];
+import { T8419 } from "../stream/t8419-pan-tilt.js";
+
+const PAN_TILT_DEVICES: readonly PanTiltDevice[] = [T8410, T8419];
 
 export function panTiltDevice(device: MegaInventoryDevice, route: PpcsStreamRoute | null): PanTiltDevice | null {
   return PAN_TILT_DEVICES.find(Device => Device.supports(device, route)) ?? null;

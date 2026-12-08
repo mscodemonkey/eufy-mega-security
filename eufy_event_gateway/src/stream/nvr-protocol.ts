@@ -10,7 +10,7 @@ import { decodePpcsAac } from "./ppcs-audio.js";
 /** Fixed diagnostic stages contain no vendor messages or private connection data. */
 export type NvrTrialStage = "admission" | "region_or_authorization_rejected" | "sign" | "join" | "call" | "busy"
   | "negotiation" | "offer_compact" | "channel" | "inventory" | "identity_field_missing" | "identity_unmatched"
-  | "start" | "wake" | "video" | "stop" | "cancelled" | "deadline" | "framing" | "timing" | "state";
+  | "start" | "wake" | "video" | "stop" | "cancelled" | "deadline" | "framing" | "timing" | "state" | "history";
 
 const nvrTrialReasons = [
   "call_timeout", "call_unexpected_action",

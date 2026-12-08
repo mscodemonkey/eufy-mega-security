@@ -580,14 +580,21 @@ export class MegaClient {
       createLogger("mega").warn("inventory_request_unavailable", "application_code=10003");
       throw new MegaInventoryUnavailableError("request");
     }
-    const value = result.code === -1 ? await this.#inventoryByHouse(lifetime, options.allowPartial === true) : this.#decodeResult(result);
+    const direct = result.code === -1 ? undefined : this.#decodeResult(result);
+
+    // Guest/shared-user accounts can get a successful (code=0) reply here with
+    // devices:null, groups:null -- the same "no directly-owned devices" shape the
+    // per-house fallback already treats as an empty page (see #inventoryByHouse's
+    // `add()`). Route it into that fallback instead of treating it as malformed.
+    const fallback = result.code === -1 || (isRecord(direct) && direct.devices === null && direct.groups === null);
+    const value = fallback ? await this.#inventoryByHouse(lifetime, options.allowPartial === true) : direct;
     if (!isRecord(value) || !Array.isArray(value.devices)) throw new Error("Mega returned an invalid device inventory");
     lifetime.throwIfAborted();
     const chargingDays = options.includeChargingDays === false ? new Map<string, unknown>()
       : await this.#legacyChargingDays(cancellation).catch(() => new Map<string, unknown>());
     lifetime.throwIfAborted();
     const projected = projectMegaInventory(value, chargingDays);
-    return result.code === -1 && options.allowPartial === true && isRecord(value) && value.complete === false
+    return fallback && options.allowPartial === true && value.complete === false
       ? { ...projected, complete: false } : projected;
   }
 

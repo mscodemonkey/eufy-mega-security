@@ -67,6 +67,33 @@ class GatewayClient:
         self.base_url = base_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
 
+    async def saved_event_history(self, serial: str) -> dict[str, Any]:
+        """Read the selected camera's current-day timestamps from its owner-bound HomeBase."""
+        try:
+            payload = await self._json(
+                f"/api/cameras/{quote(serial, safe='')}/saved-event-history", method="POST", timeout=70
+            )
+        except ValueError:
+            raise GatewayClientError("Gateway returned invalid saved event history") from None
+        events = payload.get("events")
+        if type(payload.get("truncated")) is not bool or not isinstance(events, list) or len(events) > 100:
+            raise GatewayClientError("Gateway returned invalid saved event history")
+        result = []
+        for event in events:
+            if not isinstance(event, dict):
+                raise GatewayClientError("Gateway returned invalid saved event history")
+            local_time = event.get("local_start_time")
+            utc_time = event.get("utc_start_time")
+            trigger = event.get("trigger_type")
+            if (not isinstance(local_time, str)
+                    or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}", local_time)
+                    or utc_time is not None and (not isinstance(utc_time, str)
+                        or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", utc_time))
+                    or trigger is not None and (type(trigger) is not int or not 0 <= trigger <= 65535)):
+                raise GatewayClientError("Gateway returned invalid saved event history")
+            result.append({"local_start_time": local_time, "utc_start_time": utc_time, "trigger_type": trigger})
+        return {"events": result, "truncated": payload["truncated"]}
+
     async def cloud_recordings(self, serial: str, start: int, end: int, offset: int) -> dict[str, Any]:
         """Read one local day's metadata, dropping vendor identities and media references."""
         if (type(serial) is not str or not serial or type(start) is not int

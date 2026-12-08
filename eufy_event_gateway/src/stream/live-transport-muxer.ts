@@ -4,6 +4,7 @@
  * manager owns the camera source and supplies audio without opening another
  * camera session. HTTP disconnects release both ownership boundaries.
  */
+import { FfmpegFailureClassifier } from "./ffmpeg-failure-classifier.js";
 import { LiveFramePacer, type LivePacingSummary } from "./live-frame-pacer.js";
 import { ClockedTransportWriter } from "./clocked-transport.js";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -51,6 +52,7 @@ export class LiveTransportMuxer {
   /** Manager-facing video sink whose destruction releases shared camera ownership. */
   readonly videoInput = new ViewerInput();
   #process: ChildProcess | null = null;
+  #processFailure = new FfmpegFailureClassifier();
   #video: Buffer[] = [];
   #audio: Buffer[] = [];
   #bufferedBytes = 0;
@@ -182,7 +184,10 @@ export class LiveTransportMuxer {
 
       // Diagnostic listeners cannot prevent media and camera ownership cleanup.
     }
-    if (reason) this.onFailure(reason);
+    const processReason = reason && ["process_exit", "video_input_error", "audio_input_error", "input_closed"].includes(reason)
+      ? this.#processFailure.category ?? reason : reason;
+    this.#processFailure.clear();
+    if (processReason) this.onFailure(processReason);
   }
 
   #acceptVideo(chunk: Buffer): void {
@@ -232,7 +237,9 @@ export class LiveTransportMuxer {
     this.#process = child;
     child.once("error", () => this.close("process_error"));
     child.once("exit", () => this.close("process_exit"));
-    child.stderr?.resume();
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (!this.#closed) this.#processFailure.accept(chunk);
+    });
     child.stdin?.once("error", () => this.close("video_input_error"));
     const audioInput = child.stdio[3] as Writable | null;
     audioInput?.once("error", () => this.close("audio_input_error"));
