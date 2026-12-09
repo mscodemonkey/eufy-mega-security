@@ -20,6 +20,9 @@ import { LiveStreamManager } from "../src/stream/live-stream-manager.js";
 // Keep filesystem polling independent of the synthetic retry clock.
 const pollTimeout = globalThis.setTimeout;
 
+// Capture the real read before fixtures replace the shared prototype method.
+const readUnattachedInventory = MegaClient.prototype.inventory;
+
 const unhandled: unknown[] = [];
 const networkMocks: { mock: { callCount(): number } }[] = [];
 const onUnhandled = (error: unknown): void => { unhandled.push(error); };
@@ -1582,7 +1585,7 @@ test("close during a new code request cannot restart a retired provider", async 
 test("local authentication loss degrades health during one coalesced recovery", async context => {
   const unattached = new MegaClient({ email: "fixture@example.invalid", password: "redacted", country: "AU", persistentDirectory: "/nonexistent/fixture" });
   let localError: unknown;
-  await assert.rejects(unattached.inventory(), error => { localError = error; return true; });
+  await assert.rejects(readUnattachedInventory.call(unattached), error => { localError = error; return true; });
   const f = discoveryFixture(context);
   const modes: (boolean | undefined)[] = [];
   let finish!: (result: { state: "authenticated" }) => void;
