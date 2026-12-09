@@ -23,7 +23,7 @@ export class FfmpegFailureClassifier {
     this.#seen = true;
     this.#late ||= this.#retiring;
     const patterns: readonly [RegExp, string][] = [
-      [/Bitstream filter not found|Unknown bitstream filter|Error parsing bitstream filter sequence/, "ffmpeg_bitstream_filter"],
+      [/Bitstream filter not found|Unknown bitstream filter|Error parsing bitstream filter sequence|Error initializing bitstream filter/, "ffmpeg_bitstream_filter"],
       [/Unrecognized option|Option not found|Error setting option/, "ffmpeg_option"],
       [/Invalid data found when processing input/, "ffmpeg_invalid_input"],
       [/Could not write header/, "ffmpeg_output_header"],
