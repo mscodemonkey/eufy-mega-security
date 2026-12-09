@@ -3,6 +3,7 @@
  * Tests own synthetic stderr only and never start a camera or subprocess.
  */
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import test from "node:test";
 import { FfmpegFailureClassifier } from "../src/stream/ffmpeg-failure-classifier.js";
 
@@ -34,5 +35,58 @@ for (const [message, category] of [
 test("unrecognized stderr remains unclassified", () => {
   const classifier = new FfmpegFailureClassifier();
   classifier.accept(Buffer.from("private-address secret-token".repeat(10000)));
+  assert.equal(classifier.category, undefined);
+});
+
+for (const timing of ["before", "after", "absent"] as const) {
+  test(`process retirement distinguishes ${timing} stderr without leaking text`, context => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    const source = new EventEmitter(), classifier = new FfmpegFailureClassifier(), codes: string[] = [];
+    if (timing === "before") classifier.accept(Buffer.from("private-url unknown message"));
+    classifier.retire(source, "audio_input_error", code => codes.push(code));
+    assert.deepEqual(codes, []);
+    if (timing === "after") classifier.accept(Buffer.from("private-url late unknown message"));
+    source.emit("close");
+    assert.deepEqual(codes, [`audio_input_error_stderr_${timing === "after" ? "late_unclassified" : timing === "before" ? "unclassified" : "absent"}`]);
+    assert.equal(source.listenerCount("close"), 0);
+    context.mock.timers.tick(300);
+    source.emit("close");
+    assert.equal(codes.length, 1);
+    classifier.accept(Buffer.from("Unrecognized option private-url"));
+    assert.equal(classifier.category, undefined);
+  });
+}
+
+test("a late recognized failure wins over the pipe error and retires at process close", () => {
+  const source = new EventEmitter(), classifier = new FfmpegFailureClassifier(), codes: string[] = [];
+  classifier.retire(source, "audio_input_error", code => codes.push(code));
+  classifier.accept(Buffer.from("Unrecognized option private-option"));
+  source.emit("close");
+  assert.deepEqual(codes, ["ffmpeg_option"]);
+  assert.equal(classifier.category, undefined);
+});
+
+test("a missing process-close event cannot retain diagnostics beyond the finite deadline", context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const source = new EventEmitter(), classifier = new FfmpegFailureClassifier(), codes: string[] = [];
+  classifier.retire(source, "video_input_error", code => codes.push(code));
+  classifier.accept(Buffer.from("secret late stderr"));
+  context.mock.timers.tick(249);
+  assert.deepEqual(codes, []);
+  context.mock.timers.tick(1);
+  assert.deepEqual(codes, ["video_input_error_stderr_late_unclassified"]);
+  assert.equal(source.listenerCount("close"), 0);
+});
+
+test("normal cleanup cancels the diagnostic drain and discards subsequent text", context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const source = new EventEmitter(), classifier = new FfmpegFailureClassifier(), codes: string[] = [];
+  classifier.retire(source, "process_exit", code => codes.push(code));
+  classifier.clear();
+  classifier.accept(Buffer.from("Unrecognized option secret-option"));
+  source.emit("close");
+  context.mock.timers.tick(300);
+  assert.deepEqual(codes, []);
+  assert.equal(source.listenerCount("close"), 0);
   assert.equal(classifier.category, undefined);
 });

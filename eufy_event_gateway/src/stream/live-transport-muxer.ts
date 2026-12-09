@@ -150,7 +150,11 @@ export class LiveTransportMuxer {
     if (this.#video.length) this.#start(true);
   }
 
-  /** Idempotently release process and camera ownership, optionally reporting an internal failure code. */
+  /**
+   * Idempotently release process and camera ownership immediately.
+   * Process failures report once after process-close diagnostics or a finite
+   * 250 ms drain, so that callback may run after this method returns.
+   */
   close(reason?: string): void {
     if (this.#closed) return;
     this.#closed = true;
@@ -163,6 +167,9 @@ export class LiveTransportMuxer {
     this.#audio = [];
     this.#bufferedBytes = 0;
     this.#clocked = undefined;
+    const processFailure = reason && ["process_exit", "video_input_error", "audio_input_error", "input_closed"].includes(reason);
+    const drainingFailure = Boolean(processFailure && this.#process);
+    if (drainingFailure) this.#processFailure.retire(this.#process!, reason!, this.onFailure);
     this.#process?.kill("SIGKILL");
     this.#process = null;
     this.videoInput.destroy();
@@ -184,10 +191,10 @@ export class LiveTransportMuxer {
 
       // Diagnostic listeners cannot prevent media and camera ownership cleanup.
     }
-    const processReason = reason && ["process_exit", "video_input_error", "audio_input_error", "input_closed"].includes(reason)
-      ? this.#processFailure.category ?? reason : reason;
-    this.#processFailure.clear();
-    if (processReason) this.onFailure(processReason);
+    if (!drainingFailure) {
+      this.#processFailure.clear();
+      if (reason) this.onFailure(reason);
+    }
   }
 
   #acceptVideo(chunk: Buffer): void {
@@ -238,7 +245,7 @@ export class LiveTransportMuxer {
     child.once("error", () => this.close("process_error"));
     child.once("exit", () => this.close("process_exit"));
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (!this.#closed) this.#processFailure.accept(chunk);
+      this.#processFailure.accept(chunk);
     });
     child.stdin?.once("error", () => this.close("video_input_error"));
     const audioInput = child.stdio[3] as Writable | null;
