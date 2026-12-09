@@ -1,19 +1,27 @@
 /**
  * Reduces live FFmpeg stderr to fixed failure categories for the viewer boundary.
- * Each muxer owns one classifier. Raw text stays in a small transient window and
+ * Each muxer owns one classifier and its short process-close drain. Raw text stays in a small transient window and
  * is never returned to loggers or callers, including when no category matches.
  */
 
-/** Owns one process's bounded stderr window until its viewer retires. */
+/** Owns bounded process diagnostics through a finite drain after immediate viewer cleanup. */
 export class FfmpegFailureClassifier {
   #window = "";
   #category: string | undefined;
+  #seen = false;
+  #late = false;
+  #retiring = false;
+  #retired = false;
+  #cleanup: (() => void) | undefined;
 
   /** Fixed diagnostic code, or undefined when stderr cannot qualify a cause. */
   get category(): string | undefined { return this.#category; }
 
   /** Consume arbitrary chunk boundaries without exposing or retaining full stderr. */
   accept(chunk: Buffer): void {
+    if (this.#retired || chunk.length === 0) return;
+    this.#seen = true;
+    this.#late ||= this.#retiring;
     const patterns: readonly [RegExp, string][] = [
       [/Bitstream filter not found|Unknown bitstream filter|Error parsing bitstream filter sequence/, "ffmpeg_bitstream_filter"],
       [/Unrecognized option|Option not found|Error setting option/, "ffmpeg_option"],
@@ -27,6 +35,41 @@ export class FfmpegFailureClassifier {
     }
   }
 
-  /** Discard transient process text and classification after viewer cleanup. */
-  clear(): void { this.#window = ""; this.#category = undefined; }
+  /**
+   * Drain already-written stderr until process close or a 250 ms timer fires.
+   * The caller must release viewer and camera ownership immediately. This owns
+   * only diagnostic text and a listener, never a media or process lifetime.
+   *
+   * @param reason Fixed internal pipe or exit code, never subprocess text.
+   */
+  retire(source: NodeJS.EventEmitter, reason: string, report: (code: string) => void): void {
+    if (this.#retiring || this.#retired) return;
+    this.#retiring = true;
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      const code = this.#category ?? `${reason}_stderr_${this.#late ? "late_unclassified" : this.#seen ? "unclassified" : "absent"}`;
+      this.clear();
+      report(code);
+    };
+    const timer = setTimeout(finish, 250);
+    timer.unref();
+    this.#cleanup = () => {
+      clearTimeout(timer);
+      source.removeListener("close", finish);
+    };
+    source.once("close", finish);
+  }
+
+  /** Cancel observation and discard all transient text, including after a normal disconnect. */
+  clear(): void {
+    this.#cleanup?.();
+    this.#cleanup = undefined;
+    this.#window = "";
+    this.#category = undefined;
+    this.#seen = false;
+    this.#late = false;
+    this.#retired = true;
+  }
 }

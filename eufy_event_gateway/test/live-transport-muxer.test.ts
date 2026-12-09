@@ -349,3 +349,30 @@ test("disconnect during the first clocked write cannot rearm output or write mor
   assert.equal(writes, 1);
   assert.deepEqual(failures, []);
 });
+
+test("process failure releases viewer ownership before its finite stderr drain reports", { timeout: 5000 }, async () => {
+  const response = new Response(), failures: string[] = [];
+  response.resume();
+  let closed = 0;
+  const muxer = new LiveTransportMuxer(response as unknown as ServerResponse, () => closed++, 20, reason => {
+    assert.equal(closed, 1);
+    assert.equal(muxer.videoInput.destroyed, true);
+    assert.equal(response.writableEnded, true);
+    failures.push(reason);
+  });
+  try {
+    muxer.acceptAudio(media(true));
+    muxer.videoInput.write(media(false));
+    muxer.close("audio_input_error");
+    assert.equal(closed, 1);
+    assert.equal(muxer.videoInput.destroyed, true);
+    assert.equal(response.writableEnded, true);
+    assert.deepEqual(failures, []);
+    await delay(350);
+    assert.equal(failures.length, 1);
+    assert.match(failures[0]!, /^(audio_input_error_stderr_(absent|unclassified|late_unclassified)|ffmpeg_[a-z_]+)$/);
+    muxer.close("audio_input_error");
+    await delay(10);
+    assert.equal(failures.length, 1);
+  } finally { muxer.close(); }
+});
