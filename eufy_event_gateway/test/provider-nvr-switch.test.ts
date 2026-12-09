@@ -377,7 +377,10 @@ for (const parent of ["T9000", "T8N00"] as const) {
 }
 
 test("another HA response or recorder keeps its call when one worker becomes quiet", async context => {
-  const value = await fixture(context);
+
+  // Inspect viewer ownership before idle cleanup can retire the synthetic source.
+  // The separate cleanup cases cover the stop-grace deadline.
+  const value = await fixture(context, "T8N00", 10_000);
   try {
     const first = await open(value, a, "hls1_synthetic-first-instance");
     const second = await open(value, a, "hls1_synthetic-second-instance");
