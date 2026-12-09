@@ -26,12 +26,7 @@ test("split FFmpeg errors yield a fixed category without returning private text"
 
 for (const [message, category] of [
   ["Unrecognized option 'private-option'", "ffmpeg_option"],
-  ["Error initializing bitstream filter: setts", "ffmpeg_bitstream_filter"],
-  ["Could not find codec parameters for stream 0", "ffmpeg_codec_parameters"],
-  ["[setts @ private-address] unrecognized private message", "ffmpeg_component_setts"],
-  ["[aac @ private-address] unrecognized private message", "ffmpeg_component_aac"],
-  ["[aist#1:0/aac @ private-address] unrecognized private message", "ffmpeg_component_aac"],
-  ["[h264 @ private-address] unrecognized private message", "ffmpeg_component_h264"],
+  ["Option thread_queue_size (set the maximum number of queued packets per stream on the muxer) cannot be applied to input url pipe:0", "ffmpeg_option"],
   ["Invalid data found when processing input", "ffmpeg_invalid_input"],
   ["Could not write header for output file", "ffmpeg_output_header"],
   ["Application provided non monotonically increasing dts", "ffmpeg_timestamp"],

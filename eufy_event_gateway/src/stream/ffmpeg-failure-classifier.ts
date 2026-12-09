@@ -19,10 +19,7 @@ export class FfmpegFailureClassifier {
   #retired = false;
   #cleanup: (() => void) | undefined;
 
-  /**
-   * Fixed error category or emitting component, never raw text.
-   * Component categories locate stderr without asserting its underlying cause.
-   */
+  /** Fixed diagnostic code, or undefined when stderr has no recognised signature. */
   get category(): string | undefined { return this.#category; }
 
   /** Consume arbitrary chunk boundaries without exposing or retaining full stderr. */
@@ -31,17 +28,11 @@ export class FfmpegFailureClassifier {
     this.#seen = true;
     this.#late ||= this.#retiring;
     const patterns: readonly [RegExp, string][] = [
-      [/Bitstream filter not found|Unknown bitstream filter|Error parsing bitstream filter sequence|Error initializing bitstream filter/, "ffmpeg_bitstream_filter"],
-      [/Unrecognized option|Option not found|Error setting option/, "ffmpeg_option"],
+      [/Bitstream filter not found|Unknown bitstream filter|Error parsing bitstream filter sequence/, "ffmpeg_bitstream_filter"],
+      [/Unrecognized option|Option not found|Error setting option|Option [^\r\n]{1,256} cannot be applied/, "ffmpeg_option"],
       [/Invalid data found when processing input/, "ffmpeg_invalid_input"],
       [/Could not write header/, "ffmpeg_output_header"],
       [/non monotonically increasing dts|non-monotonous DTS/i, "ffmpeg_timestamp"],
-      [/Could not find codec parameters|dimensions not set|sample rate not set/, "ffmpeg_codec_parameters"],
-
-      // Error-level component tags locate otherwise unknown messages without exposing them.
-      [/\[setts @/, "ffmpeg_component_setts"],
-      [/\[(?:aac|aist#[0-9]+:[0-9]+\/aac|in#[0-9]+\/aac) @/, "ffmpeg_component_aac"],
-      [/\[(?:h264|vist#[0-9]+:[0-9]+\/h264|in#[0-9]+\/h264) @/, "ffmpeg_component_h264"],
     ];
     for (let offset = 0; offset < chunk.length; offset += 512) {
       this.#window = (this.#window + chunk.subarray(offset, offset + 512).toString("utf8")).slice(-1024);

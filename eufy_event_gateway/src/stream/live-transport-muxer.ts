@@ -225,9 +225,11 @@ export class LiveTransportMuxer {
 
     // Copying raw H.264 requires actual input timestamps for FFmpeg to schedule
     // successive AAC packets. Frame rate alone leaves its scheduler without a video clock.
+    // Some FFmpeg builds accept thread_queue_size only for output. The gateway's
+    // own input byte bound remains in force without that version-dependent option.
     const args = ["-hide_banner", "-loglevel", "error", "-fflags", "+genpts", "-probesize", "32",
-      "-analyzeduration", "0", "-thread_queue_size", "512", "-use_wallclock_as_timestamps", "1", "-r", "15", "-f", "h264", "-i", "pipe:0"];
-    if (withAudio) args.push("-probesize", "32", "-analyzeduration", "0", "-thread_queue_size", "512", "-f", "aac", "-i", "pipe:3");
+      "-analyzeduration", "0", "-use_wallclock_as_timestamps", "1", "-r", "15", "-f", "h264", "-i", "pipe:0"];
+    if (withAudio) args.push("-probesize", "32", "-analyzeduration", "0", "-f", "aac", "-i", "pipe:3");
     args.push("-map", "0:v:0");
     if (withAudio) args.push("-map", "1:a:0");
 
