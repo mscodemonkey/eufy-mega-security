@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.290
+
+- Fix compatible live streams failing at startup when the installed FFmpeg rejects an input queue option.
+- Keep failed FFmpeg processes observable for a short, finite cleanup window, with optional encrypted failure details in existing raw history.
+- Recover locally expired Eufy sign-in through the existing single recovery path and show disconnected health while recovery runs.
+- Refresh an idle NVR multi-view stream before reopening after its signed URL expires. Active viewers, recordings and preloads keep their current source.
+- The reproduced T8171 compatible-stream startup failure passed candidate first-open and reopen checks. Long-running sign-in recovery and physical NVR reopening still need ordinary-use confirmation.
+
 ## 0.1.289
 
 - Let the sign-in code page request a replacement email verification code.
