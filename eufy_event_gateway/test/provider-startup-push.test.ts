@@ -1577,3 +1577,42 @@ test("close during a new code request cannot restart a retired provider", async 
     assert.equal(f.connections.some(({ state }) => state === "connected"), false);
   } finally { await f.provider.close(); f.state.close(); }
 });
+
+
+test("local authentication loss degrades health during one coalesced recovery", async context => {
+  const unattached = new MegaClient({ email: "fixture@example.invalid", password: "redacted", country: "AU", persistentDirectory: "/nonexistent/fixture" });
+  let localError: unknown;
+  await assert.rejects(unattached.inventory(), error => { localError = error; return true; });
+  const f = discoveryFixture(context);
+  const modes: (boolean | undefined)[] = [];
+  let finish!: (result: { state: "authenticated" }) => void;
+  const recovery = new Promise<{ state: "authenticated" }>(resolve => { finish = resolve; });
+  context.mock.method(MegaClient.prototype, "connect", async (_code?: string, _answer?: string, force?: boolean) => {
+    modes.push(force);
+    return modes.length === 2 ? recovery : { state: "authenticated" as const };
+  });
+  let reads = 0;
+  const inventory = context.mock.method(MegaClient.prototype, "inventory", async () => {
+    if ([2, 3].includes(++reads)) throw localError;
+    return { devices: [] };
+  });
+  try {
+    await f.provider.start(f.events);
+    const oldPoll = latestInventoryPoll(f);
+    oldPoll(); await settleDiscovery();
+    assert.deepEqual(modes, [undefined, true]);
+    assert.equal(f.connections.at(-1)?.state, "disconnected");
+    oldPoll(); await settleDiscovery();
+    assert.equal(inventory.mock.callCount(), 3);
+    finish({ state: "authenticated" });
+    await settleDiscovery();
+    assert.equal(f.connections.at(-1)?.state, "connected");
+    oldPoll(); await settleDiscovery();
+    assert.equal(inventory.mock.callCount(), 4);
+    assert.deepEqual(modes, [undefined, true]);
+  } finally {
+    finish({ state: "authenticated" });
+    await f.provider.close();
+    f.state.close();
+  }
+});
