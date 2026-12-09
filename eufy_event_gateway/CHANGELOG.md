@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.289
+
+- Let the sign-in code page request a replacement email verification code.
+- Add opt-in doorbell participation in NVR multi-view.
+- Add NVR layout cameras with an explicit cell map.
+
 ## 0.1.288
 
 - Clarify labels in the Home Assistant app options.
