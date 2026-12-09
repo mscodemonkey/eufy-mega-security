@@ -1064,6 +1064,32 @@ class EufyGatewayMultiViewCamera(EufyStationEntity, Camera):
             return await self.coordinator.client.multiview_stream_url(self.serial, doorbell=True)
         return await self.coordinator.client.multiview_stream_url(self.serial)
 
+    async def async_create_stream(self) -> Stream | None:
+        """Give a view that comes back to an unwatched stream a fresh URL before it starts.
+
+        Home Assistant keeps the stream after the last viewer leaves and later
+        starts it again with the URL it stored, which the gateway refuses once
+        its token has expired. The timer renews only a watched stream, so a
+        view that returns to one with no output, or whose worker is down, asks
+        for a fresh URL here. A recording or preload keeps its source.
+        """
+        cached = self.stream
+        stream = await super().async_create_stream()
+        if (stream is None or stream is not cached or self._stream_source_refreshing
+                or stream.dynamic_stream_settings.preload_stream or "recorder" in stream.outputs()
+                or stream.outputs() and stream.available):
+            return stream
+        self._stream_source_refreshing = True
+        try:
+            source = await asyncio.wait_for(self._async_multiview_url(), timeout=STREAM_URL_RENEWAL_TIMEOUT)
+            if self.hass is not None and self.stream is stream:
+                stream.source = source
+        except (GatewayClientError, asyncio.TimeoutError):
+            _LOGGER.debug("Multi-view URL renewal failed, keeping the previous URL")
+        finally:
+            self._stream_source_refreshing = False
+        return stream
+
     async def _async_doorbell_changed(self) -> None:
         """Open the next multi-view with the new doorbell choice.
 
