@@ -6364,7 +6364,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       return;
     }
     const replacement = ++this.#startupGeneration;
-    try { await this.#completeStartup(events, replacement); }
+    try {
+      events.connection("disconnected", "Restoring Eufy sign-in.");
+      await this.#completeStartup(events, replacement);
+    }
     catch (recoveryError) {
       if (replacement !== this.#startupGeneration) return;
       logger.warn("inventory_session_recovery_failed", `Mega sign-in recovery failed: ${safeError(recoveryError)}`);

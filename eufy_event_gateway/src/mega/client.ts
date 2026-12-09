@@ -169,6 +169,15 @@ class MegaHttpAuthenticationRejection extends Error {
   }
 }
 
+/**
+ * Marks a local session that cannot authorize an authenticated read.
+ * MegaClient creates this without changing saved credentials. The provider
+ * owns its one-shot recovery and any resulting user verification challenge.
+ */
+class MegaLocalAuthenticationRequired extends Error {
+  constructor() { super("Mega authentication is required"); }
+}
+
 /** Recognize token-specific clauses, excluding a different header or permission refusal. */
 function rejectedAuthToken(code: number | null, message: unknown): boolean {
   if (code === 26084 || code === 26884) return true;
@@ -823,10 +832,11 @@ export class MegaClient {
   }
 
   /**
-   * Identify rejected sessions for the caller's one-shot inventory recovery.
+   * Identify rejected or locally unauthenticated sessions for one-shot inventory recovery.
    * The normal login path retains CAPTCHA and verification challenges.
    */
   isSessionInvalidError(error: unknown): boolean {
+    if (error instanceof MegaLocalAuthenticationRequired) return true;
     if (error instanceof MegaHttpAuthenticationRejection) return error.sessionRejected;
     return error instanceof Error && (error.message === "Mega request failed (HTTP 401)" || [...AUTH_SESSION_INVALID_CODES].some((code) => error.message.includes(`Mega request failed (${code}:`)) ||
       /Mega request failed \(401:.*token not exist/i.test(error.message));
@@ -1588,7 +1598,7 @@ export class MegaClient {
   }
 
   #requireAuthentication(): void {
-    if (!this.isAuthenticated) throw new Error("Mega authentication is required");
+    if (!this.isAuthenticated) throw new MegaLocalAuthenticationRequired();
   }
 }
 

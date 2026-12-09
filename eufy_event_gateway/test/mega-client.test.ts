@@ -778,3 +778,30 @@ test("forced sign-in preserves the installed device identity and retires old tok
     assert.doesNotMatch(await readFile(path, "utf8"), /old-token/);
   } finally { client.cancelPendingRequests(); await rm(directory, { recursive: true, force: true }); }
 });
+
+
+test("local token expiry uses the client's recovery marker without a network request", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "mega-local-expiry-"));
+  let now = 1_700_000_000_000;
+  try {
+    await writeFile(join(directory, "mega-session.json"), JSON.stringify({
+      version: 2, country: "au", openUdid: "device",
+      credentialVerifier: credentialVerifier("device", "fixture@example.invalid", "redacted"),
+      authToken: "synthetic-token", tokenExpiresAt: now / 1_000 + 120, userId: "synthetic-user",
+      megaDomain: "mega-us-pr.eufy.com", domains: {}, identities: {},
+    }));
+    const client = new MegaClient({ email: "fixture@example.invalid", password: "redacted", country: "AU",
+      persistentDirectory: directory, now: () => now });
+    assert.equal((await client.connect()).state, "authenticated");
+    now += 61_000;
+    assert.equal(client.isAuthenticated, false);
+    await assert.rejects(client.inventory(), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "Mega authentication is required");
+      assert.equal(client.isSessionInvalidError(error), true);
+      return true;
+    });
+    assert.equal(client.isSessionInvalidError(new Error("Mega authentication is required")), false);
+    assert.equal(JSON.parse(await readFile(join(directory, "mega-session.json"), "utf8")).authToken, "synthetic-token");
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
