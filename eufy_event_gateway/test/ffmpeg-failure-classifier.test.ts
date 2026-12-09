@@ -1,9 +1,14 @@
 /**
  * Checks fixed FFmpeg diagnostic categories and chunk-boundary privacy handling.
- * Tests own synthetic stderr only and never start a camera or subprocess.
+ * Tests own synthetic stderr and temporary encrypted journals. No camera or
+ * subprocess is started, and the test runner removes its private fixtures.
  */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { RawHistory, decodeRawSegment, setRawHistory } from "../src/diagnostics/raw-history.js";
 import test from "node:test";
 import { FfmpegFailureClassifier } from "../src/stream/ffmpeg-failure-classifier.js";
 
@@ -21,6 +26,7 @@ test("split FFmpeg errors yield a fixed category without returning private text"
 
 for (const [message, category] of [
   ["Unrecognized option 'private-option'", "ffmpeg_option"],
+  ["Option thread_queue_size (set the maximum number of queued packets per stream on the muxer) cannot be applied to input url pipe:0", "ffmpeg_option"],
   ["Invalid data found when processing input", "ffmpeg_invalid_input"],
   ["Could not write header for output file", "ffmpeg_output_header"],
   ["Application provided non monotonically increasing dts", "ffmpeg_timestamp"],
@@ -89,4 +95,39 @@ test("normal cleanup cancels the diagnostic drain and discards subsequent text",
   assert.deepEqual(codes, []);
   assert.equal(source.listenerCount("close"), 0);
   assert.equal(classifier.category, undefined);
+});
+
+
+test("failure windows persist only in opt-in encrypted history and remain bounded", async context => {
+  const directory = await mkdtemp(join(tmpdir(), "ffmpeg-private-history-"));
+  const history = new RawHistory({ directory, reserveBytes: 1 });
+  await history.initialize();
+  context.after(async () => { setRawHistory(undefined); await history.close(); await rm(directory, { recursive: true, force: true }); });
+  setRawHistory(undefined);
+  const disabled = new FfmpegFailureClassifier(), first = new EventEmitter();
+  disabled.accept(Buffer.from("private-disabled-window"));
+  disabled.retire(first, "audio_input_error", () => undefined);
+  first.emit("close");
+  await history.flush();
+  assert.equal((await readdir(directory)).filter(name => name.endsWith(".raw")).length, 0);
+  setRawHistory(history);
+  const enabled = new FfmpegFailureClassifier(), second = new EventEmitter(), codes: string[] = [];
+  enabled.accept(Buffer.from("🙂".repeat(10_000) + "private-tail-sentinel"));
+  enabled.retire(second, "audio_input_error", code => codes.push(code));
+  second.emit("close");
+  await history.flush();
+  const file = (await readdir(directory)).find(name => name.endsWith(".raw"))!;
+  const encrypted = await readFile(join(directory, file));
+  assert.equal(encrypted.includes(Buffer.from("private-tail-sentinel")), false);
+  const decoded = decodeRawSegment(encrypted, await readFile(join(directory, "key")));
+  assert.equal(decoded.incompleteTail, false);
+  assert.equal(decoded.records.length, 1);
+  const record = decoded.records[0] as { boundary: string; metadata: { reason: string }; bytes: string };
+  assert.equal(record.boundary, "ffmpeg_failure");
+  const window = Buffer.from(record.bytes, "base64");
+  assert.equal(window.length, 1024);
+  assert.equal(window.toString().endsWith("private-tail-sentinel"), true);
+  assert.deepEqual(codes, ["audio_input_error_stderr_unclassified"]);
+  assert.equal(record.metadata.reason, codes[0]);
+  assert.equal(enabled.category, undefined);
 });

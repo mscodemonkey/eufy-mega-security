@@ -1,11 +1,16 @@
 /**
  * Reduces live FFmpeg stderr to fixed failure categories for the viewer boundary.
  * Each muxer owns one classifier and its short process-close drain. Raw text stays in a small transient window and
- * is never returned to loggers or callers, including when no category matches.
+ * is never returned to ordinary loggers or callers. The existing opt-in encrypted
+ * journal may retain that bounded window for private offline investigation.
  */
+
+import { randomUUID } from "node:crypto";
+import { recordRaw, rawHistoryEnabled } from "../diagnostics/raw-history.js";
 
 /** Owns bounded process diagnostics through a finite drain after immediate viewer cleanup. */
 export class FfmpegFailureClassifier {
+  readonly #connection = randomUUID();
   #window = "";
   #category: string | undefined;
   #seen = false;
@@ -14,7 +19,7 @@ export class FfmpegFailureClassifier {
   #retired = false;
   #cleanup: (() => void) | undefined;
 
-  /** Fixed diagnostic code, or undefined when stderr cannot qualify a cause. */
+  /** Fixed diagnostic code, or undefined when stderr has no recognised signature. */
   get category(): string | undefined { return this.#category; }
 
   /** Consume arbitrary chunk boundaries without exposing or retaining full stderr. */
@@ -24,7 +29,7 @@ export class FfmpegFailureClassifier {
     this.#late ||= this.#retiring;
     const patterns: readonly [RegExp, string][] = [
       [/Bitstream filter not found|Unknown bitstream filter|Error parsing bitstream filter sequence/, "ffmpeg_bitstream_filter"],
-      [/Unrecognized option|Option not found|Error setting option/, "ffmpeg_option"],
+      [/Unrecognized option|Option not found|Error setting option|Option [^\r\n]{1,256} cannot be applied/, "ffmpeg_option"],
       [/Invalid data found when processing input/, "ffmpeg_invalid_input"],
       [/Could not write header/, "ffmpeg_output_header"],
       [/non monotonically increasing dts|non-monotonous DTS/i, "ffmpeg_timestamp"],
@@ -39,6 +44,8 @@ export class FfmpegFailureClassifier {
    * Drain already-written stderr until process close or a 250 ms timer fires.
    * The caller must release viewer and camera ownership immediately. This owns
    * only diagnostic text and a listener, never a media or process lifetime.
+   * Existing private-history opt-in may persist a 1024-byte UTF-8 tail, with
+   * encryption, access and retention owned by the journal.
    *
    * @param reason Fixed internal pipe or exit code, never subprocess text.
    */
@@ -50,6 +57,13 @@ export class FfmpegFailureClassifier {
       if (done) return;
       done = true;
       const code = this.#category ?? `${reason}_stderr_${this.#late ? "late_unclassified" : this.#seen ? "unclassified" : "absent"}`;
+      try {
+        if (rawHistoryEnabled()) recordRaw({ boundary: "ffmpeg_failure", connection: this.#connection,
+          direction: "state", metadata: { profile: "live-muxer-stderr-v1", reason: code } }, Buffer.from(this.#window).subarray(-1024));
+      } catch {
+
+        // Private recording cannot prevent cleanup or the content-free failure report.
+      }
       this.clear();
       report(code);
     };
