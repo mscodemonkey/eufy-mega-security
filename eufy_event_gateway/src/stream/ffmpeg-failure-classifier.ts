@@ -14,7 +14,10 @@ export class FfmpegFailureClassifier {
   #retired = false;
   #cleanup: (() => void) | undefined;
 
-  /** Fixed diagnostic code, or undefined when stderr cannot qualify a cause. */
+  /**
+   * Fixed error category or emitting component, never raw text.
+   * Component categories locate stderr without asserting its underlying cause.
+   */
   get category(): string | undefined { return this.#category; }
 
   /** Consume arbitrary chunk boundaries without exposing or retaining full stderr. */
@@ -28,6 +31,12 @@ export class FfmpegFailureClassifier {
       [/Invalid data found when processing input/, "ffmpeg_invalid_input"],
       [/Could not write header/, "ffmpeg_output_header"],
       [/non monotonically increasing dts|non-monotonous DTS/i, "ffmpeg_timestamp"],
+      [/Could not find codec parameters|dimensions not set|sample rate not set/, "ffmpeg_codec_parameters"],
+
+      // Error-level component tags locate otherwise unknown messages without exposing them.
+      [/\[setts @/, "ffmpeg_component_setts"],
+      [/\[(?:aac|aist#[0-9]+:[0-9]+\/aac|in#[0-9]+\/aac) @/, "ffmpeg_component_aac"],
+      [/\[(?:h264|vist#[0-9]+:[0-9]+\/h264|in#[0-9]+\/h264) @/, "ffmpeg_component_h264"],
     ];
     for (let offset = 0; offset < chunk.length; offset += 512) {
       this.#window = (this.#window + chunk.subarray(offset, offset + 512).toString("utf8")).slice(-1024);
