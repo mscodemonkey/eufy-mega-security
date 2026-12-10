@@ -89,6 +89,7 @@ import { GeneralRtcPreparationError, VerificationCodeCooldownError, type General
 import { GeneralRtcPreparation } from "./general-rtc-preparation.js";
 import { T8417ReadShapeTracker } from "./t8417-read-shape.js";
 import { PushEventDeduplicator } from "./push-event-deduplicator.js";
+import { isE50, isE50PersonPush } from "./e50-profile.js";
 import { isT8442Camera } from "./t8442-profile.js";
 import { S340_LIVE_QUALITY_MODES } from "./s340-live-quality.js";
 import { isT8171SessionQualityRoute, T8171_SESSION_QUALITY_MODES } from "./t8171-session-quality.js";
@@ -6196,6 +6197,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     for (const device of devices) {
       const normalNvr = this.#normalNvrIdentity(device);
       if (normalNvr) events.camera(normalNvr);
+      else if (isE50(device)) events.camera(this.#e50Identity(device));
       else if (isSupportedMegaCamera(device)) {
         const eventProfile = resolveCameraEventProfile(device, ppcsStreamRoute(device, this.#devices)?.homeBaseAttached);
         eventProfiles.set(device.serial, eventProfile);
@@ -6541,6 +6543,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     for (const device of devices) {
       const normalNvr = this.#normalNvrIdentity(device);
       if (normalNvr) events.camera(normalNvr);
+      else if (isE50(device)) events.camera(this.#e50Identity(device));
       else if (isSupportedMegaCamera(device)) {
         const eventProfile = resolveCameraEventProfile(device, ppcsStreamRoute(device, this.#devices)?.homeBaseAttached);
         eventProfiles.set(device.serial, eventProfile);
@@ -6805,6 +6808,23 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return this.config.experimentalModelControls === true && this.config.apiAuthenticationConfigured === true
       && this.#client.authenticatedBinding() !== null && this.#homeBaseRecordingTrialAccount(device, route?.peer)
       && isPpcsRouteReady(device, this.#devices, new Set(this.#dskKeys.keys()));
+  }
+
+  /** Publish cloud inventory and the observed alert without opening camera media or control paths. */
+  #e50Identity(device: MegaInventoryDevice): CameraIdentity {
+    return {
+      serial: device.serial,
+      deviceType: device.deviceType,
+      model: device.model,
+      name: device.name,
+      stationSerial: device.parentSerial,
+      firmware: device.firmware,
+      battery: batteryState(device),
+      supportedDetections: ["person"],
+      streamSupported: false,
+      startupSnapshotSupported: false,
+      doorbellSupported: false,
+    };
   }
 
   #cameraIdentity(device: MegaInventoryDevice, eventProfile?: ReturnType<typeof resolveCameraEventProfile>): CameraIdentity {
@@ -7756,7 +7776,12 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       this.#stations.set(station.serial, updated);
       events.station(this.#publishedStation(updated));
     }
-    const personName = personNameFromPush(event);
+    const device = this.#devices.get(event.cameraSerial);
+    const e50 = device !== undefined && isE50(device);
+    const e50PersonAccepted = e50 && isE50PersonPush(event)
+      && event.stationSerial === (device.parentSerial || device.serial)
+      && stationIdentity?.category === "eufy_security";
+    const personName = e50 ? null : personNameFromPush(event);
     events.pushDiagnostic({
       receivedAt: new Date().toISOString(),
       cameraSerial: event.cameraSerial,
@@ -7776,13 +7801,19 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       "push_received",
       safePushLogSummary(
         event,
-        this.#devices.get(event.cameraSerial) ?? null,
+        device ?? null,
         stationIdentity !== undefined && !stationIdentity.parentSerial,
         station !== undefined,
+        e50PersonAccepted,
       ) + ` visit_ref=${this.#visitLogReference(event)}`,
     );
     if (this.#locks?.acceptPushHint(event)) return;
-    const device = this.#devices.get(event.cameraSerial);
+    if (e50) {
+      if (e50PersonAccepted && this.#pushDeduplicator.observe(
+        event.cameraSerial, event.eventId, event.eventType, false,
+      ).handleState) events.person(event.cameraSerial, true, null);
+      return;
+    }
     if (device && isT8442Camera(device) && event.stationSerial !== (device.parentSerial || device.serial)) return;
     if (!device) return;
     const doorbellPush = doorbellPushKind(event, device);
@@ -8864,7 +8895,7 @@ export function inventoryDiagnostics(devices: readonly MegaInventoryDevice[]): I
     ...(device.s340LiveModeEvidence ? { decisionViewMode: device.s340LiveModeEvidence } : {}),
     sources: ["mega"],
     upstreamIsCamera: false,
-    acceptedAsCamera: isSupportedMegaCamera(device),
+    acceptedAsCamera: isE50(device) || isSupportedMegaCamera(device),
     megaDeviceType: device.deviceType,
     category: device.category!,
     cameraSwitch1035: device.reads.cameraSwitch1035 ?? "missing",
@@ -8897,7 +8928,7 @@ export function inventoryLogSummaries(
       category: device.category!,
       hasParent: device.parentSerial.length > 0,
       hasChannel: device.channel !== null,
-      acceptedAsCamera: isSupportedMegaCamera(device),
+      acceptedAsCamera: isE50(device) || isSupportedMegaCamera(device),
       stationPresent: station !== undefined,
       stationPpcsReady: Boolean(station?.p2pDid && station.p2pConnection),
       stationDskReady: Boolean(station && dskStationSerials.has(station.serial)),
@@ -9052,6 +9083,7 @@ export function ppcsStreamLogSummary(
  *
  * @param stationPresent Whether the station serial matched any Mega inventory row.
  * @param stationManaged Whether the station has a supported local control entity.
+ * @param e50PersonAccepted Whether the exact E50 alert matched its current station.
  */
 export function safePushLogSummary(
   event: Pick<MegaPushEvent, "eventType" | "messageType" | "notificationStyle" | "pictureUrl" | "alarmType">
@@ -9059,9 +9091,11 @@ export function safePushLogSummary(
   device: Pick<MegaInventoryDevice, "model" | "category" | "deviceType"> | null,
   stationPresent: boolean,
   stationManaged: boolean,
+  e50PersonAccepted = false,
 ): string {
   const deviceKnown = device !== null;
-  const cameraAccepted = device !== null && isSupportedMegaCamera(device);
+  const e50 = device !== null && isE50(device);
+  const cameraAccepted = e50 || (device !== null && isSupportedMegaCamera(device));
   let handling = "unhandled";
   if (stationManaged && event.eventType === 9) handling = "station_guard";
   else if (stationManaged && event.eventType === 10 && event.alarmType !== null) handling = "station_alarm";
@@ -9086,6 +9120,7 @@ export function safePushLogSummary(
     else if (doorbellPush === "detection") handling = "doorbell_detection";
   }
   else if (device && isE21(device)) handling = careMonitorPushKind(device, event.messageType, event.eventType) ?? "unhandled";
+  else if (e50) handling = e50PersonAccepted ? "person" : "unhandled";
   else if (cameraAccepted && isCameraDetection(event.eventType)) {
     handling = cameraDetectionKind(event.eventType) ?? "unhandled";
   }

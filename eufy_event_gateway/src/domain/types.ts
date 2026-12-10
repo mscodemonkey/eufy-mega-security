@@ -788,7 +788,7 @@ export interface CameraCapabilityManifest {
 
   /** Peer transport prerequisites, independent of camera-type admission. */
   readonly peerRouteReady: boolean;
-  readonly reason: "exact-e21-profile" | "supported-camera-type" | "catalogued-camera-type" | "non-security-category" | "unrecognized-camera-type";
+  readonly reason: "exact-e21-profile" | "exact-e50-profile" | "supported-camera-type" | "catalogued-camera-type" | "non-security-category" | "unrecognized-camera-type";
   readonly capabilities: readonly CameraCapability[];
   readonly matrix: readonly CapabilityMatrixRow[];
   readonly unmappedParamIds: readonly number[];
