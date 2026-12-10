@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.291
+
+- Discover SoloCam E50 (T8180, type 315) in Home Assistant with reported battery readings and passive person alerts.
+- Keep E50 live video, event images, recordings and motion-only alerts unavailable pending separate support. Hardware confirmation of discovery and alerts is still needed.
+
 ## 0.1.290
 
 - Fix compatible live streams failing at startup when the installed FFmpeg rejects an input queue option.
