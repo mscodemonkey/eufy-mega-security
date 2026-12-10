@@ -575,6 +575,59 @@ function discoveryFixture(context: TestContext) {
   return { ...f, events, observations, intervals, push };
 }
 
+test("shared SoloCam E50 publishes inventory and only station-attributed person alerts", async context => {
+  const f = discoveryFixture(context);
+  let level = 54;
+  const camera = { device_sn: "e50", device_model: "T8180", device_type: 315, parent_sn: "peer",
+    category: "eufy_security", channel: 5, admin_user_id: "fixture-owner" };
+  context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [
+    { device_sn: "peer", device_model: "T8030", device_type: 18, category: "eufy_security" },
+    { ...camera, params: [{ param_type: 1101, param_value: String(level) }] },
+    { ...camera, device_sn: "wrong-model", device_model: "T8181" },
+    { ...camera, device_sn: "wrong-type", device_type: 48 },
+  ] }));
+  let deliver!: (event: MegaPushEvent) => void;
+  context.mock.method(MegaPushReceiver.prototype, "start", async function(this: MegaPushReceiver) {
+    deliver = Reflect.get(this, "onEvent") as (event: MegaPushEvent) => void;
+  });
+  const delivered: (string | null)[] = [];
+  f.events.person = (serial, detected, name) => {
+    assert.equal(serial, "e50");
+    assert.equal(detected, true);
+    delivered.push(name);
+  };
+  const download = context.mock.method(MegaClient.prototype, "download", async () => {
+    assert.fail("E50 notifications must not fetch event pictures");
+  });
+  try {
+    await f.provider.start(f.events);
+    const identity = f.state.getCamera("e50");
+    assert.equal(identity.battery?.level, 54);
+    assert.equal(identity.streamSupported, false);
+    assert.deepEqual(identity.supportedDetections, ["person"]);
+    assert.equal(f.state.hasCamera("wrong-model"), false);
+    assert.equal(f.state.hasCamera("wrong-type"), false);
+    const manifest = f.state.listCameraCapabilities().find(row => row.serial === "e50");
+    assert.equal(manifest?.reason, "exact-e50-profile");
+    assert.deepEqual(manifest.capabilities.map(({ id }) => id), ["person", "batteryLevel"]);
+    assert.ok(manifest.matrix.filter(({ offerable }) => offerable).every(({ kind }) => kind === "read" || kind === "event"));
+    const base = { device_sn: "e50", station_sn: "peer", msg_type: 18, a: 3102, unique_id: "visit",
+      pic_url: "https://example.invalid/image.jpg", person_name: "Fixture name" };
+    for (const payload of [{ ...base, station_sn: "different-peer" }, { ...base, msg_type: 17 },
+      { ...base, a: 3101 }, base, base]) {
+      const event = parsePushEvent(payload);
+      assert.ok(event);
+      deliver(event);
+    }
+    assert.deepEqual(delivered, [null]);
+    assert.equal(download.mock.callCount(), 0);
+    level = 27;
+    pollDiscovery(f);
+    await settleDiscovery();
+    assert.equal(f.state.getCamera("e50").battery?.level, 27);
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
 test("exact E21 pushes publish care flags and passive pictures without opening live media", async (context) => {
   const f = discoveryFixture(context);
   context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [{
