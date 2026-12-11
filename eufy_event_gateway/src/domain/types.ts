@@ -227,6 +227,9 @@ export interface CameraState {
   readonly nvrMultiViewLensOptions?: readonly string[];
   readonly nvrMultiViewLens?: number | null;
 
+  /** How many lenses this camera can show in a layout cell on its NVR: 2 for an S4, 1, or 0 when it can't be in one. */
+  readonly nvrLayoutLenses?: number;
+
   /** Exact-profile NVR controls are admitted, whether or not the profile offers a view choice. */
   readonly nvrLiveControlsSupported?: boolean;
 
@@ -420,6 +423,12 @@ export interface HomeBaseState {
    * of the cameras it can carry. Absent from gateways and stations without one.
    */
   readonly nvrMultiViewSupported?: boolean;
+
+  /**
+   * Whether this NVR's multi-view can hold a doorbell when asked to wake it:
+   * one it plays natively falls within the grid. Absent where there is no multi-view.
+   */
+  readonly nvrMultiViewDoorbellSupported?: boolean;
 
   /** Whether the station may receive confirmed guard-mode writes. */
   readonly guardModeControlSupported: boolean;
@@ -657,6 +666,9 @@ export interface CameraIdentity {
   readonly nvrMultiViewLensOptions?: readonly string[];
   readonly nvrMultiViewLens?: number | null;
 
+  /** How many lenses this camera can show in a layout cell on its NVR: 2 for an S4, 1, or 0 when it can't be in one. */
+  readonly nvrLayoutLenses?: number;
+
   /** Exact-profile NVR controls are admitted, whether or not the profile offers a view choice. */
   readonly nvrLiveControlsSupported?: boolean;
 
@@ -776,7 +788,7 @@ export interface CameraCapabilityManifest {
 
   /** Peer transport prerequisites, independent of camera-type admission. */
   readonly peerRouteReady: boolean;
-  readonly reason: "exact-e21-profile" | "supported-camera-type" | "catalogued-camera-type" | "non-security-category" | "unrecognized-camera-type";
+  readonly reason: "exact-e21-profile" | "exact-e50-profile" | "supported-camera-type" | "catalogued-camera-type" | "non-security-category" | "unrecognized-camera-type";
   readonly capabilities: readonly CameraCapability[];
   readonly matrix: readonly CapabilityMatrixRow[];
   readonly unmappedParamIds: readonly number[];

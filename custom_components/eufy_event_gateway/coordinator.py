@@ -59,6 +59,11 @@ class EufyGatewayCoordinator(
         # Recordings whose NVR call the gateway has not confirmed it will keep.
         # While any is open, cameras give new views no mark, so none takes a call.
         self.recording_holds: set[object] = set()
+
+        # Each NVR's chosen layout and cameras, owned and restored by its Layout
+        # camera, which registers here so its action and selects change it.
+        self.nvr_layouts: dict[str, dict[str, Any]] = {}
+        self.nvr_layout_cameras: dict[str, Any] = {}
         self.image_cache = CameraImageCache(
             Path(hass.config.path(".storage", DOMAIN, "camera-images")),
             hass.async_add_executor_job,
@@ -78,6 +83,27 @@ class EufyGatewayCoordinator(
         self.live_audio: dict[str, bool] = {}
         self._live_audio_locks: dict[str, asyncio.Lock] = {}
         self.live_audio_changed: dict[str, Callable[[], Awaitable[None]]] = {}
+
+        # Each NVR's Multi-view doorbell choice, owned by its switch and read
+        # when the multi-view's stream URL is made. The multi-view camera
+        # registers to drop its cached stream.
+        self.multiview_doorbell: dict[str, bool] = {}
+        self._multiview_doorbell_locks: dict[str, asyncio.Lock] = {}
+        self.multiview_doorbell_changed: dict[str, Callable[[], Awaitable[None]]] = {}
+
+    async def async_set_multiview_doorbell(self, serial: str, enabled: bool) -> None:
+        """Serialize one NVR's doorbell choice, as Live audio does.
+
+        The multi-view refuses the change while Home Assistant records it, and
+        a refused change leaves the restored choice untouched.
+        """
+        lock = self._multiview_doorbell_locks.setdefault(serial, asyncio.Lock())
+        async with lock:
+            changed = self.multiview_doorbell.get(serial, False) is not enabled
+            callback = self.multiview_doorbell_changed.get(serial)
+            if changed and callback is not None:
+                await callback()
+            self.multiview_doorbell[serial] = enabled
 
     async def async_set_live_audio(self, serial: str, enabled: bool) -> None:
         """Serialize local audio changes and publish only after the camera accepts one.

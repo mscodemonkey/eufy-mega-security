@@ -46,9 +46,10 @@ import { E30LockError } from "./e30-lock-protocol.js";
 import { careMonitorPushKind, careMonitorSensorState } from "./care-monitor.js";
 import { E21ControlError, e21Readings, e21PreferenceContracts, e21PreferenceNames, isE21, validateE21Preference } from "./e21-profile.js";
 import { NvrRtcSession, type NvrSwitchTarget } from "../stream/nvr-rtc-session.js";
-import type { NvrLensCall } from "../stream/native-lens-views.js";
+import type { NvrLensCall, NvrMultiViewOptions } from "../stream/native-lens-views.js";
 import type { SharedLens } from "../stream/shared-lens-views.js";
 import { NVR_STITCH_CELLS, NvrTrialError, nvrStitchLenses, nvrTrialSensor, type NvrSource, type NvrStateSummary, type NvrStitch } from "../stream/nvr-protocol.js";
+import { nvrLayoutPlan, type NvrLayoutAnswer, type NvrLayoutCallRefusal, type NvrLayoutRequest } from "../stream/nvr-protocol.js";
 import { modelControlTrialActions, parseModelControlTrial, runModelControlTrial, type ModelControlRoute, type ModelControlTrial, type ModelControlTrialAdmission, type ModelControlTrialFailureStage, type ModelControlTrialResult, type AlarmStateTrialResult } from "./model-control-trials.js";
 import { join } from "node:path";
 import { setTimeout as cancellableDelay } from "node:timers/promises";
@@ -70,6 +71,7 @@ import { decodeEventImage, eventImageIdentity, isJpeg } from "../mega/image.js";
 import { EventImageKeyUnavailableError } from "../mega/event-image-key-error.js";
 import { parseV8EventImage, decodeV8EventImage } from "../mega/v8-image.js";
 import { MegaPushReceiver, type MegaPushEvent } from "../mega/push.js";
+import type { NvrSavedEventHistory } from "../stream/nvr-saved-event-history.js";
 import { CloudRecordingError } from "../stream/cloud-recordings.js";
 import { DoorbellRtcSession } from "../stream/doorbell-rtc-session.js";
 import { DoorbellRtcError } from "../stream/doorbell-rtc-offer.js";
@@ -83,10 +85,11 @@ import { cameraCapabilityLogSummaries, describeCameraCapabilities, cameraDetecti
 import { generalRtcBinding, GeneralRtcTrial, GeneralRtcPinLimiter, type GeneralRtcTrialLease, type GeneralRtcBinding } from "./general-rtc-trial.js";
 import { GeneralRtcError } from "../stream/general-rtc-protocol.js";
 import { catalogueIntegrationStatus, hasMainsBatterySentinel } from "./camera-capability-core.js";
-import { GeneralRtcPreparationError, type GeneralRtcPreparationState, type CameraProvider, type CaptchaChallenge, type CaptchaProvider, type ProviderEvents } from "./provider.js";
+import { GeneralRtcPreparationError, VerificationCodeCooldownError, type GeneralRtcPreparationState, type CameraProvider, type CaptchaChallenge, type CaptchaProvider, type ProviderEvents } from "./provider.js";
 import { GeneralRtcPreparation } from "./general-rtc-preparation.js";
 import { T8417ReadShapeTracker } from "./t8417-read-shape.js";
 import { PushEventDeduplicator } from "./push-event-deduplicator.js";
+import { isE50, isE50PersonPush } from "./e50-profile.js";
 import { isT8442Camera } from "./t8442-profile.js";
 import { S340_LIVE_QUALITY_MODES } from "./s340-live-quality.js";
 import { isT8171SessionQualityRoute, T8171_SESSION_QUALITY_MODES } from "./t8171-session-quality.js";
@@ -696,7 +699,7 @@ export interface PpcsStreamRoute {
 
 /** One NVR call and the camera it currently serves. */
 interface NvrTrialEntry {
-  controller: AbortController; device: MegaInventoryDevice; station: MegaInventoryDevice; stateOnly: boolean; diagnostic: boolean;
+  controller: AbortController; device: MegaInventoryDevice; station: MegaInventoryDevice; stateOnly: boolean; diagnostic: boolean; historyOnly?: boolean;
   generation: number; sensor: number; connecting: boolean; retiring: boolean; terminalRetirement: boolean; sourceReported: boolean;
   startOwner: { promise: Promise<void>; cancelled: boolean } | undefined; session: NvrRtcSession | null;
 
@@ -717,16 +720,16 @@ interface NvrTrialEntry {
 interface NvrOwnCallEntry {
   readonly key: string; readonly controller: AbortController; readonly station: MegaInventoryDevice;
 
-  /** The pane's camera, or the NVR itself for the multi-view. */
+  /** The pane's camera, or the NVR itself for the multi-view and a layout. */
   readonly device: MegaInventoryDevice;
-  readonly view: SharedLens | "multiview"; readonly generation: number; session: NvrRtcSession | null;
+  readonly view: SharedLens | "multiview" | "layout"; readonly generation: number; session: NvrRtcSession | null;
   idleCall: NvrIdleCall | null; releasing: boolean;
 
-  /** The camera, lens or stitch this call shows, fixed at admission. */
-  readonly source: Pick<NvrSwitchTarget, "camera" | "channel" | "cameraType" | "sensor" | "cells">;
+  /** The camera, lens or stitch this call shows, and any doorbells it wakes first, fixed at admission. */
+  readonly source: Pick<NvrSwitchTarget, "camera" | "channel" | "cameraType" | "sensor" | "cells" | "wake">;
 
   /** Log event prefix and the detail each line carries. */
-  readonly event: "nvr_lens_call" | "nvr_multiview_call"; readonly detail: string;
+  readonly event: "nvr_lens_call" | "nvr_multiview_call" | "nvr_layout_call"; readonly detail: string;
 
   /** Whether what this call shows is still admitted on current inventory. */
   readonly admitted: () => boolean;
@@ -902,6 +905,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   #events: ProviderEvents | null = null;
   #captchaChallenge: CaptchaChallenge | null = null;
   #verificationRequired = false;
+
+  // Each new code request is a full login, so requests are spaced to keep
+  // repeated presses well short of Eufy's login attempt limit.
+  #verificationCodeRequestAllowedAt = 0;
   #stationRefreshTimer: ReturnType<typeof setInterval> | null = null;
   #inventoryRefreshTimer: ReturnType<typeof setInterval> | null = null;
   #inventoryReadyGeneration: number | null = null;
@@ -2151,6 +2158,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       nvrOpticalZoomControlSupported: !!profile?.opticalZoom && (profile.movementView === null || view === profile.movementView || view === profile.stackedView),
       nvrViewOptions: profile?.views ?? [], nvrSelectedView: profile?.views.length ? view : null, nvrLiveControlsSupported: !!profile,
       nvrMultiViewLensOptions: lensOptions, nvrMultiViewLens: lensOptions.length ? this.#nvrMultiViewLens(device) : null,
+      nvrLayoutLenses: this.#nvrLayoutLenses(device),
       autoNightVisionEnabled: null, aiTrackingEnabled: values.tracking === null ? null : values.tracking === 1, battery: batteryState(device),
       streamSupported: this.#normalNvrLiveBinding(device, station), startupSnapshotSupported: false,
       hlsIdleHandoverSupported: this.#normalNvrLiveBinding(device, station),
@@ -2253,7 +2261,18 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
   }
 
-  #reserveNvrTrial(serial: string, signal: AbortSignal, stateOnly: boolean, diagnostic: boolean, handover: NvrTrialEntry | null = null): () => Promise<void> {
+  #nvrHistoryBinding(device: MegaInventoryDevice | undefined, station: MegaInventoryDevice | undefined): boolean {
+    const account = this.#client.authenticatedUserId();
+    return !!account && !!this.config.apiAuthenticationConfigured && !!device && !!station
+      && device.model === "T8417" && device.deviceType === 105 && station.model === "T9000" && station.deviceType === 27
+      && device.category === "eufy_security" && station.category === "eufy_security"
+      && device.serial !== station.serial && device.parentSerial === station.serial
+      && device.channel !== null && Number.isInteger(device.channel) && device.channel >= 0 && device.channel <= 254
+      && station.adminUserId === account && (device.adminUserId === null || device.adminUserId === account);
+  }
+
+  #reserveNvrTrial(serial: string, signal: AbortSignal, stateOnly: boolean, diagnostic: boolean,
+    handover: NvrTrialEntry | null = null, historyOnly = false): () => Promise<void> {
     const device = this.#devices.get(serial), station = device ? this.#devices.get(device.parentSerial) : undefined;
 
     // Pane and multi-view calls and parked calls share the station reservation, so only what else holds it refuses a view.
@@ -2264,7 +2283,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       : signal.aborted ? "cancelled" : !this.#client.isAuthenticated ? "unauthenticated"
         : this.#localMotionAborters.size ? "motion_reserved" : !handover && this.#nvrTrials.size ? "call_reserved"
           : !device ? "missing_device" : !station ? "missing_station" : this.#nvrControlReserved(station.serial) ? "controls_reserved"
-            : !(diagnostic ? this.#nvrBinding(device, station) : this.#normalNvrLiveBinding(device, station)) ? "binding"
+            : !(historyOnly ? this.#nvrHistoryBinding(device, station) : diagnostic ? this.#nvrBinding(device, station) : this.#normalNvrLiveBinding(device, station)) ? "binding"
               : !handover && this.#nvrHangUps.has(station.serial) ? "hang_up_pending"
               : !handover && besideOwnCalls && (diagnostic || stateOnly) ? "call_reserved"
                 : !handover && (besideOwnCalls ? this.#stationReservedBesideNvrCalls(station.serial) : this.#recordingPeerReserved(serial)) ? "recording_reserved"
@@ -2288,8 +2307,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const deadline = diagnostic
       ? setTimeout(() => { controller.abort(); void entry.session?.close().catch(() => {}); }, 85_000)
       : null;
-    const entry: NvrTrialEntry = { controller, device, station, stateOnly, diagnostic, generation: this.#startupGeneration,
-      sensor: diagnostic ? nvrTrialSensor(device.model, device.deviceType)! : this.#nvrView(device), connecting: false, retiring: false, terminalRetirement: false,
+    const entry: NvrTrialEntry = { controller, device, station, stateOnly, diagnostic, historyOnly, generation: this.#startupGeneration,
+      sensor: historyOnly ? 0 : diagnostic ? nvrTrialSensor(device.model, device.deviceType)! : this.#nvrView(device), connecting: false, retiring: false, terminalRetirement: false,
       sourceReported: false, startOwner: this.#streamStarts.get(serial), takenOver: null, idleCall: null, idleUsed: false, retireStart: (): void => {
         entry.terminalRetirement = true;
 
@@ -2331,7 +2350,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           // viewer may now be waiting here, so old cleanup must not stop it.
           const handingOff = entry.terminalRetirement && waiting && !waiting.cancelled
             && entry.generation === this.#startupGeneration;
-          if (owned && !handingOff) this.#events?.streamStopped(serial);
+          if (owned && !handingOff && !entry.historyOnly) this.#events?.streamStopped(serial);
         }
       })();
       return closed;
@@ -2534,12 +2553,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    * Open one T8N00's multi-view on its own native call: a single stitched
    * picture of the cameras it can carry, shared by the multi-view camera's
    * viewers. It counts as one call in the budget, and is admitted, parked and
-   * hung up as a pane's call is. A refusal opens nothing.
+   * hung up as a pane's call is. A refusal opens nothing. With `doorbell`, the
+   * NVR's doorbells take their cells and the call wakes each one first.
    */
-  async openNvrMultiViewCall(stationSerial: string): Promise<NvrLensCall> {
+  async openNvrMultiViewCall(stationSerial: string, options: NvrMultiViewOptions = {}): Promise<NvrLensCall> {
     this.#assertRtcPreparationIdle();
     await this.#nvrOwnCallHangUpsFinished(stationSerial);
-    return await this.#runNvrOwnCall(this.#reserveNvrMultiViewCall(stationSerial));
+    return await this.#runNvrOwnCall(this.#reserveNvrMultiViewCall(stationSerial, options.doorbell === true));
   }
 
   /** Wait out a hang-up running on this NVR before admission, as an ordinary view does. */
@@ -2573,7 +2593,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       await entry.release();
 
       // The NVR answered the call but refused, or never acknowledged, the stitched start itself.
-      if (entry.view === "multiview" && failure.stage === "start") this.#refuseNvrMultiView(entry.station.serial, failure);
+      if ((entry.view === "multiview" || entry.view === "layout" && typeof entry.source.sensor === "object") && failure.stage === "start") {
+        this.#refuseNvrMultiView(entry.station.serial, failure);
+      }
       throw failure;
     }
   }
@@ -2621,10 +2643,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    * Admit one T8N00's multi-view call within its call budget, or refuse it with
    * the reason logged. The cells are fixed here: a camera added, removed or
    * rebound afterwards ends the call, and the viewer's retry gets the new set.
+   * With `doorbell`, each doorbell in the cells is woken first, in cell order.
    */
-  #reserveNvrMultiViewCall(stationSerial: string): NvrOwnCallEntry {
+  #reserveNvrMultiViewCall(stationSerial: string, doorbell: boolean): NvrOwnCallEntry {
     const station = this.#devices.get(stationSerial), key = JSON.stringify([stationSerial, "multiview"]);
-    const cells = station ? this.#nvrMultiViewCells(station) : [];
+    const cells = station ? this.#nvrMultiViewCells(station, doorbell) : [];
     const calls = station ? this.#nvrCallCount(stationSerial) : 0;
     const refusal = this.#nvrOwnCallGatewayRefusal() ?? (!station ? "missing_station" : !this.nvrMultiViewAdmitted(stationSerial) ? "binding"
       : this.#nvrOwnCalls.has(key) ? "view_reserved" : this.#nvrOwnCallStationRefusal(stationSerial, calls));
@@ -2633,13 +2656,16 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       throw new NvrTrialError("admission");
     }
     const first = cells[0]!, layout = this.#nvrMultiViewLayout(cells);
-    return this.#admitNvrOwnCall({ key, device: station, station, view: "multiview", event: "nvr_multiview_call", detail: `cells=${cells.length}`,
+    const wake = cells.filter(cell => isDoorbellDevice(cell)).map(cell => cell.channel!);
+    return this.#admitNvrOwnCall({ key, device: station, station, view: "multiview", event: "nvr_multiview_call",
+      detail: `cells=${cells.length}${wake.length ? ` wake=${wake.length}` : ""}`,
       source: { camera: first.serial, channel: first.channel!, cameraType: first.deviceType!,
         sensor: { ...NVR_MULTIVIEW_PICTURE, cells: cells.map(cell => ({ channel: cell.channel!, sensor: this.#nvrMultiViewLens(cell) })) },
-        cells: cells.map(cell => ({ camera: cell.serial, channel: cell.channel!, cameraType: cell.deviceType! })) },
+        cells: cells.map(cell => ({ camera: cell.serial, channel: cell.channel!, cameraType: cell.deviceType! })),
+        ...wake.length ? { wake } : {} },
       admitted: () => {
         const now = this.#devices.get(stationSerial);
-        return !!now && this.nvrMultiViewAdmitted(stationSerial) && this.#nvrMultiViewLayout(this.#nvrMultiViewCells(now)) === layout;
+        return !!now && this.nvrMultiViewAdmitted(stationSerial) && this.#nvrMultiViewLayout(this.#nvrMultiViewCells(now, doorbell)) === layout;
       } });
   }
 
@@ -2691,7 +2717,14 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const binding: NvrSwitchTarget = { ...entry.source, liveControls: false, panReceiptOnly: false, audio: false,
       signal: entry.controller.signal, current, ready: () => {},
       onEffectiveMode: observation => { if (entry.session) this.#publishNvrMode(entry.station.serial, entry.session, observation, current); },
-      onTimings: timings => logger.info(`${entry.event}_timings`, `${entry.detail} offer_ms=${timings.offer ?? "none"} channel_open_ms=${timings.channelOpen ?? "none"} media_request_ms=${timings.mediaRequest ?? "none"} first_video_ms=${timings.firstVideo ?? "none"}`) };
+      onTimings: timings => logger.info(`${entry.event}_timings`, `${entry.detail} offer_ms=${timings.offer ?? "none"} channel_open_ms=${timings.channelOpen ?? "none"} media_request_ms=${timings.mediaRequest ?? "none"} first_video_ms=${timings.firstVideo ?? "none"}`),
+
+      // A doorbell that sent no picture in time, even on its retry, leaves its cell to
+      // the stitch, possibly blank; the multi-view still opens. attempts=2 is a retry.
+      ...entry.source.wake ? { onWake: (firstPicture: number | null, attempts: number) => {
+        if (firstPicture === null) logger.warn("nvr_multiview_doorbell_wake_missed", `${entry.detail} attempts=${attempts}`);
+        else logger.info("nvr_multiview_doorbell_woken", `${entry.detail} attempts=${attempts} first_video_ms=${firstPicture}`);
+      } } : {} };
     const idle = entry.idleCall;
     if (idle) {
       entry.idleCall = null;
@@ -2771,12 +2804,15 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   /**
    * The cameras in one T8N00's multi-view, in cell order: the children it
    * plays natively, in channel order, leaving out models its stitcher can't
-   * carry, up to the 3x3's nine cells. Each S4 shows its Fixed lens.
+   * carry, up to the 3x3's nine cells. Each S4 shows its Fixed lens. Doorbells
+   * (the gateway's doorbell types) sleep on battery and the stitcher doesn't
+   * wake them, so they are left out unless `doorbell` asks for them to be
+   * woken; then each takes its place in channel order like any camera.
    */
-  #nvrMultiViewCells(station: MegaInventoryDevice): MegaInventoryDevice[] {
+  #nvrMultiViewCells(station: MegaInventoryDevice, doorbell = false): MegaInventoryDevice[] {
     const children = [...this.#devices.values()].filter(device => device.parentSerial === station.serial && device.serial !== station.serial);
     return children.filter(device => this.#normalNvrLiveBinding(device, station) && nvrStitchLenses(device.model, device.deviceType).length > 0
-      && children.filter(other => other.channel === device.channel).length === 1)
+      && (doorbell || !isDoorbellDevice(device)) && children.filter(other => other.channel === device.channel).length === 1)
       .sort((a, b) => a.channel! - b.channel!).slice(0, NVR_STITCH_CELLS[NVR_MULTIVIEW_PICTURE.mode]);
   }
 
@@ -2831,10 +2867,128 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     logger.warn("nvr_multiview_unavailable", `reason=stitched_start_refused stage=${failure.stage} detail=${failure.reason} model=${safeLogModel(station.model)} firmware=${firmware}`);
     const state = this.#stations.get(stationSerial);
     if (state) try { this.#events?.station(this.#publishedStation(state)); } catch {}
+
+    // Each camera's layout lenses depend on that admission too, so HA hears its cameras withdrawn at once.
+    for (const device of this.#devices.values()) {
+      if (device.parentSerial !== stationSerial || device.serial === stationSerial) continue;
+      const identity = this.#normalNvrIdentity(device) ?? (isSupportedMegaCamera(device) ? this.#cameraIdentity(device) : this.#nvrTrialIdentity(device));
+      if (identity) try { this.#events?.camera(identity); } catch {}
+    }
   }
 
   #nvrMultiViewRefusalKey(station: MegaInventoryDevice): string {
     return JSON.stringify([station.firmware, station.adminUserId, this.#startupGeneration]);
+  }
+
+  /**
+   * Admit layouts on one T8N00: native NVR live view is on, the NVR hasn't
+   * refused a stitched start (which withdraws its multi-view and layouts
+   * together), and it has at least one camera a layout can hold.
+   */
+  nvrLayoutsAdmitted(stationSerial: string): boolean {
+    const station = this.#devices.get(stationSerial);
+    return !!station && station.model === "T8N00" && station.deviceType === 300
+      && station.category === "eufy_security" && !!this.config.experimentalNvrLive && !!this.config.normalNvrLive
+      && this.#nvrMultiViewRefusals.get(stationSerial) !== this.#nvrMultiViewRefusalKey(station)
+      && this.#nvrLayoutCameras(station).size > 0;
+  }
+
+  /**
+   * Place a requested layout on current inventory, and say whether a call for
+   * it could be admitted now, without placing one. Every camera must be one
+   * this NVR plays natively and can stitch, with a lens it has.
+   */
+  nvrLayout(stationSerial: string, request: NvrLayoutRequest): NvrLayoutAnswer | { readonly refusal: NvrLayoutCallRefusal } {
+    const answer = this.#placeNvrLayout(stationSerial, request);
+    if ("refusal" in answer) return answer;
+    const open = this.#nvrOwnCalls.get(JSON.stringify([stationSerial, "layout"]));
+
+    // A new layout replaces the one open, so the open one's call doesn't count against it.
+    const calls = this.#nvrCallCount(stationSerial) - (open && !open.releasing ? 1 : 0);
+    const refusal = this.#nvrOwnCallGatewayRefusal() ?? this.#nvrOwnCallStationRefusal(stationSerial, calls);
+    return !refusal || refusal === "hang_up_pending" ? answer : { refusal: refusal === "call_budget" ? "call_budget" : "busy" };
+  }
+
+  /**
+   * Open one T8N00's layout on its own native call: one camera's own picture,
+   * or a stitch of up to nine. It counts as one call in the budget, and is
+   * admitted, parked and hung up as the multi-view is. The NVR has one layout
+   * call, and the last request wins: one still open, or still starting, is
+   * released first (parked beside other calls, or hung up), then this one is
+   * admitted.
+   */
+  async openNvrLayoutCall(stationSerial: string, request: NvrLayoutRequest): Promise<NvrLensCall> {
+    this.#assertRtcPreparationIdle();
+    await this.#nvrOwnCalls.get(JSON.stringify([stationSerial, "layout"]))?.release();
+    await this.#nvrOwnCallHangUpsFinished(stationSerial);
+    return await this.#runNvrOwnCall(this.#reserveNvrLayoutCall(stationSerial, request));
+  }
+
+  /**
+   * The cameras a layout on this NVR can hold, by serial: those it plays
+   * natively and can stitch, on a channel of their own. Doorbells sleep on
+   * battery and a stitch doesn't wake them, so they are left out.
+   */
+  #nvrLayoutCameras(station: MegaInventoryDevice): Map<string, MegaInventoryDevice> {
+    const children = [...this.#devices.values()].filter(device => device.parentSerial === station.serial && device.serial !== station.serial);
+    return new Map(children.filter(device => this.#normalNvrLiveBinding(device, station) && !isDoorbellDevice(device)
+      && nvrStitchLenses(device.model, device.deviceType).length > 0 && children.filter(other => other.channel === device.channel).length === 1)
+      .map(device => [device.serial, device]));
+  }
+
+  /** How many lenses this camera can show in a layout cell on its NVR: 2 for an S4, 1, or 0 when it can't be in one. */
+  #nvrLayoutLenses(device: MegaInventoryDevice): number {
+    const station = this.#devices.get(device.parentSerial);
+    return station && this.nvrLayoutsAdmitted(station.serial) && this.#nvrLayoutCameras(station).has(device.serial)
+      ? nvrStitchLenses(device.model, device.deviceType).length : 0;
+  }
+
+  /** Check a request's cameras and lenses against this NVR, then place them. */
+  #placeNvrLayout(stationSerial: string, request: NvrLayoutRequest): NvrLayoutAnswer | { readonly refusal: NvrLayoutCallRefusal } {
+    const station = this.#devices.get(stationSerial);
+    if (!station || !this.nvrLayoutsAdmitted(stationSerial)) return { refusal: "unavailable" };
+    const allowed = this.#nvrLayoutCameras(station), cameras = new Map<string, MegaInventoryDevice>();
+    const cells: { channel: number; sensor: 0 | 1 }[] = [];
+    for (const asked of request.cells) {
+      const device = allowed.get(asked.camera);
+      if (!device) return { refusal: this.#devices.get(asked.camera)?.parentSerial === stationSerial ? "not_stitchable" : "not_on_nvr" };
+      const lenses = nvrStitchLenses(device.model, device.deviceType), sensor = asked.lens ?? lenses[0]!;
+      if (!lenses.includes(sensor)) return { refusal: "not_stitchable" };
+      cameras.set(String(device.channel), device);
+      cells.push({ channel: device.channel!, sensor });
+    }
+    const plan = nvrLayoutPlan(request.layout, cells);
+    if ("refusal" in plan) return plan;
+    const placed = plan.cells.map(cell => cameras.get(String(cell.channel))!);
+    return { plan, cameras: placed.map(device => device.serial),
+      key: JSON.stringify([plan.layout, plan.cells.map((cell, index) => [placed[index]!.serial, cell.sensor, this.#nvrBindingKey(placed[index]!)])]) };
+  }
+
+  /**
+   * Admit one T8N00's layout call within its call budget, or refuse it with the
+   * reason logged. Its cells are fixed here: a camera rebound or no longer
+   * stitchable afterwards ends the call.
+   */
+  #reserveNvrLayoutCall(stationSerial: string, request: NvrLayoutRequest): NvrOwnCallEntry {
+    const station = this.#devices.get(stationSerial), key = JSON.stringify([stationSerial, "layout"]);
+    const answer = this.#placeNvrLayout(stationSerial, request);
+    const calls = station ? this.#nvrCallCount(stationSerial) : 0;
+    const refusal = this.#nvrOwnCallGatewayRefusal() ?? ("refusal" in answer ? answer.refusal
+      : this.#nvrOwnCalls.has(key) ? "view_reserved" : this.#nvrOwnCallStationRefusal(stationSerial, calls));
+    if (refusal || !station || "refusal" in answer) {
+      const layout = "refusal" in answer ? request.layout : answer.plan.layout;
+      try { logger.warn("nvr_layout_call_refused", `reason=${refusal ?? "binding"} layout=${layout} cells=${request.cells.length} calls=${calls} budget=${NVR_CALL_BUDGET}`); } catch {}
+      throw new NvrTrialError("admission");
+    }
+    const { plan, cameras } = answer, devices = cameras.map(serial => this.#devices.get(serial)!), first = devices[0]!;
+    return this.#admitNvrOwnCall({ key, device: station, station, view: "layout", event: "nvr_layout_call",
+      detail: `layout=${plan.layout} cells=${plan.cells.length}`,
+      source: { camera: first.serial, channel: first.channel!, cameraType: first.deviceType!, sensor: plan.source,
+        ...typeof plan.source === "object" ? { cells: devices.map(device => ({ camera: device.serial, channel: device.channel!, cameraType: device.deviceType! })) } : {} },
+      admitted: () => {
+        const now = this.#placeNvrLayout(stationSerial, request);
+        return !("refusal" in now) && now.key === answer.key;
+      } });
   }
 
   /** Everything that binds a call to this entry's camera, for a new call or one moved here. */
@@ -2843,7 +2997,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       const device = this.#devices.get(serial), station = this.#devices.get(entry.station.serial);
       return this.#nvrTrials.get(serial) === entry && entry.generation === this.#startupGeneration
         && (entry.diagnostic || this.#nvrView(entry.device) === entry.sensor) && !this.#recordingClosing && !entry.controller.signal.aborted
-        && !!device && !!station && (entry.diagnostic ? this.#nvrBinding(device, station) : this.#normalNvrLiveBinding(device, station)) && !inventoryBindingChanged(entry.device, device)
+        && !!device && !!station && (entry.historyOnly ? this.#nvrHistoryBinding(device, station) : entry.diagnostic ? this.#nvrBinding(device, station) : this.#normalNvrLiveBinding(device, station)) && !inventoryBindingChanged(entry.device, device)
         && station.deviceType === entry.station.deviceType && station.model === entry.station.model && station.adminUserId === entry.station.adminUserId;
     };
     return { camera: serial, channel: entry.device.channel!,
@@ -2915,7 +3069,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           entry.controller.signal.addEventListener("abort", phaseAbort, { once: true }); }),
       ]);
       if (!binding.current()) throw new NvrTrialError("cancelled");
-      const session = new NvrRtcSession({ ...binding, station: entry.station.serial,
+      const session = new NvrRtcSession({ ...binding, station: entry.station.serial, historyOnly: entry.historyOnly === true,
         e10RtpTrial: !entry.stateOnly && this.#e10RtcTrialBinding(entry.device, entry.station),
         ...(!entry.diagnostic && !entry.stateOnly && entry.sensor === 0 && entry.device.model === "T8172" && entry.device.deviceType === 89
           && entry.station.model === "T9000" && entry.station.deviceType === 27 ? { s1FirstPictureGrace: true } : {}),
@@ -2992,6 +3146,35 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (!entry.diagnostic && !entry.stateOnly && entry.sourceReported) entry.retireStart();
       await entry.release(); throw failure;
     }
+  }
+
+  /** Read the selected owner's current-day T8417 history under an exclusive T9000 lease. */
+  async readNvrSavedEventHistory(serial: string, signal: AbortSignal): Promise<NvrSavedEventHistory> {
+    this.#assertRtcPreparationIdle();
+    const release = this.#reserveNvrTrial(serial, signal, true, true, null, true);
+    const entry = this.#nvrTrials.get(serial)!;
+    const { current } = this.#nvrSessionBinding(serial, entry);
+    const checkFreshInventory = async (): Promise<void> => {
+      if (!current()) throw new NvrTrialError("cancelled");
+      const inventory = await this.#client.inventory(entry.controller.signal);
+      const devices = parseMegaInventory(inventory);
+      const children = devices.filter(device => device.serial === serial);
+      const stations = devices.filter(device => device.serial === entry.station.serial);
+      const [child] = children, [station] = stations;
+      if (!current() || !child || !station || children.length !== 1 || stations.length !== 1
+        || inventory.devices.filter(device => device.device_sn === serial).length !== 1
+        || inventory.devices.filter(device => device.device_sn === station.serial).length !== 1
+        || !this.#nvrHistoryBinding(child, station)
+        || inventoryBindingChanged(entry.device, child) || inventoryBindingChanged(entry.station, station)) {
+        throw new NvrTrialError("history", "state_binding_changed");
+      }
+    };
+    try {
+      await checkFreshInventory();
+      const result = await (await this.#nvrTrialSession(serial)).readSavedEventHistory();
+      await checkFreshInventory();
+      return result;
+    } finally { await release(); }
   }
 
   /** Query selected NVR settings under an exclusive lease, without media or writes. */
@@ -5815,12 +5998,63 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     catch (error) {
       if (generation !== this.#startupGeneration) return;
       if (this.#client.isLoginAttemptLimitError(error)) this.#retireRejectedLoginChallenge();
+
+      // An expired, mistyped or replaced code (26051 or 26050) leaves the
+      // prompt pending; the page pairs this plain refusal with the newest-email hint.
+      if (this.#client.isVerificationCodeRefusedError(error)) {
+        logger.info("verification_code_refused", `Eufy refused the verification code: error=${safeError(error)}`);
+        throw new Error("Eufy did not accept the verification code");
+      }
       throw error;
     }
     if (generation !== this.#startupGeneration || !this.#events) return;
     if (result.state !== "authenticated") throw new Error("Eufy did not accept the verification code");
     this.#verificationRequired = false;
     await this.#completeStartup(this.#events);
+  }
+
+  /**
+   * Whole seconds until another code may be requested: 60 s after the last
+   * request and after the last code email this process asked for. A restored
+   * verification's email time is unknown, so only the request spacing applies.
+   */
+  verificationCodeRequestDelaySeconds(): number {
+    const emailAge = this.#client.verificationEmailAgeMilliseconds();
+    const remaining = Math.max(this.#verificationCodeRequestAllowedAt - performance.now(), emailAge === null ? 0 : 60_000 - emailAge);
+    return Math.max(0, Math.ceil(remaining / 1_000));
+  }
+
+  /**
+   * Ask Eufy to email a replacement code. Eufy sends a code only after a login
+   * without one, and neither a pending verification restored at startup nor a
+   * refused code logs in again. The forced login keeps the installed device
+   * identity and replaces the old limited token with the new one.
+   */
+  async requestVerificationCode(): Promise<void> {
+    this.#assertRtcPreparationIdle();
+    if (!this.#verificationRequired || !this.#events) throw new Error("No Eufy verification is waiting for a code");
+    const wait = this.verificationCodeRequestDelaySeconds();
+    if (wait > 0) throw new VerificationCodeCooldownError(wait);
+    this.#verificationCodeRequestAllowedAt = performance.now() + 60_000;
+    const generation = this.#startupGeneration;
+    logger.info("verification_code_requested", "Signing in again so Eufy emails a new code");
+    let result;
+    try { result = await this.#client.connect(undefined, undefined, true); }
+    catch (error) {
+      if (generation !== this.#startupGeneration) return;
+      if (this.#client.isLoginAttemptLimitError(error)) this.#retireRejectedLoginChallenge();
+      throw error;
+    }
+    if (generation !== this.#startupGeneration || !this.#events) return;
+    this.#captchaChallenge = result.state === "captcha-required" ? result.captcha ?? null : null;
+    this.#verificationRequired = result.state === "verification-required";
+    if (result.state === "authenticated") {
+      await this.#completeStartup(this.#events);
+      return;
+    }
+    this.#events.connection("authentication-required", result.state === "captcha-required"
+      ? "Open the add-on web interface to complete Eufy's CAPTCHA"
+      : "Open the add-on web interface to enter Eufy's email verification code");
   }
 
   #retireRejectedLoginChallenge(): void {
@@ -5963,6 +6197,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     for (const device of devices) {
       const normalNvr = this.#normalNvrIdentity(device);
       if (normalNvr) events.camera(normalNvr);
+      else if (isE50(device)) events.camera(this.#e50Identity(device));
       else if (isSupportedMegaCamera(device)) {
         const eventProfile = resolveCameraEventProfile(device, ppcsStreamRoute(device, this.#devices)?.homeBaseAttached);
         eventProfiles.set(device.serial, eventProfile);
@@ -6131,7 +6366,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       return;
     }
     const replacement = ++this.#startupGeneration;
-    try { await this.#completeStartup(events, replacement); }
+    try {
+      events.connection("disconnected", "Restoring Eufy sign-in.");
+      await this.#completeStartup(events, replacement);
+    }
     catch (recoveryError) {
       if (replacement !== this.#startupGeneration) return;
       logger.warn("inventory_session_recovery_failed", `Mega sign-in recovery failed: ${safeError(recoveryError)}`);
@@ -6305,6 +6543,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     for (const device of devices) {
       const normalNvr = this.#normalNvrIdentity(device);
       if (normalNvr) events.camera(normalNvr);
+      else if (isE50(device)) events.camera(this.#e50Identity(device));
       else if (isSupportedMegaCamera(device)) {
         const eventProfile = resolveCameraEventProfile(device, ppcsStreamRoute(device, this.#devices)?.homeBaseAttached);
         eventProfiles.set(device.serial, eventProfile);
@@ -6571,6 +6810,23 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       && isPpcsRouteReady(device, this.#devices, new Set(this.#dskKeys.keys()));
   }
 
+  /** Publish cloud inventory and the observed alert without opening camera media or control paths. */
+  #e50Identity(device: MegaInventoryDevice): CameraIdentity {
+    return {
+      serial: device.serial,
+      deviceType: device.deviceType,
+      model: device.model,
+      name: device.name,
+      stationSerial: device.parentSerial,
+      firmware: device.firmware,
+      battery: batteryState(device),
+      supportedDetections: ["person"],
+      streamSupported: false,
+      startupSnapshotSupported: false,
+      doorbellSupported: false,
+    };
+  }
+
   #cameraIdentity(device: MegaInventoryDevice, eventProfile?: ReturnType<typeof resolveCameraEventProfile>): CameraIdentity {
     const dskPeerSerials = new Set(this.#dskKeys.keys());
     const route = ppcsStreamRoute(device, this.#devices);
@@ -6704,6 +6960,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       streamSupported: nvrLive || isPpcsStreamSupported(device, this.#devices, dskPeerSerials) || this.#doorbellRtcBinding(device),
       hlsIdleHandoverSupported: nvrLive,
       mainLensViewSupported: this.mainLensViewAdmitted(device.serial),
+      nvrLayoutLenses: this.#nvrLayoutLenses(device),
       ...(device.model === "T85V0" && device.deviceType === 203 || nvrLive || this.config.experimentalT8420Live && device.model === "T8420" && device.deviceType === 3
         && route?.homeBaseAttached === false ? { startupSnapshotSupported: false } : {}),
       liveAudioExperimental: supportsExperimentalHb2LiveAudio(device, route, isPpcsStreamSupported(device, this.#devices, dskPeerSerials)),
@@ -7021,6 +7278,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const route = ppcsStreamRoute(device, this.#devices)!;
     const peer = route.peer;
     if (!route.homeBaseAttached) {
+      if (device.model !== "T8417" || device.deviceType !== 105) return null;
       const session = this.#ppcsStreams.get(device.serial);
       if (!session || session.stats.closeReason !== "open") return null;
       const binding = { stationSerial: peer.serial, p2pDid: peer.p2pDid!, appConnection: peer.p2pConnection!,
@@ -7042,9 +7300,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return viewer;
   }
 
-  /** Borrow a ready viewer, or use the existing isolated-control lifecycle. */
-  #panTiltWithController(device: MegaInventoryDevice, direction: "left" | "right" | "up" | "down", Controller: PanTiltDevice): Promise<void> {
-    const peer = ppcsStreamRoute(device, this.#devices)!.peer;
+  /** Borrow an eligible viewer or own an isolated control session on an idle peer. */
+  #runRegisteredPanTilt(device: MegaInventoryDevice, direction: "left" | "right" | "up" | "down", Controller: PanTiltDevice): Promise<void> {
+    const route = ppcsStreamRoute(device, this.#devices)!;
+    const peer = route.peer;
     const generation = this.#startupGeneration, account = this.#client.authenticatedBinding();
     const checkRequest = (): void => {
       if (!account?.()) throw new Error("Pan request changed or retired");
@@ -7105,7 +7364,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const selected = this.#devices.get(serial);
     const Controller = selected && panTiltDevice(selected, ppcsStreamRoute(selected, this.#devices));
     if (selected && Controller && this.#panTiltAdmitted(selected, Controller) && ["left", "right", "up", "down"].includes(direction)) {
-      return this.#panTiltWithController(selected, direction, Controller);
+      return this.#runRegisteredPanTilt(selected, direction, Controller);
     }
     if (!["left", "right", "up", "down"].includes(direction) || !selected || !this.#c37ControlRouteReady(selected)) {
       return Promise.reject(new Error("Direct camera movement is unavailable"));
@@ -7530,7 +7789,12 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       this.#stations.set(station.serial, updated);
       events.station(this.#publishedStation(updated));
     }
-    const personName = personNameFromPush(event);
+    const device = this.#devices.get(event.cameraSerial);
+    const e50 = device !== undefined && isE50(device);
+    const e50PersonAccepted = e50 && isE50PersonPush(event)
+      && event.stationSerial === (device.parentSerial || device.serial)
+      && stationIdentity?.category === "eufy_security";
+    const personName = e50 ? null : personNameFromPush(event);
     events.pushDiagnostic({
       receivedAt: new Date().toISOString(),
       cameraSerial: event.cameraSerial,
@@ -7550,13 +7814,19 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       "push_received",
       safePushLogSummary(
         event,
-        this.#devices.get(event.cameraSerial) ?? null,
+        device ?? null,
         stationIdentity !== undefined && !stationIdentity.parentSerial,
         station !== undefined,
+        e50PersonAccepted,
       ) + ` visit_ref=${this.#visitLogReference(event)}`,
     );
     if (this.#locks?.acceptPushHint(event)) return;
-    const device = this.#devices.get(event.cameraSerial);
+    if (e50) {
+      if (e50PersonAccepted && this.#pushDeduplicator.observe(
+        event.cameraSerial, event.eventId, event.eventType, false,
+      ).handleState) events.person(event.cameraSerial, true, null);
+      return;
+    }
     if (device && isT8442Camera(device) && event.stationSerial !== (device.parentSerial || device.serial)) return;
     if (!device) return;
     const doorbellPush = doorbellPushKind(event, device);
@@ -7695,7 +7965,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    */
   #publishedStation(station: HomeBaseState): HomeBaseState {
     const device = this.#devices.get(station.serial);
-    if (device?.model === "T8N00" && device.deviceType === 300) return { ...station, nvrMultiViewSupported: this.nvrMultiViewAdmitted(station.serial) };
+    if (device?.model === "T8N00" && device.deviceType === 300) {
+      const admitted = this.nvrMultiViewAdmitted(station.serial);
+      return { ...station, nvrMultiViewSupported: admitted,
+        nvrMultiViewDoorbellSupported: admitted && this.#nvrMultiViewCells(device, true).some(cell => isDoorbellDevice(cell)) };
+    }
     if (device?.model !== "T8010" || device.deviceType !== 0 || !this.config.experimentalModelControls) return station;
     return { ...station, volumeControlsExperimental: true,
       alarmVolumeControlSupported: this.#hb2VolumeTrialReady(station.serial, "alarmVolume"),
@@ -8634,7 +8908,7 @@ export function inventoryDiagnostics(devices: readonly MegaInventoryDevice[]): I
     ...(device.s340LiveModeEvidence ? { decisionViewMode: device.s340LiveModeEvidence } : {}),
     sources: ["mega"],
     upstreamIsCamera: false,
-    acceptedAsCamera: isSupportedMegaCamera(device),
+    acceptedAsCamera: isE50(device) || isSupportedMegaCamera(device),
     megaDeviceType: device.deviceType,
     category: device.category!,
     cameraSwitch1035: device.reads.cameraSwitch1035 ?? "missing",
@@ -8667,7 +8941,7 @@ export function inventoryLogSummaries(
       category: device.category!,
       hasParent: device.parentSerial.length > 0,
       hasChannel: device.channel !== null,
-      acceptedAsCamera: isSupportedMegaCamera(device),
+      acceptedAsCamera: isE50(device) || isSupportedMegaCamera(device),
       stationPresent: station !== undefined,
       stationPpcsReady: Boolean(station?.p2pDid && station.p2pConnection),
       stationDskReady: Boolean(station && dskStationSerials.has(station.serial)),
@@ -8822,6 +9096,7 @@ export function ppcsStreamLogSummary(
  *
  * @param stationPresent Whether the station serial matched any Mega inventory row.
  * @param stationManaged Whether the station has a supported local control entity.
+ * @param e50PersonAccepted Whether the exact E50 alert matched its current station.
  */
 export function safePushLogSummary(
   event: Pick<MegaPushEvent, "eventType" | "messageType" | "notificationStyle" | "pictureUrl" | "alarmType">
@@ -8829,9 +9104,11 @@ export function safePushLogSummary(
   device: Pick<MegaInventoryDevice, "model" | "category" | "deviceType"> | null,
   stationPresent: boolean,
   stationManaged: boolean,
+  e50PersonAccepted = false,
 ): string {
   const deviceKnown = device !== null;
-  const cameraAccepted = device !== null && isSupportedMegaCamera(device);
+  const e50 = device !== null && isE50(device);
+  const cameraAccepted = e50 || (device !== null && isSupportedMegaCamera(device));
   let handling = "unhandled";
   if (stationManaged && event.eventType === 9) handling = "station_guard";
   else if (stationManaged && event.eventType === 10 && event.alarmType !== null) handling = "station_alarm";
@@ -8856,6 +9133,7 @@ export function safePushLogSummary(
     else if (doorbellPush === "detection") handling = "doorbell_detection";
   }
   else if (device && isE21(device)) handling = careMonitorPushKind(device, event.messageType, event.eventType) ?? "unhandled";
+  else if (e50) handling = e50PersonAccepted ? "person" : "unhandled";
   else if (cameraAccepted && isCameraDetection(event.eventType)) {
     handling = cameraDetectionKind(event.eventType) ?? "unhandled";
   }

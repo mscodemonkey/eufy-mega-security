@@ -67,6 +67,33 @@ class GatewayClient:
         self.base_url = base_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
 
+    async def saved_event_history(self, serial: str) -> dict[str, Any]:
+        """Read the selected camera's current-day timestamps from its owner-bound HomeBase."""
+        try:
+            payload = await self._json(
+                f"/api/cameras/{quote(serial, safe='')}/saved-event-history", method="POST", timeout=70
+            )
+        except ValueError:
+            raise GatewayClientError("Gateway returned invalid saved event history") from None
+        events = payload.get("events")
+        if type(payload.get("truncated")) is not bool or not isinstance(events, list) or len(events) > 100:
+            raise GatewayClientError("Gateway returned invalid saved event history")
+        result = []
+        for event in events:
+            if not isinstance(event, dict):
+                raise GatewayClientError("Gateway returned invalid saved event history")
+            local_time = event.get("local_start_time")
+            utc_time = event.get("utc_start_time")
+            trigger = event.get("trigger_type")
+            if (not isinstance(local_time, str)
+                    or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}", local_time)
+                    or utc_time is not None and (not isinstance(utc_time, str)
+                        or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", utc_time))
+                    or trigger is not None and (type(trigger) is not int or not 0 <= trigger <= 65535)):
+                raise GatewayClientError("Gateway returned invalid saved event history")
+            result.append({"local_start_time": local_time, "utc_start_time": utc_time, "trigger_type": trigger})
+        return {"events": result, "truncated": payload["truncated"]}
+
     async def cloud_recordings(self, serial: str, start: int, end: int, offset: int) -> dict[str, Any]:
         """Read one local day's metadata, dropping vendor identities and media references."""
         if (type(serial) is not str or not serial or type(start) is not int
@@ -484,24 +511,71 @@ class GatewayClient:
             raise GatewayClientError("Gateway returned an invalid shared lens path")
         return self._url(path)
 
-    async def multiview_stream_url(self, station: str) -> str:
+    async def multiview_stream_url(self, station: str, *, doorbell: bool = False) -> str:
         """Ask for one NVR's native multi-view, never falling back to another route.
 
         The multi-view is native video only. Every response must name the
-        requested NVR's multi-view route and the native profile.
+        requested NVR's multi-view route and the native profile. With
+        ``doorbell`` it must be the route that wakes and shows the NVR's
+        doorbell, and without it the route that leaves the doorbell out.
         """
-        payload = await self._json(f"/api/stations/{quote(station, safe='')}/stream-token", method="POST",
-                                   payload={"profile": "native", "audio": "off"})
-        if not isinstance(payload, dict) or payload.get("profile") != "native" or payload.get("view") != "multiview":
+        request = {"profile": "native", "audio": "off", **({"doorbell": "on"} if doorbell else {})}
+        payload = await self._json(f"/api/stations/{quote(station, safe='')}/stream-token", method="POST", payload=request)
+        if (not isinstance(payload, dict) or payload.get("profile") != "native" or payload.get("view") != "multiview"
+                or (payload.get("doorbell") == "on") is not doorbell):
             raise GatewayClientError("Gateway returned an invalid multi-view path")
         path = payload.get("path")
         if not isinstance(path, str) or "\\" in path:
             raise GatewayClientError("Gateway returned an invalid multi-view path")
         parts = urlsplit(path)
+        media = "live-multiview-doorbell-native.annexb" if doorbell else "live-multiview-native.annexb"
         if (parts.scheme or parts.netloc or parts.fragment
-                or parts.path != f"/api/stations/{quote(station, safe='')}/live-multiview-native.annexb"):
+                or parts.path != f"/api/stations/{quote(station, safe='')}/{media}"):
             raise GatewayClientError("Gateway returned an invalid multi-view path")
         return self._url(path)
+
+    async def nvr_layout(self, station: str, layout: str, cells: list[tuple[str, str | None]]) -> dict[str, Any]:
+        """Place a layout of one NVR's cameras, returning its signed route and cell map.
+
+        Nothing starts on the NVR until the route is opened. Every response must
+        name this NVR's own layout route, the native profile and one cell for
+        each camera asked for. A refusal keeps only the gateway's own message.
+        """
+        try:
+            payload = await self._json(
+                f"/api/stations/{quote(station, safe='')}/layout-stream-token", method="POST",
+                payload={"layout": layout, "cells": [{"camera": camera, **({"lens": lens} if lens else {})} for camera, lens in cells]})
+        except GatewayClientError as error:
+            if error.status == 409:
+                raise GatewayClientError(str(error).removeprefix("Gateway returned HTTP 409: "), status=409) from None
+            raise
+        invalid = GatewayClientError("Gateway returned an invalid layout")
+        if (not isinstance(payload, dict) or payload.get("profile") != "native" or payload.get("view") != "layout"
+                or payload.get("layout") not in ("single", "stacked_2", "stacked_3", "grid_2x2", "grid_3x3") or not isinstance(payload.get("path"), str) or "\\" in payload["path"]):
+            raise invalid
+        parts = urlsplit(payload["path"])
+        if (parts.scheme or parts.netloc or parts.fragment
+                or parts.path != f"/api/stations/{quote(station, safe='')}/live-layout-native.annexb"):
+            raise invalid
+        sized = payload["layout"] != "single"
+        dimensions = [payload.get(key) for key in ("width", "height")]
+        grid = [payload.get(key) for key in ("rows", "columns")]
+        if (not all(type(value) is int and value > 0 for value in grid)
+                or not all(type(value) is int and value > 0 if sized else value is None for value in dimensions)):
+            raise invalid
+        asked = {camera for camera, _lens in cells}
+        placed = payload.get("cells")
+        if not isinstance(placed, list) or len(placed) != len(cells):
+            raise invalid
+        map_cells = []
+        for cell in placed:
+            if (not isinstance(cell, dict) or cell.get("camera") not in asked or cell.get("lens") not in (None, "fixed", "movable")
+                    or not all(type(cell.get(key)) is int and cell[key] >= 0 for key in ("row", "column", "x", "y"))
+                    or not all(type(cell.get(key)) is int and cell[key] > 0 if sized else cell.get(key) is None for key in ("width", "height"))):
+                raise invalid
+            map_cells.append({key: cell[key] for key in ("camera", "lens", "row", "column", "x", "y", "width", "height")})
+        return {"url": self._url(payload["path"]), "layout": payload["layout"], "width": dimensions[0], "height": dimensions[1],
+                "rows": grid[0], "columns": grid[1], "cells": map_cells}
 
     async def event_image(self, serial: str) -> bytes | None:
         """Read the latest event picture, returning None before one arrives."""

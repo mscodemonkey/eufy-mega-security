@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.291
+
+- Discover SoloCam E50 (T8180, type 315) in Home Assistant with reported battery readings and passive person alerts.
+- Keep E50 live video, event images, recordings and motion-only alerts unavailable pending separate support. Hardware confirmation of discovery and alerts is still needed.
+
+## 0.1.290
+
+- Fix compatible live streams failing at startup when the installed FFmpeg rejects an input queue option.
+- Keep failed FFmpeg processes observable for a short, finite cleanup window, with optional encrypted failure details in existing raw history.
+- Recover locally expired Eufy sign-in through the existing single recovery path and show disconnected health while recovery runs.
+- Refresh an idle NVR multi-view stream before reopening after its signed URL expires. Active viewers, recordings and preloads keep their current source.
+- The reproduced T8171 compatible-stream startup failure passed candidate first-open and reopen checks. Long-running sign-in recovery and physical NVR reopening still need ordinary-use confirmation.
+
+## 0.1.289
+
+- Let the sign-in code page request a replacement email verification code.
+- Add opt-in doorbell participation in NVR multi-view.
+- Add NVR layout cameras with an explicit cell map.
+
+## 0.1.288
+
+- Clarify labels in the Home Assistant app options.
+- Add default-off directional pan and tilt trials for standalone T8419 C210 cameras. Physical movement remains unconfirmed.
+- Add an experimental read-only action for today's saved T8417 event times on HomeBase S1. Home Assistant hardware confirmation remains outstanding.
+- Report fixed compatible-stream failure categories without logging raw FFmpeg output. Playback failure remains under investigation.
+
+## 0.1.287
+
+- Fix guest/shared-account discovery when Eufy returns no directly owned devices. The existing per-house lookup now handles that reply while retaining partial-result and failure handling.
+- Record the reported T8425 Floodlight Cam E340 live view, snapshots, motion and person results through HomeBase 3.
+
 ## 0.1.286
 
 - Correct legacy and V2 event-picture identity selection when the image header names the notified camera. Only the notified camera or station can supply the matching inventory identity. Actual T8224 picture recovery remains unconfirmed.

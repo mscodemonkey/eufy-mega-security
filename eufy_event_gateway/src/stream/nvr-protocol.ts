@@ -10,7 +10,7 @@ import { decodePpcsAac } from "./ppcs-audio.js";
 /** Fixed diagnostic stages contain no vendor messages or private connection data. */
 export type NvrTrialStage = "admission" | "region_or_authorization_rejected" | "sign" | "join" | "call" | "busy"
   | "negotiation" | "offer_compact" | "channel" | "inventory" | "identity_field_missing" | "identity_unmatched"
-  | "start" | "video" | "stop" | "cancelled" | "deadline" | "framing" | "timing" | "state";
+  | "start" | "wake" | "video" | "stop" | "cancelled" | "deadline" | "framing" | "timing" | "state" | "history";
 
 const nvrTrialReasons = [
   "call_timeout", "call_unexpected_action",
@@ -156,14 +156,15 @@ export function nvrStitchValid(stitch: unknown): stitch is NvrStitch {
 
 /**
  * The lenses a camera can show in a stitched cell, first lens first, or none
- * for a model the recorder's stitcher cannot carry. The T8214 (E340) doorbell
- * streams on its own as both its lenses stacked, but leaves its cell on
- * "Please wait…" in every grid and stack, with either sensor (measured on a
- * T8N00). The S4 can show its Fixed (0) or Movable (1) lens; every other
- * camera shows its only lens.
+ * for a model the recorder's stitcher cannot carry. The S4 can show its Fixed
+ * (0) or Movable (1) lens; every other camera shows its only lens. The T8214
+ * (E340) doorbell, on battery, shows its top lens only once it is awake: left
+ * to the stitcher it stays on "Please wait…" in every grid and stack, but
+ * started alone first on the same call it fills its cell (measured on a T8N00).
+ * So the provider leaves doorbells out of a stitch unless asked to wake them.
  */
 export function nvrStitchLenses(model: string, deviceType: number | null): readonly (0 | 1)[] {
-  if (model === "T8214" && deviceType === 94 || nvrTrialSensor(model, deviceType) === null) return [];
+  if (nvrTrialSensor(model, deviceType) === null) return [];
   return model === "T8E00" && deviceType === 301 ? [0, 1] : [0];
 }
 
@@ -178,6 +179,108 @@ export type NvrSource = 0 | 1 | "both" | NvrStitch;
 function nvrStitchStart(stitch: NvrStitch): Record<string, unknown> {
   return { stitch_mode: stitch.mode, chn_list: stitch.cells.map((cell, index) => ({ index, chn: cell.channel, sensor: cell.sensor })),
     stitch_resolution: { width: stitch.width, height: stitch.height } };
+}
+
+/**
+ * Layouts a caller may choose for a set of cameras on one NVR, each a single
+ * call. `single` is one camera's own picture: a plain start, no stitch, at the
+ * size the camera sends. Each other layout is a stitch at the size that keeps
+ * every cell 16:9 on whole pixels within H.265 level 5.1: two or three 1080p
+ * pictures stacked (`stitch_mode` 5 and 6), four 1080p cells in a 2x2 grid (2)
+ * and nine 720p cells in a 3x3 grid (3). On a T8N00 the 3x3 and 2x2 at
+ * 3840x2160 and three stacked at 1920x3240 ran in real time at 20 fps; two
+ * stacked has been measured only as the S4's two lenses at 1280x1440.
+ */
+export const NVR_LAYOUTS = {
+  single: { rows: 1, columns: 1, picture: null },
+  stacked_2: { rows: 2, columns: 1, picture: { mode: 5, width: 1920, height: 2160 } },
+  stacked_3: { rows: 3, columns: 1, picture: { mode: 6, width: 1920, height: 3240 } },
+  grid_2x2: { rows: 2, columns: 2, picture: { mode: 2, width: 3840, height: 2160 } },
+  grid_3x3: { rows: 3, columns: 3, picture: { mode: 3, width: 3840, height: 2160 } },
+} as const satisfies Record<string, { rows: number; columns: number; picture: Omit<NvrStitch, "cells"> | null }>;
+
+/** A layout by name. */
+export type NvrLayoutName = keyof typeof NVR_LAYOUTS;
+
+/** A layout asked for: its name or "auto", and each camera with its lens (null for its first, an S4's Fixed). */
+export interface NvrLayoutRequest {
+  readonly layout: NvrLayoutName | "auto";
+  readonly cells: readonly { readonly camera: string; readonly lens: 0 | 1 | null }[];
+}
+
+/** A request placed on one NVR: the plan, each cell's camera serial in order, and a key for the picture and its bindings. */
+export interface NvrLayoutAnswer {
+  readonly plan: NvrLayoutPlan;
+  readonly cameras: readonly string[];
+  readonly key: string;
+}
+
+/**
+ * Why a layout is refused before any call: the placement's own reasons, no
+ * layouts on this NVR, a camera on another NVR or none, one it can't stitch
+ * or a lens it hasn't, no free call in the budget, or the NVR busy with
+ * controls or other media.
+ */
+export type NvrLayoutCallRefusal = NvrLayoutRefusal | "unavailable" | "not_on_nvr" | "not_stitchable" | "call_budget" | "busy";
+
+/** Why a set of cells can't be placed: none, more than one call holds, too many for the layout, or one lens twice. */
+export type NvrLayoutRefusal = "no_cameras" | "too_many_cameras" | "layout_too_small" | "duplicate_camera";
+
+/**
+ * One placed cell: its channel and lens, its row and column counted from 0,
+ * and its rectangle in the picture. A `single` picture's size is the camera's
+ * own, unknown until it arrives, so its one cell has no pixel size.
+ */
+export interface NvrLayoutCell extends NvrStitchCell {
+  readonly row: number;
+  readonly column: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number | null;
+  readonly height: number | null;
+}
+
+/** A set of cells placed in a layout, and what its one call starts: one lens, or the stitch. */
+export interface NvrLayoutPlan {
+  readonly layout: NvrLayoutName;
+  readonly rows: number;
+  readonly columns: number;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly cells: readonly NvrLayoutCell[];
+  readonly source: 0 | 1 | NvrStitch;
+}
+
+/** The layout with the fewest cells that holds this many cameras, or null when no one call holds them. */
+export function nvrAutoLayout(count: number): NvrLayoutName | null {
+  return count === 1 ? "single" : count === 2 ? "stacked_2" : count === 3 ? "stacked_3" : count === 4 ? "grid_2x2"
+    : count >= 5 && count <= 9 ? "grid_3x3" : null;
+}
+
+/**
+ * Place cells in a layout ("auto" picks the cheapest for the count). Cells go
+ * in channel order, a camera's lens 0 before its lens 1, so one set always
+ * gives one picture. The NVR fills a stitch row by row in list order. A
+ * layout with more cells than cameras is allowed: the cameras take the first
+ * cells, and the NVR draws what it likes in the rest (in a 4x4 it repeated
+ * the first cell). Too few cells is refused, never truncated.
+ */
+export function nvrLayoutPlan(layout: NvrLayoutName | "auto", cells: readonly NvrStitchCell[]): NvrLayoutPlan | { readonly refusal: NvrLayoutRefusal } {
+  if (!cells.length) return { refusal: "no_cameras" };
+  if (cells.length > NVR_STITCH_CELLS[3]) return { refusal: "too_many_cameras" };
+  if (new Set(cells.map(cell => `${cell.channel}:${cell.sensor}`)).size !== cells.length) return { refusal: "duplicate_camera" };
+  const name = layout === "auto" ? nvrAutoLayout(cells.length)! : layout;
+  const { rows, columns, picture } = NVR_LAYOUTS[name];
+  if (cells.length > rows * columns) return { refusal: "layout_too_small" };
+  const ordered = [...cells].sort((a, b) => a.channel - b.channel || a.sensor - b.sensor).map(cell => ({ channel: cell.channel, sensor: cell.sensor }));
+  const cellWidth = picture ? picture.width / columns : null, cellHeight = picture ? picture.height / rows : null;
+  const placed = ordered.map((cell, index) => {
+    const row = Math.floor(index / columns), column = index % columns;
+    return { ...cell, row, column, x: column * (cellWidth ?? 0), y: row * (cellHeight ?? 0), width: cellWidth, height: cellHeight };
+  });
+  const source = picture ? { ...picture, cells: ordered } : ordered[0]!.sensor;
+  if (typeof source === "object" && !nvrStitchValid(source)) return { refusal: "layout_too_small" };
+  return { layout: name, rows, columns, width: picture?.width ?? null, height: picture?.height ?? null, cells: placed, source };
 }
 
 /**

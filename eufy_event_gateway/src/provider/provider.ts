@@ -19,10 +19,11 @@ import type { EventPictureSummary } from "../stream/homebase-event-picture.js";
 import type { EventNameHistorySummary } from "../stream/homebase-event-names.js";
 import type { LocalMotionSummary } from "../stream/local-motion-trial.js";
 import type { C31IndexSummary, C31IndexWindow } from "../stream/c31-recording-index.js";
-import type { NvrLensCall } from "../stream/native-lens-views.js";
+import type { NvrLensCall, NvrMultiViewOptions } from "../stream/native-lens-views.js";
 import type { SharedLens } from "../stream/shared-lens-views.js";
 import type { CameraSettingChange } from "./camera-settings.js";
 import type { E30LockSettingChange } from "../domain/types.js";
+import type { NvrSavedEventHistory } from "../stream/nvr-saved-event-history.js";
 import type { NvrStateSummary } from "../stream/nvr-protocol.js";
 import type { SmartLockState } from "../domain/types.js";
 import type { ModelControlTrial, ModelControlTrialAdmission, ModelControlTrialResult } from "./model-control-trials.js";
@@ -30,6 +31,7 @@ import type { CloudHistoryQuery, CloudHistoryRecord } from "../mega/cloud-histor
 import type { CloudCalendarQuery, CloudCalendarResult } from "../mega/cloud-calendar.js";
 import type { Readable } from "node:stream";
 import type { StoredRecordingSummary } from "../stream/stored-recordings.js";
+import type { NvrLayoutAnswer, NvrLayoutCallRefusal, NvrLayoutRequest } from "../stream/nvr-protocol.js";
 
 import type { CameraCapabilityManifest, CameraIdentity, CameraPresetPosition, DetectionKind, DeviceCapabilityManifest, EventReceiverState, HomeBaseState, InventoryDiagnostic, PushDiagnostic, SecuritySensorState, StreamDiagnostic, VideoCodec } from "../domain/types.js";
 
@@ -42,6 +44,13 @@ export class GeneralRtcPreparationError extends Error {
   /** Retain only a closed refusal code for one rejected request. */
   constructor(readonly stage: "admission" | "busy" | "cooldown" | "preparing") {
     super(`Video sign-in preparation ${stage}`);
+  }
+}
+
+/** A code was emailed or asked for too recently; carries only the whole seconds left to wait. */
+export class VerificationCodeCooldownError extends Error {
+  constructor(readonly retryAfterSeconds: number) {
+    super(`Eufy sent a code less than a minute ago. Check your email, or try again in ${retryAfterSeconds} seconds.`);
   }
 }
 
@@ -101,14 +110,26 @@ export interface CameraProvider {
   /** Read current exact E340/HB3 derived-view admission without opening media. */
   mainLensViewAdmitted?(serial: string): boolean;
 
+  /** Read whether one T8N00 offers layouts on request, without opening media. */
+  nvrLayoutsAdmitted?(stationSerial: string): boolean;
+
+  /** Place a requested layout and say whether a call for it could be admitted now, without placing one. */
+  nvrLayout?(stationSerial: string, request: NvrLayoutRequest): NvrLayoutAnswer | { readonly refusal: NvrLayoutCallRefusal };
+
+  /** Open one T8N00's layout on its own native call, within its call budget, replacing the NVR's open layout. */
+  openNvrLayoutCall?(stationSerial: string, request: NvrLayoutRequest): Promise<NvrLensCall>;
+
   /** Open one lens on its own native NVR call for a pane, within the NVR's call budget. */
   openNvrLensCall?(serial: string, lens: SharedLens): Promise<NvrLensCall>;
 
   /** Read whether one T8N00 offers its multi-view camera, without opening media. */
   nvrMultiViewAdmitted?(stationSerial: string): boolean;
 
-  /** Open one T8N00's stitched multi-view on its own native call, within its call budget. */
-  openNvrMultiViewCall?(stationSerial: string): Promise<NvrLensCall>;
+  /**
+   * Open one T8N00's stitched multi-view on its own native call, within its
+   * call budget. With `doorbell`, its doorbells take their cells and are woken first.
+   */
+  openNvrMultiViewCall?(stationSerial: string, options?: NvrMultiViewOptions): Promise<NvrLensCall>;
 
 
   /**
@@ -171,6 +192,9 @@ export interface CameraProvider {
 
   /** Query private NVR settings once, retiring the exclusive session before returning. */
   readNvrStateTrial?(serial: string, signal: AbortSignal): Promise<NvrStateSummary>;
+
+  /** Read the station's current-day saved timestamps for one camera, without media. */
+  readNvrSavedEventHistory?(serial: string, signal: AbortSignal): Promise<NvrSavedEventHistory>;
 
   /** List default-off exact-model trials, independently of verified capabilities. */
   modelControlTrials?(serial: string): readonly ModelControlTrial["action"][];
@@ -295,4 +319,10 @@ export interface CaptchaProvider {
   isVerificationRequired(): boolean;
   submitCaptcha(answer: string): Promise<void>;
   submitVerification(code: string): Promise<void>;
+
+  /** Ask Eufy to email a replacement code while a verification is pending. */
+  requestVerificationCode?(): Promise<void>;
+
+  /** Whole seconds until a replacement code may be requested; 0 when it may be requested now. */
+  verificationCodeRequestDelaySeconds?(): number;
 }

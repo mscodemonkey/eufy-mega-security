@@ -9,6 +9,7 @@
  * declines unused media, with no data-channel inventory or control requests.
  * Vendor assets and captures are not dependencies, and hardware needs testing.
  */
+import { nextNvrSavedEventTransaction, nvrSavedEventReply, nvrSavedEventRequest, type NvrSavedEventHistory } from "./nvr-saved-event-history.js";
 import { observeRawPeer, observeRawDataChannel } from "../diagnostics/raw-rtc.js";
 import { observeRawSocket } from "../diagnostics/raw-network.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -50,6 +51,11 @@ const XZYH = Buffer.from("XZYH");
 
 // The slowest measured camera, a doorbell, gave its first picture in 3.4 seconds.
 const SWITCH_PICTURE_MILLISECONDS = 8_000;
+
+// A doorbell that sends no picture, no receipt or a refusal to its first wake is
+// stopped and started once more on the same call. Each start has the window above,
+// so a wake costs at most two windows and two stops before the stitched start.
+const WAKE_ATTEMPTS = 2;
 
 // For several seconds after a call on it hangs up, the NVR ignores a new call and
 // never answers it later. It answers the same call sent again once it is ready, as
@@ -126,6 +132,9 @@ export interface NvrRtcOptions {
 
   /** Provider-admitted receive-only connection. Media and all control/trial methods are unavailable. */
   readonly modeObserver?: boolean;
+
+  /** Provider-admitted, dedicated station call for one current-day history read. */
+  readonly historyOnly?: boolean;
   readonly station: string;
   readonly camera: string;
   readonly channel: number;
@@ -153,6 +162,19 @@ export interface NvrRtcOptions {
    * A stitched call carries video only: no audio, controls or trials.
    */
   readonly cells?: readonly NvrCellCamera[];
+
+  /**
+   * Channels among a stitch's cells to start alone first, in order, on this
+   * call: battery doorbells, which the recorder's stitcher carries but does
+   * not wake. Only with a stitched `sensor`, each one of its cells, once.
+   */
+  readonly wake?: readonly number[];
+
+  /**
+   * Each woken cell's milliseconds from its first start to its first picture, or
+   * null when none came in time, and how many starts it took (1, or 2 after a retry).
+   */
+  readonly onWake?: (firstPicture: number | null, attempts: number) => void;
   readonly administrator: string;
 
   /** Freshly bound administrator display name required by the closed guard command. */
@@ -201,8 +223,8 @@ export interface NvrRtcOptions {
 }
 
 /** The camera a live call moves to, and the provider ownership that moves with it. */
-export type NvrSwitchTarget = Pick<NvrRtcOptions, "camera" | "channel" | "cameraType" | "sensor" | "cells" | "liveControls" | "panReceiptOnly"
-  | "signal" | "current" | "ready" | "audio" | "onEffectiveMode" | "onTimings">;
+export type NvrSwitchTarget = Pick<NvrRtcOptions, "camera" | "channel" | "cameraType" | "sensor" | "cells" | "wake" | "onWake" | "liveControls"
+  | "panReceiptOnly" | "signal" | "current" | "ready" | "audio" | "onEffectiveMode" | "onTimings">;
 
 interface PendingRequest {
   readonly strict?: boolean;
@@ -296,6 +318,17 @@ export interface NvrRtcStats {
   /** Signalling sockets retired after read-only discovery, while the RTC observer remains active. */
   signallingClosuresAfterModeObservation: number;
   stopUnconfirmed: number;
+
+  /**
+   * Starts of doorbells alone before a stitch, retries included; doorbells whose
+   * first picture came in time, and those whose did not after their retry; retries;
+   * and doorbells whose picture came only on the retry.
+   */
+  wakeStarts: number;
+  wakePictures: number;
+  wakeMissed: number;
+  wakeRetries: number;
+  wakeRetryPictures: number;
   channel0Frames: number;
   channel1Frames: number;
   channel2Frames: number;
@@ -322,12 +355,15 @@ export function widenNvrReceiveBuffers(peer: RTCPeerConnection): void {
 
 /**
  * True when a stitched source names a camera for each of its cells, in order,
- * starting with the session's own camera, and asks for nothing but video; and
- * when any other source names no cells.
+ * starting with the session's own camera, wakes only its own cells, once each,
+ * and asks for nothing but video; and when any other source names no cells
+ * and wakes nothing.
  */
 function nvrCellsBound(options: NvrRtcOptions): boolean {
-  const { sensor, cells } = options;
-  if (typeof sensor !== "object") return cells === undefined;
+  const { sensor, cells, wake } = options;
+  if (typeof sensor !== "object") return cells === undefined && wake === undefined;
+  if (wake !== undefined && (!Array.isArray(wake) || new Set(wake).size !== wake.length
+    || !wake.every(channel => sensor.cells.some(cell => cell.channel === channel)))) return false;
   return !!cells && cells.length === sensor.cells.length && cells.every((cell, index) => cell.channel === sensor.cells[index]!.channel)
     && cells[0]!.camera === options.camera && cells[0]!.channel === options.channel && cells[0]!.cameraType === options.cameraType
     && !options.audio && !options.liveControls && !options.modeObserver && !options.powerTrial && !options.guardTrial && !options.e10RtpTrial;
@@ -357,7 +393,7 @@ export class NvrRtcSession {
   readonly stats: NvrRtcStats = { packets: 0, frames: 0, video: 0, controlPackets: 0, rejected: 0,
     segmentNotEchoed: 0, staleReplies: 0, startReceiptWrongChannel: 0, startReceiptWrongSegment: 0, startReceiptOtherCommand: 0, startReceiptWrongInnerCommand: 0, startReceiptAcknowledged: 0, startReceiptRejected: 0, startReceiptMalformedJson: 0, ignoredAudio: 0, audio: 0, rejectedAudio: 0, ignoredUnknownMedia: 0,
     applicationSequenceRecoveries: 0, videoSequenceRecoveries: 0, callsRepeated: 0, inventoryRepeated: 0, signallingClosuresAfterVideo: 0, e10SignallingHangupsAfterVideo: 0, signallingPingsQueued: 0, signallingPingResponses: 0, signallingPingQueueFailures: 0, e10LocalRelaySelected: -1, e10RemoteRelaySelected: -1, e10IceRequests: 0, e10IceResponses: 0, e10ConsentRequests: 0, e10IceFailed: -1, e10DtlsFailed: -1, signallingClosuresAfterModeObservation: 0, stopUnconfirmed: 0,
-    reorderTimeoutChannel: -1, reorderTimeoutExpected: -1, reorderTimeoutWaiting: -1,
+    wakeStarts: 0, wakePictures: 0, wakeMissed: 0, wakeRetries: 0, wakeRetryPictures: 0, reorderTimeoutChannel: -1, reorderTimeoutExpected: -1, reorderTimeoutWaiting: -1,
     reorderTimeoutAgeMs: 0, reorderTimeoutQueued: 0,
     channel0Frames: 0, channel1Frames: 0, channel2Frames: 0, channel3Frames: 0, channel4Frames: 0, channel5Frames: 0 };
   readonly #abort = new AbortController();
@@ -393,6 +429,7 @@ export class NvrRtcSession {
   #socket: WebSocket | null = null;
   #peer: RTCPeerConnection | null = null;
   #pending: PendingRequest | null = null;
+  #historyPending: { notify: (bytes: Buffer, channel: number) => void; cancel: () => void } | null = null;
   #segment = 0;
   #lifetimeStartedAt = 0;
   #settingsFlight: Promise<NvrLiveSettings> | null = null;
@@ -431,6 +468,12 @@ export class NvrRtcSession {
   #inventory: Record<string, unknown> | null = null;
   #switchPicture: { readonly resolve: () => void; readonly reject: (error: Error) => void } | null = null;
 
+  /**
+   * The doorbell being started alone before a stitch. Its pictures only show
+   * it is awake: none reaches a viewer, and none counts as the stitch's.
+   */
+  #waking: { readonly channel: number; pictured: boolean; notify: (() => void) | null } | null = null;
+
   /** Fixed S1 first-picture bound, independent of a delayed timer or start receipt. */
   #firstPictureDeadline: number | null = null;
   #authenticated = false;
@@ -466,6 +509,9 @@ export class NvrRtcSession {
     if (!["security-smart.eufylife.com", "security-smart-eu.eufylife.com", "security-smart-ie.eufylife.com"].includes(options.context.host)) throw new NvrTrialError("admission");
     this.#maximumLifetimeMilliseconds = options.maximumLifetimeMilliseconds === null ? null
       : options.maximumLifetimeMilliseconds ?? 75_000;
+    if (options.historyOnly && (this.#maximumLifetimeMilliseconds === null || options.cameraType !== 105
+      || options.station === options.camera || options.audio || options.liveControls || options.e10RtpTrial
+      || options.powerTrial || options.guardTrial || options.modeObserver || options.cells)) throw new NvrTrialError("admission");
     if (options.modeObserver && (this.#maximumLifetimeMilliseconds !== null || !options.onEffectiveMode
       || options.powerTrial || options.guardTrial || options.liveControls)) throw new NvrTrialError("admission");
     if (this.#maximumLifetimeMilliseconds === null ? options.powerTrial || options.guardTrial
@@ -525,6 +571,7 @@ export class NvrRtcSession {
    * remains separate. Rejection, cancellation and stale ownership still fail.
    */
   async start(): Promise<void> {
+    if (this.options.historyOnly) throw new NvrTrialError("admission");
     if (this.options.modeObserver) throw new NvrTrialError("admission");
     if (this.options.powerTrial || this.options.guardTrial) throw this.options.guardTrial
       ? new NvrGuardError("admission") : new NvrPowerError("admission");
@@ -536,6 +583,7 @@ export class NvrRtcSession {
       return;
     }
     this.options.ready(this.output, () => this.#codec, this.options.audio ? this.#audioOutput : undefined);
+    await this.#wakeCells();
     this.#stage = "start";
     const pictureDeadline = this.options.s1FirstPictureGrace && this.options.cameraType === 89 && this.options.sensor === 0
       ? performance.now() + 20_000 : undefined;
@@ -628,13 +676,13 @@ export class NvrRtcSession {
     const observer = this.canTakeOver(this.options.station);
     const parked = !observer && this.idle;
     if (!observer && !parked && !this.switchable) throw new NvrTrialError("admission");
-    const { cells: _previousCells, ...binding } = this.options;
+    const { cells: _previousCells, wake: _previousWake, onWake: _previousOnWake, ...binding } = this.options;
     if (!nvrCellsBound({ ...binding, ...target, modeObserver: false })) throw new NvrTrialError("admission");
     this.#switching = true;
     this.#parked = false;
     this.options.signal.removeEventListener("abort", this.#externalAbort);
 
-    // The observer's own mode callback must not survive into the view, nor a stitch's cells into a single camera.
+    // The observer's own mode callback must not survive into the view, nor a stitch's cells or wakes into a single camera.
     this.options = { ...binding, ...target, ...observer ? { modeObserver: false, onEffectiveMode: target.onEffectiveMode } : {} };
     this.options.signal.addEventListener("abort", this.#externalAbort, { once: true });
     const previous = this.#output, previousAudio = this.#audioOutput;
@@ -655,6 +703,7 @@ export class NvrRtcSession {
     this.#guard();
     this.#resetVideo();
     this.#switching = false;
+    await this.#wakeCells();
     this.#stage = "start";
     const requested = performance.now();
 
@@ -683,6 +732,60 @@ export class NvrRtcSession {
       this.#switchPicture = { resolve: () => { clearTimeout(timer); this.#switchPicture = null; resolve(); },
         reject: error => { clearTimeout(timer); this.#switchPicture = null; reject(error); } };
     });
+  }
+
+  /**
+   * Start each doorbell a stitch wakes alone first, on this call, so it is
+   * already streaming when the stitched start asks for it. The recorder's
+   * stitcher carries a battery doorbell's picture but does not wake it: one
+   * started first fills its cell, and one asleep stays on "Please wait…"
+   * (measured on a T8N00 with a T8214). Each waits for its first picture within
+   * the window a switch gives a slow camera, then is stopped. A doorbell that
+   * refuses or sends no picture in time is stopped all the same and left to
+   * the stitch, so its cell may stay blank but the stitch still starts. Only
+   * cancellation, a lost call or an unanswered stop ends the call here.
+   */
+  async #wakeCells(): Promise<void> {
+    for (const channel of this.options.wake ?? []) {
+      const requested = performance.now();
+      let firstPicture: number | null = null, attempts = 0;
+      while (firstPicture === null && attempts < WAKE_ATTEMPTS) {
+        this.#guard();
+        if (attempts++ > 0) this.stats.wakeRetries++;
+        const waking = { channel, pictured: false, notify: null as (() => void) | null };
+        this.#waking = waking;
+        this.stats.wakeStarts++;
+        this.#stage = "wake";
+        const started = performance.now();
+        try {
+
+          // A picture can come before the start's receipt, so it satisfies the start as well.
+          await this.#request(1003, SWITCH_PICTURE_MILLISECONDS, false, false, undefined, { channel, sensor: 0 });
+          if (!waking.pictured) {
+            await new Promise<void>(resolve => {
+              const timer = setTimeout(resolve, Math.max(0, started + SWITCH_PICTURE_MILLISECONDS - performance.now()));
+              waking.notify = () => { clearTimeout(timer); resolve(); };
+            });
+          }
+          if (waking.pictured) firstPicture = Math.round(performance.now() - requested);
+        } catch (error) {
+          if (this.#retired || this.options.signal.aborted || !this.options.current()) throw error;
+        } finally { waking.notify = null; }
+        this.#guard();
+
+        // Stopped whether or not it woke: a retry, like the stitch, starts from a stopped call.
+        this.#stage = "stop";
+        await this.#request(1004, 1500);
+        this.#waking = null;
+        this.#resetVideo();
+      }
+      if (firstPicture === null) this.stats.wakeMissed++;
+      else {
+        this.stats.wakePictures++;
+        if (attempts > 1) this.stats.wakeRetryPictures++;
+      }
+      try { this.options.onWake?.(firstPicture, attempts); } catch { /* Diagnostics must never prevent the stitch. */ }
+    }
   }
 
   /**
@@ -965,6 +1068,49 @@ export class NvrRtcSession {
     if (error) pending.reject(error); else pending.resolve();
   }
 
+  /** Read one station response without camera discovery, media start or a state change. */
+  async readSavedEventHistory(): Promise<NvrSavedEventHistory> {
+    if (!this.options.historyOnly || this.#started) throw new NvrTrialError("admission");
+    await this.#connectAndDiscover();
+    this.#guard();
+    this.#stage = "history";
+    const channel = this.#channels.get("WebrtcDataChannel");
+    if (channel?.readyState !== "open" || channel.bufferedAmount > 1024 * 1024) throw new NvrTrialError("history");
+    const transaction = nextNvrSavedEventTransaction();
+    const segment = ++this.#segment;
+    const request = nvrSavedEventRequest(this.options.administrator, segment, transaction);
+    let packets: Buffer[];
+    try { packets = nvrPackets(request, this.#outSequence++ % 65536, Date.now()); }
+    finally { request.fill(0); }
+    return new Promise((resolve, reject) => {
+      const finish = (result: NvrSavedEventHistory | NvrTrialError): void => {
+        clearTimeout(timer); this.#historyPending = null;
+        if (result instanceof NvrTrialError) reject(result); else resolve(result);
+      };
+      const timer = setTimeout(() => finish(new NvrTrialError("history")), 15_000);
+      this.#historyPending = {
+        cancel: () => finish(new NvrTrialError("cancelled")),
+        notify: (bytes, link) => {
+          try {
+            this.#guard();
+            if (link === 0 && bytes.subarray(0, 4).equals(XZYH)) {
+              const ack = nvrApplication(bytes);
+              if (ack.command === 1350 && ack.segment === segment && ack.stream !== 0
+                && ack.payload.length >= 4 && ack.payload.readInt32LE(0) !== 0) {
+                finish(new NvrTrialError("history"));
+              }
+              return;
+            }
+            const result = nvrSavedEventReply(bytes, link, transaction, this.options.camera);
+            if (result) finish(result);
+          } catch (error) { finish(error instanceof NvrTrialError ? error : new NvrTrialError("history")); }
+        },
+      };
+      try { for (const packet of packets) channel.send(packet); }
+      catch { finish(new NvrTrialError("history")); }
+    });
+  }
+
   async #connectAndDiscover(): Promise<void> {
     if (this.#started || this.options.signal.aborted) throw new NvrTrialError("cancelled");
     this.#started = true;
@@ -991,7 +1137,7 @@ export class NvrRtcSession {
       this.#socket.on("close", () => {
         if (!this.#retired && !this.#canRetireSignalling()) this.#fail(this.#stage, "signalling_closed");
       });
-      observeRawSocket(this.#socket, "nvr_rtc_signal", "ws");
+      if (!this.options.historyOnly) observeRawSocket(this.#socket, "nvr_rtc_signal", "ws");
       this.#socket.on("message", data => {
         if (this.#retired) return;
         if (++this.#operations > 32) { this.#fail("negotiation", "signalling_queue_limit"); return; }
@@ -1005,7 +1151,7 @@ export class NvrRtcSession {
       await this.close();
       throw error instanceof NvrTrialError ? error : new NvrTrialError(this.#stage);
     } finally { clearTimeout(timer); }
-    if (this.#e10Offer) { this.#guard(); return; }
+    if (this.#e10Offer || this.options.historyOnly) { this.#guard(); return; }
     this.#stage = "inventory";
     let discovery: Record<string, unknown>;
     try { discovery = await this.#request(9100, 5000); }
@@ -1031,6 +1177,7 @@ export class NvrRtcSession {
     if (this.#closing) return this.#closing;
     this.#livePending?.reject(new NvrLiveControlError("outcome_unknown", "dispatch"));
     this.#retired = true;
+    this.#historyPending?.cancel();
     if (this.#modeObserved) {
       this.#modeObserved = false;
       try { this.options.onEffectiveMode?.(null); } catch { /* State listeners must not prevent retirement. */ }
@@ -1106,6 +1253,7 @@ export class NvrRtcSession {
     this.#readyReject?.(error);
     this.#livePending?.reject(new NvrLiveControlError("outcome_unknown", "dispatch"));
     this.#switchPicture?.reject(error);
+    this.#waking?.notify?.();
     this.#pending?.reject(error);
     this.output.destroy(error);
     this.#audioOutput.end();
@@ -1240,7 +1388,7 @@ export class NvrRtcSession {
       this.#markTiming("offer");
       let peer: RTCPeerConnection;
       try { peer = this.#peer = this.dependencies.peer(this.#turn, this.#e10Offer ?? undefined);
-        observeRawPeer(peer, { station: this.options.station, camera: this.options.camera }); }
+        if (!this.options.historyOnly) observeRawPeer(peer, { station: this.options.station, camera: this.options.camera }); }
       catch { throw new NvrTrialError("negotiation", "peer_setup"); }
       peer.connectionStateChange.subscribe(state => { this.#retainE10PeerEvidence(); if (state === "failed" || state === "disconnected") this.#fail(this.#stage, state === "failed" ? "peer_failed" : "peer_disconnected"); });
       peer.onIceCandidate.subscribe(candidate => {
@@ -1379,7 +1527,7 @@ export class NvrRtcSession {
       } catch { this.#fail("channel"); }
     };
     channel.onclose = () => { if (!this.#retired) this.#fail("channel"); };
-    observeRawDataChannel(channel, { station: this.options.station, camera: this.options.camera });
+    if (!this.options.historyOnly) observeRawDataChannel(channel, { station: this.options.station, camera: this.options.camera });
     channel.onmessage = event => {
       if (this.#retired && this.#pending?.command !== 1004) return;
       if (!Buffer.isBuffer(event.data)) { this.stats.rejected++; return; }
@@ -1414,6 +1562,10 @@ export class NvrRtcSession {
     // Exact heartbeat echoes carry no camera identity and may arrive on any channel.
     if (packet.equals(HEARTBEAT_ECHO)) { this.stats.controlPackets++; return; }
     if (packet.length >= 5 && packet.subarray(0, 4).toString() === "PTCS" && packet[4] !== 3) { this.stats.controlPackets++; return; }
+    if (this.options.historyOnly && packet.subarray(0, 4).equals(XZYH)) {
+      this.#historyPending?.notify(packet, 0);
+      return;
+    }
     const result = this.#reassembler.push(packet, this.#now());
     if (result.status === "rejected") {
       if (result.reason !== "replay" && ++this.stats.rejected >= 32) {
@@ -1525,6 +1677,10 @@ export class NvrRtcSession {
 
   #frame(bytes: Buffer, transportChannel: number): void {
     this.stats.frames++;
+    if (this.options.historyOnly) {
+      this.#historyPending?.notify(bytes, transportChannel);
+      return;
+    }
     const frame = nvrApplication(bytes);
     const mode = nvrEffectiveModeBroadcast(frame, transportChannel);
     if (mode) {
@@ -1550,6 +1706,15 @@ export class NvrRtcSession {
     if (frame.command === 1303) { this.stats.ignoredUnknownMedia++; return; }
     if (frame.command === 1300) {
       if (!this.#startSent || this.#retired || this.#switching) return;
+      if (this.#waking) {
+        const video = nvrVideo(frame, this.#waking.channel);
+        if (this.#waking.pictured || !hasCodedPicture(video.bytes, video.codec)) return;
+        this.#waking.pictured = true;
+        const pending = this.#pending;
+        if (pending?.command === 1003) { this.#pending = null; clearTimeout(pending.timer); pending.resolve({}); }
+        this.#waking.notify?.();
+        return;
+      }
       if (!this.#startVideoObserved && this.#firstPictureDeadline !== null && performance.now() >= this.#firstPictureDeadline) {
         throw new NvrTrialError(this.#stage, this.#stage === "start" ? "start_receipt_timeout" : "unspecified");
       }
@@ -1682,7 +1847,13 @@ export class NvrRtcSession {
     clearTimeout(pending.timer); this.#pending = null;
   }
 
-  #request(command: 9100 | 1003 | 1004 | 1103, timeout: number, closing = false, strict = false, pictureDeadline?: number): Promise<Record<string, unknown>> {
+  /**
+   * Send one request and settle on its receipt or reply. `camera` starts that
+   * channel and lens alone instead of this call's own source: a doorbell's
+   * wake, which asks for no audio and is not this call's media request.
+   */
+  #request(command: 9100 | 1003 | 1004 | 1103, timeout: number, closing = false, strict = false, pictureDeadline?: number,
+    camera?: { readonly channel: number; readonly sensor: 0 | 1 }): Promise<Record<string, unknown>> {
     if (this.options.modeObserver && command !== 9100) return Promise.reject(new NvrTrialError("admission"));
     if (!closing) this.#guard();
     if (this.#pending || this.#livePending || this.#segment >= 254 || this.options.liveControls && command !== 1004 && this.#segment >= 252) return Promise.reject(new NvrTrialError(this.#stage));
@@ -1726,9 +1897,10 @@ export class NvrRtcSession {
       this.#pending = { command, segment, resolve, reject, timer, strict, deadline: performance.now() + timeout };
       if (command === 1003) this.#startSent = true;
       try {
-        const audio = command === 1003 && this.options.audio ? nvrAudioChannel(this.options.channel) : -1;
-        for (const packet of nvrPackets(nvrCommand(this.options.administrator, command, segment, this.options.channel, this.options.sensor ?? 1, audio), this.#outSequence++ % 65536, Date.now())) channel.send(packet);
-        if (command === 1003) this.#markTiming("mediaRequest");
+        const audio = command === 1003 && this.options.audio && !camera ? nvrAudioChannel(this.options.channel) : -1;
+        const start = camera ?? { channel: this.options.channel, sensor: this.options.sensor ?? 1 };
+        for (const packet of nvrPackets(nvrCommand(this.options.administrator, command, segment, start.channel, start.sensor, audio), this.#outSequence++ % 65536, Date.now())) channel.send(packet);
+        if (command === 1003 && !camera) this.#markTiming("mediaRequest");
       } catch { clearTimeout(timer); this.#pending = null; reject(new NvrTrialError(this.#stage)); }
     });
   }

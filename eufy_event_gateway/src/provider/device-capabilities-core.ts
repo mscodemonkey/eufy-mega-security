@@ -14,6 +14,7 @@ import { DOORBELL_CAPABILITY_CORE } from "./doorbell-capability-core.js";
 import { HOMEBASE_CAPABILITY_CORE, HOMEBASE_DEVICE_TYPES } from "./homebase-capability-core.js";
 import { ENTRY_SENSOR_HEALTH_CAPABILITY_CORE, SENSOR_CAPABILITY_CORE, SENSOR_DEVICE_TYPES } from "./sensor-capability-core.js";
 import { GENERATED_CAMERA_EVENT_PROFILES, type CameraEventProfileId } from "./devices/generated-catalogue.js";
+import { isE50 } from "./e50-profile.js";
 import { isT8442Camera } from "./t8442-profile.js";
 import { CARE_MONITOR_CAPABILITY_ROWS, isCareBabyMonitor } from "./care-monitor.js";
 
@@ -38,6 +39,9 @@ export interface DeviceCapabilityOptions {
 /** Check the existing camera admission boundary before offering camera paths. */
 export function isSupportedCameraType(device: { readonly category: string | null; readonly model: string; readonly deviceType: number | null }): boolean {
   if (device.category !== "eufy_security") return false;
+
+  // The E50 uses its own passive profile before any generic camera path.
+  if (device.model.toUpperCase() === "T8180" || device.deviceType === 315) return false;
 
   if (device.model.toUpperCase() === "T8215" || device.deviceType === 97) {
     return device.model.toUpperCase() === "T8215" && device.deviceType === 97;
@@ -133,21 +137,20 @@ export function describeCameraCapabilities(device: CapabilityInventoryRow, optio
         ...(options.streamSupported ? [{ id: "liveVideo", kind: "stream", unit: null, evidence: "ppcs-route" } as const] : [])],
       matrix, unmappedParamIds: device.paramTypes.slice(0, 128), unmappedParamCount: device.paramTypes.length };
   }
-  const acceptedAsCamera = isSupportedCameraType(device);
-  const reason = acceptedAsCamera ? "supported-camera-type"
+  const e50 = isE50(device);
+  const acceptedAsCamera = e50 || isSupportedCameraType(device);
+  const reason = e50 ? "exact-e50-profile" : acceptedAsCamera ? "supported-camera-type"
     : device.category !== "eufy_security" ? "non-security-category"
       : KNOWN_CAMERA_DEVICE_TYPES.has(device.deviceType ?? -1) ? "catalogued-camera-type"
         : "unrecognized-camera-type";
   const capabilities: CameraCapability[] = [];
   const mainsSentinel = hasMainsBatterySentinel(device.model) || isT8442Camera(device);
   if (acceptedAsCamera) {
-    capabilities.push(
-      { id: "motion", kind: "event", unit: null, evidence: "gateway" },
-      { id: "person", kind: "event", unit: null, evidence: "gateway" },
-      { id: "retainedImage", kind: "image", unit: null, evidence: "gateway" },
-    );
-    if (options.doorbellSupported) capabilities.push({ id: "doorbellPress", kind: "event", unit: null, evidence: "gateway" });
-    if (options.streamSupported) capabilities.push({ id: "liveVideo", kind: "stream", unit: null, evidence: "ppcs-route" });
+    if (!e50) capabilities.push({ id: "motion", kind: "event", unit: null, evidence: "gateway" });
+    capabilities.push({ id: "person", kind: "event", unit: null, evidence: "gateway" });
+    if (!e50) capabilities.push({ id: "retainedImage", kind: "image", unit: null, evidence: "gateway" });
+    if (!e50 && options.doorbellSupported) capabilities.push({ id: "doorbellPress", kind: "event", unit: null, evidence: "gateway" });
+    if (!e50 && options.streamSupported) capabilities.push({ id: "liveVideo", kind: "stream", unit: null, evidence: "ppcs-route" });
 
     // Inventory carries only the existence of this battery read. Fresh values
     // and Home Assistant reporting remain separate work.
@@ -162,6 +165,7 @@ export function describeCameraCapabilities(device: CapabilityInventoryRow, optio
   const peerRouteReady = options.routeReady ?? options.streamSupported;
   const matrix = CAMERA_CAPABILITY_CORE.map((entry) => {
     const row = evaluateCoreEntry(entry, observed, acceptedAsCamera, peerRouteReady, mainsSentinel);
+    if (e50 && entry.family !== "battery" && entry.id !== "person_detection.person_event") return { ...row, offerable: false };
     return entry.id === "camera.night_vision" && options.homeBaseAttached !== true && options.standaloneNightVisionSupported !== true
       ? { ...row, offerable: false }
       : row;

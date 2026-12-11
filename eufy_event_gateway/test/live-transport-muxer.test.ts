@@ -1,11 +1,14 @@
 /**
  * Checks actual FFmpeg live multiplexing, muted-camera fallback and viewer cleanup.
- * These tests own synthetic video/audio and temporary processes. No camera,
+ * These tests own synthetic video/audio, temporary executables and processes. No camera,
  * filesystem media or account state enters the transport boundary.
  */
 import { markS340LiveFrameClock } from "../src/stream/live-frame-clock.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import type { OutgoingHttpHeaders, ServerResponse } from "node:http";
 import { performance } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
@@ -348,4 +351,78 @@ test("disconnect during the first clocked write cannot rearm output or write mor
   assert.equal(closed, 1);
   assert.equal(writes, 1);
   assert.deepEqual(failures, []);
+});
+
+test("process failure releases viewer ownership before its finite stderr drain reports", { timeout: 5000 }, async () => {
+  const response = new Response(), failures: string[] = [];
+  response.resume();
+  let closed = 0;
+  const muxer = new LiveTransportMuxer(response as unknown as ServerResponse, () => closed++, 20, reason => {
+    assert.equal(closed, 1);
+    assert.equal(muxer.videoInput.destroyed, true);
+    assert.equal(response.writableEnded, true);
+    failures.push(reason);
+  });
+  try {
+    muxer.acceptAudio(media(true));
+    muxer.videoInput.write(media(false));
+    muxer.close("audio_input_error");
+    assert.equal(closed, 1);
+    assert.equal(muxer.videoInput.destroyed, true);
+    assert.equal(response.writableEnded, true);
+    assert.deepEqual(failures, []);
+    await delay(350);
+    assert.equal(failures.length, 1);
+    assert.match(failures[0]!, /^(audio_input_error_stderr_(absent|unclassified|late_unclassified)|ffmpeg_[a-z_]+)$/);
+    muxer.close("audio_input_error");
+    await delay(10);
+    assert.equal(failures.length, 1);
+  } finally { muxer.close(); }
+});
+
+test("compatible audio and video work when FFmpeg refuses input queue options", { timeout: 15_000 }, async () => {
+  const located = spawnSync("which", ["ffmpeg"], { encoding: "utf8" });
+  assert.equal(located.status, 0);
+  const real = "'" + located.stdout.trim().replaceAll("'", "'\\''") + "'";
+  const video = media(false), audio = media(true);
+  const directory = await mkdtemp(join(tmpdir(), "ffmpeg-input-options-"));
+  const originalPath = process.env.PATH;
+  const response = new Response(), chunks: Buffer[] = [], failures: string[] = [];
+  response.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+  const muxer = new LiveTransportMuxer(response as unknown as ServerResponse, () => undefined, 20,
+    reason => failures.push(reason));
+  try {
+    await writeFile(join(directory, "ffmpeg"), `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-thread_queue_size" ]; then
+    echo 'Option thread_queue_size cannot be applied to input url pipe:0' >&2
+    exit 1
+  fi
+done
+exec ${real} "$@"
+`, { mode: 0o700 });
+
+    // Only this isolated test process sees the shim; real FFmpeg still handles all media.
+    process.env.PATH = directory + delimiter + originalPath;
+    muxer.acceptAudio(audio);
+    muxer.videoInput.write(video);
+    for (let index = 0; index < 40; index++) {
+      await delay(50);
+      muxer.videoInput.write(video.subarray(Math.floor(index * video.length / 40), Math.floor((index + 1) * video.length / 40)));
+    }
+    for (let attempt = 0; attempt < 100 && Buffer.concat(chunks).length < 10_000; attempt++) await delay(20);
+    const output = Buffer.concat(chunks);
+    assert.ok(output.length >= 10_000, `No compatible output: ${failures.join(",")}`);
+    const probe = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name", "-of", "json", "-i", "pipe:0"], { input: output });
+    assert.equal(probe.status, 0);
+    const codecs = JSON.parse(probe.stdout.toString()).streams.map((stream: { codec_name: string }) => stream.codec_name);
+    assert.ok(codecs.includes("h264"));
+    assert.ok(codecs.includes("aac"));
+    assert.deepEqual(failures, []);
+  } finally {
+    muxer.close();
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    await rm(directory, { recursive: true, force: true });
+  }
 });

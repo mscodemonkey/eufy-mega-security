@@ -22,7 +22,7 @@ After the app starts, open **Settings > Devices & services**. Home Assistant sho
 
 HomeBase commands are not optimistic. The app sends each command once, waits for its acknowledgement, and reads the device again before Home Assistant shows the new value. A HomeBase security command stops camera media using the same station before it runs. HomeBase and camera sirens expose bounded trigger and explicit stop controls when their command capability is reported.
 
-Mega events and native camera transport use the gateway's Mega session. If Eufy requests a CAPTCHA or sends an email code, open the app's **Web UI** and complete the prompt. The authenticated session persists in the app's private data volume, so routine upgrades and restarts do not repeat the challenge.
+Mega events and native camera transport use the gateway's Mega session. If Eufy requests a CAPTCHA or sends an email code, open the app's **Web UI** and complete the prompt. If the code expires or does not arrive, select **Send a new code** there and enter the code from the newest email, because each new code replaces the one before. The button counts down until it can be used, at most once a minute. The authenticated session persists in the app's private data volume, so routine upgrades and restarts do not repeat the challenge.
 
 The gateway-only PPCS probe has produced real H.264 and JPEG bytes for the test account's wired T8210 and USB-C-powered T817L. In v0.1.14, the companion integration exposes that transport through live camera views plus `capture_snapshot` and `record_clip`. A battery camera that is asleep or out of charge can complete the handshake without sending video; record its power state before treating that result as a software failure.
 

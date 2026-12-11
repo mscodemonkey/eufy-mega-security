@@ -6,6 +6,7 @@ fixtures own discovery, stream URLs and renewals, never a gateway or an NVR.
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +45,10 @@ class Camera:
         self.stream_options = {}
         self.stream = None
 
+    async def async_create_stream(self):
+        """Return HA's cached stream while the real entity owns renewal decisions."""
+        return self.stream
+
 
 def namespace():
     """Compile the real multi-view class and the platform's discovery."""
@@ -55,7 +60,8 @@ def namespace():
     features.STREAM = 2
     env = {"EufyStationEntity": StationEntity, "Camera": Camera, "CameraEntityFeature": features,
            "GatewayClientError": GatewayError, "HomeAssistantError": GatewayError, "CONF_USE_WALLCLOCK_AS_TIMESTAMPS": "wallclock",
-           "Path": Path, "_LOGGER": SimpleNamespace(debug=lambda *args: None)}
+           "Path": Path, "asyncio": asyncio, "STREAM_URL_RENEWAL_TIMEOUT": 10,
+           "_LOGGER": SimpleNamespace(debug=lambda *args: None)}
     exec(compile(ast.Module(body=[n for n in tree.body if getattr(n, "name", None) in names], type_ignores=[]),
                  str(ROOT / "camera.py"), "exec"), env)
     return env
@@ -64,10 +70,10 @@ def namespace():
 class MultiViewCameraTests(unittest.IsolatedAsyncioTestCase):
     """One optional native multi-view per NVR, unavailable when nothing can convert it."""
 
-    def coordinator(self, supported=True):
+    def coordinator(self, supported=True, doorbell=False):
         client = SimpleNamespace(multiview_stream_url=AsyncMock(return_value="signed-grid"))
-        return SimpleNamespace(stations={"nvr": {"model": "T8N00", "nvrMultiViewSupported": supported}},
-                               cameras={}, last_update_success=True, client=client)
+        return SimpleNamespace(stations={"nvr": {"model": "T8N00", "nvrMultiViewSupported": supported, "nvrMultiViewDoorbellSupported": doorbell}},
+                               cameras={}, last_update_success=True, client=client, multiview_doorbell={})
 
     async def test_entity_is_optional_native_and_follows_the_gateway_admission(self):
         """The NVR's device gets a disabled-by-default camera that streams only the signed multi-view."""
@@ -122,6 +128,43 @@ class MultiViewCameraTests(unittest.IsolatedAsyncioTestCase):
         await entity._async_refresh_stream_source(None)
         self.assertEqual(entity.stream.source, "kept")
 
+    async def test_doorbell_route_only_while_its_switch_is_on_and_the_gateway_can_wake_one(self):
+        """The doorbell choice picks the stream, at open and at renewal; off, the request is exactly as before."""
+        env = namespace()
+        coordinator = self.coordinator(doorbell=True)
+        entity = env["EufyGatewayMultiViewCamera"](coordinator, "nvr")
+        await entity.stream_source()
+        coordinator.client.multiview_stream_url.assert_awaited_with("nvr")
+        coordinator.multiview_doorbell["nvr"] = True
+        await entity.stream_source()
+        coordinator.client.multiview_stream_url.assert_awaited_with("nvr", doorbell=True)
+        entity.hass = object()
+        entity.stream = SimpleNamespace(source="old", outputs=lambda: {"hls": object()},
+                                        dynamic_stream_settings=SimpleNamespace(preload_stream=False))
+        coordinator.client.multiview_stream_url.reset_mock()
+        await entity._async_refresh_stream_source(None)
+        coordinator.client.multiview_stream_url.assert_awaited_once_with("nvr", doorbell=True)
+        coordinator.stations["nvr"]["nvrMultiViewDoorbellSupported"] = False
+        await entity.stream_source()
+        coordinator.client.multiview_stream_url.assert_awaited_with("nvr")
+
+    async def test_a_doorbell_change_drops_the_running_stream_but_never_a_recording(self):
+        """The next view opens on the new choice; an HA recording refuses the change and keeps its stream."""
+        env = namespace()
+        entity = env["EufyGatewayMultiViewCamera"](self.coordinator(doorbell=True), "nvr")
+        await entity._async_doorbell_changed()
+        stream = SimpleNamespace(stop=AsyncMock(), outputs=lambda: {"hls": object()})
+        entity.stream = stream
+        await entity._async_doorbell_changed()
+        stream.stop.assert_awaited_once()
+        self.assertIsNone(entity.stream)
+        recording = SimpleNamespace(stop=AsyncMock(), outputs=lambda: {"recorder": object()})
+        entity.stream = recording
+        with self.assertRaisesRegex(GatewayError, "recording"):
+            await entity._async_doorbell_changed()
+        recording.stop.assert_not_awaited()
+        self.assertIs(entity.stream, recording)
+
     async def test_entity_actions_answer_cleanly(self):
         """The platform's actions reach every camera entity, so the multi-view answers each one."""
         env = namespace()
@@ -167,13 +210,112 @@ class MultiViewCameraTests(unittest.IsolatedAsyncioTestCase):
                    DOMAIN="fixture", CONF_SHORT_HLS_IDLE="short", CONF_FAST_NATIVE_HLS="fast", CONF_H264_COMPATIBILITY="compat",
                    async_get_current_platform=lambda: SimpleNamespace(async_register_entity_service=lambda *args, **kwargs: None),
                    vol=Schema(), cv=Schema(), CONF_FILENAME="filename", CONF_DURATION="duration",
-                   SupportsResponse=SimpleNamespace(ONLY="only"))
+                   SupportsResponse=SimpleNamespace(ONLY="only", OPTIONAL="optional"), NVR_LAYOUTS=("auto",))
         await env["async_setup_entry"](None, entry, added.extend)
         self.assertEqual(added, [], "a HomeBase reports no multi-view")
         coordinator.stations["nvr"] = {"model": "T8N00", "nvrMultiViewSupported": False}
         listeners[0](); listeners[0]()
         self.assertEqual([entity.serial for entity in added], ["nvr"], "added once, while not yet admitted, so it can show unavailable")
         self.assertTrue(added[0]._h264_compatibility)
+
+
+    async def test_idle_or_failed_cached_stream_reopens_with_fresh_credentials(self):
+        """An expired idle URL is replaced before reuse without dropping the stream or its doorbell choice."""
+        for outputs, available in (({}, True), ({"hls": object()}, False)):
+            with self.subTest(available=available):
+                env = namespace()
+                coordinator = self.coordinator(doorbell=True)
+                coordinator.multiview_doorbell["nvr"] = True
+                entity = env["EufyGatewayMultiViewCamera"](coordinator, "nvr")
+                entity.hass = object()
+                cached = SimpleNamespace(source="expired-grid", outputs=lambda: outputs, available=available,
+                                         dynamic_stream_settings=SimpleNamespace(preload_stream=False))
+                entity.stream = cached
+                self.assertIs(await entity.async_create_stream(), cached)
+                self.assertEqual(cached.source, "signed-grid")
+                coordinator.client.multiview_stream_url.assert_awaited_once_with("nvr", doorbell=True)
+
+    async def test_reopen_preserves_active_recording_preload_and_existing_refresh(self):
+        """Renewal cannot replace a live consumer's source or start a second credential request."""
+        cases = (({"hls": object()}, True, False, False), ({"recorder": object()}, False, False, False),
+                 ({}, False, True, False), ({}, False, False, True))
+        for outputs, available, preload, refreshing in cases:
+            with self.subTest(preload=preload, refreshing=refreshing, outputs=list(outputs)):
+                env = namespace()
+                coordinator = self.coordinator()
+                entity = env["EufyGatewayMultiViewCamera"](coordinator, "nvr")
+                entity.hass = object()
+                cached = SimpleNamespace(source="kept-grid", outputs=lambda: outputs, available=available,
+                                         dynamic_stream_settings=SimpleNamespace(preload_stream=preload))
+                entity.stream = cached
+                entity._stream_source_refreshing = refreshing
+                self.assertIs(await entity.async_create_stream(), cached)
+                self.assertEqual(cached.source, "kept-grid")
+                coordinator.client.multiview_stream_url.assert_not_awaited()
+
+    async def test_reopen_failure_preserves_source_and_releases_the_refresh_guard(self):
+        """A refused or timed-out renewal keeps the cached source and allows a later attempt."""
+        for error in (GatewayError("offline"), asyncio.TimeoutError()):
+            with self.subTest(error=type(error).__name__):
+                env = namespace()
+                coordinator = self.coordinator()
+                coordinator.client.multiview_stream_url.side_effect = error
+                entity = env["EufyGatewayMultiViewCamera"](coordinator, "nvr")
+                entity.hass = object()
+                cached = SimpleNamespace(source="kept-grid", outputs=lambda: {}, available=True,
+                                         dynamic_stream_settings=SimpleNamespace(preload_stream=False))
+                entity.stream = cached
+                self.assertIs(await entity.async_create_stream(), cached)
+                self.assertEqual(cached.source, "kept-grid")
+                self.assertFalse(entity._stream_source_refreshing)
+
+
+    async def test_reopen_timeout_cancels_only_its_pending_renewal(self):
+        """The bounded credential request retires while HA retains the cached stream."""
+        env = namespace()
+        env["STREAM_URL_RENEWAL_TIMEOUT"] = 0.001
+        coordinator = self.coordinator()
+        pending = asyncio.get_running_loop().create_future()
+
+        async def load(*args, **kwargs):
+            """Hold the synthetic request until the entity's timeout cancels it."""
+            return await pending
+
+        coordinator.client.multiview_stream_url.side_effect = load
+        entity = env["EufyGatewayMultiViewCamera"](coordinator, "nvr")
+        entity.hass = object()
+        entity.stream = SimpleNamespace(source="kept-grid", outputs=lambda: {}, available=True,
+                                        dynamic_stream_settings=SimpleNamespace(preload_stream=False))
+        cached = entity.stream
+        self.assertIs(await entity.async_create_stream(), cached)
+        self.assertTrue(pending.cancelled())
+        self.assertEqual(cached.source, "kept-grid")
+        self.assertFalse(entity._stream_source_refreshing)
+
+    async def test_late_reopen_renewal_cannot_replace_a_new_streams_source(self):
+        """A replaced HA stream keeps its own credentials when the old request completes."""
+        env = namespace()
+        coordinator = self.coordinator()
+        pending = asyncio.get_running_loop().create_future()
+
+        async def load(*args, **kwargs):
+            """Complete the old stream's synthetic renewal after its replacement."""
+            return await pending
+
+        coordinator.client.multiview_stream_url.side_effect = load
+        entity = env["EufyGatewayMultiViewCamera"](coordinator, "nvr")
+        entity.hass = object()
+        cached = SimpleNamespace(source="old-grid", outputs=lambda: {}, available=True,
+                                 dynamic_stream_settings=SimpleNamespace(preload_stream=False))
+        entity.stream = cached
+        task = asyncio.create_task(entity.async_create_stream())
+        await asyncio.sleep(0)
+        entity.stream = replacement = SimpleNamespace(source="replacement-grid")
+        pending.set_result("late-grid")
+        self.assertIs(await task, cached)
+        self.assertEqual(cached.source, "old-grid")
+        self.assertEqual(replacement.source, "replacement-grid")
+        self.assertFalse(entity._stream_source_refreshing)
 
 
 class MultiViewClientTests(unittest.IsolatedAsyncioTestCase):
@@ -203,6 +345,122 @@ class MultiViewClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(GatewayError):
             await env[method.name](client, "nvr")
         self.assertEqual(request.await_count, 1)
+
+    async def test_client_asks_for_the_doorbell_route_and_accepts_only_that(self):
+        tree = ast.parse((ROOT / "client.py").read_text())
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "GatewayClient")
+        method = next(n for n in cls.body if getattr(n, "name", None) == "multiview_stream_url")
+        env = {"GatewayClientError": GatewayError, "urlsplit": urlsplit, "quote": quote}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(ROOT / "client.py"), "exec"), env)
+        good = {"profile": "native", "view": "multiview", "doorbell": "on",
+                "path": "/api/stations/nvr/live-multiview-doorbell-native.annexb?access_token=native.1.x"}
+        plain = {"profile": "native", "view": "multiview", "path": "/api/stations/nvr/live-multiview-native.annexb?access_token=native.1.x"}
+        request = AsyncMock(return_value=good)
+        client = SimpleNamespace(_json=request, _url=lambda path: "http://gateway" + path)
+        self.assertEqual(await env[method.name](client, "nvr", doorbell=True), "http://gateway" + good["path"])
+        self.assertEqual(request.call_args.kwargs["payload"], {"profile": "native", "audio": "off", "doorbell": "on"})
+        for value in (plain, {**plain, "doorbell": "on"}, {**good, "doorbell": None}):
+            request.reset_mock(); request.return_value = value
+            with self.assertRaises(GatewayError):
+                await env[method.name](client, "nvr", doorbell=True)
+        request.return_value = good
+        with self.assertRaises(GatewayError, msg="the doorbell route is never taken for the plain multi-view"):
+            await env[method.name](client, "nvr")
+
+
+class MultiViewDoorbellSwitchTests(unittest.IsolatedAsyncioTestCase):
+    """One NVR's choice to wake and show its doorbell: a restored HA choice, off and disabled by default."""
+
+    def load(self):
+        tree = ast.parse((ROOT / "switch.py").read_text())
+        node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "EufyNvrMultiViewDoorbellSwitch")
+
+        class Base(StationEntity):
+            async def async_added_to_hass(self):
+                return None
+
+        class Restore:
+            last_state = None
+
+            async def async_get_last_state(self):
+                return self.last_state
+
+        class Switch:
+            def __init__(self):
+                self.written = 0
+
+            def async_write_ha_state(self):
+                self.written += 1
+        env = {"EufyStationEntity": Base, "SwitchEntity": Switch, "RestoreEntity": Restore,
+               "EntityCategory": SimpleNamespace(CONFIG="config"), "EufyGatewayCoordinator": object}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "switch.py", "exec"), env)
+        return env["EufyNvrMultiViewDoorbellSwitch"]
+
+    def coordinator(self, supported=True):
+        method = next(n for n in next(n for n in ast.parse((ROOT / "coordinator.py").read_text()).body
+                                      if isinstance(n, ast.ClassDef) and n.name == "EufyGatewayCoordinator").body
+                      if getattr(n, "name", None) == "async_set_multiview_doorbell")
+        env = {"asyncio": asyncio}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), "coordinator.py", "exec"), env)
+        coordinator = SimpleNamespace(stations={"nvr": {"model": "T8N00", "nvrMultiViewDoorbellSupported": supported}},
+                                      multiview_doorbell={}, multiview_doorbell_changed={}, _multiview_doorbell_locks={})
+        coordinator.async_set_multiview_doorbell = lambda serial, enabled: env["async_set_multiview_doorbell"](coordinator, serial, enabled)
+        return coordinator
+
+    async def test_off_by_default_restored_when_known_and_written_to_nothing(self):
+        cls = self.load()
+        coordinator = self.coordinator()
+        switch = cls(coordinator, "nvr")
+        self.assertEqual(switch._attr_unique_id, "nvr_multiview_doorbell")
+        self.assertEqual(switch._attr_translation_key, "nvr_multiview_doorbell")
+        self.assertEqual(switch._attr_entity_category, "config")
+        self.assertFalse(switch._attr_entity_registry_enabled_default)
+        await switch.async_added_to_hass()
+        self.assertIs(switch.is_on, False)
+        restored = cls(coordinator, "nvr")
+        restored.last_state = SimpleNamespace(state="on")
+        await restored.async_added_to_hass()
+        self.assertIs(restored.is_on, True)
+        await restored.async_turn_off()
+        self.assertIs(coordinator.multiview_doorbell["nvr"], False)
+        self.assertEqual(restored.written, 1)
+        self.assertTrue(restored.available)
+        coordinator.stations["nvr"]["nvrMultiViewDoorbellSupported"] = False
+        self.assertFalse(restored.available, "no doorbell within the grid")
+
+    async def test_a_change_reaches_the_multi_view_once_and_a_refusal_keeps_the_choice(self):
+        coordinator = self.coordinator()
+        changed = AsyncMock()
+        coordinator.multiview_doorbell_changed["nvr"] = changed
+        await coordinator.async_set_multiview_doorbell("nvr", False)
+        changed.assert_not_awaited()
+        await coordinator.async_set_multiview_doorbell("nvr", True)
+        await coordinator.async_set_multiview_doorbell("nvr", True)
+        self.assertEqual(changed.await_count, 1)
+        changed.side_effect = GatewayError("Wait for the recording to finish")
+        with self.assertRaises(GatewayError):
+            await coordinator.async_set_multiview_doorbell("nvr", False)
+        self.assertIs(coordinator.multiview_doorbell["nvr"], True)
+
+    async def test_offered_once_per_nvr_that_can_hold_a_doorbell(self):
+        tree = ast.parse((ROOT / "switch.py").read_text())
+        setup = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_setup_entry")
+        added, listeners = [], []
+        coordinator = SimpleNamespace(cameras={}, locks={}, async_add_listener=listeners.append,
+                                      stations={"hub": {"model": "T8030"}, "plain": {"nvrMultiViewDoorbellSupported": False}})
+        namespace = {"camera_preference_value": lambda *args: None, "EufyNvrMultiViewDoorbellSwitch": lambda *args: ("doorbell", args[1])}
+        exec(compile(ast.Module(body=[setup], type_ignores=[]), "switch.py", "exec"), namespace)
+        entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=coordinator), async_on_unload=lambda callback: None)
+        await namespace["async_setup_entry"](None, entry, added.extend)
+        self.assertEqual(added, [])
+        coordinator.stations["nvr"] = {"nvrMultiViewDoorbellSupported": True}
+        listeners[0](); listeners[0]()
+        self.assertEqual(added, [("doorbell", "nvr")])
+
+    async def test_name_is_translated(self):
+        for locale, name in (("en", "Multi-view doorbell"), ("da", "Dørklokke i multivisning")):
+            entities = json.loads((ROOT / f"translations/{locale}.json").read_text())["entity"]
+            self.assertEqual(entities["switch"]["nvr_multiview_doorbell"]["name"], name)
 
 
 class MultiViewLensSelectTests(unittest.IsolatedAsyncioTestCase):

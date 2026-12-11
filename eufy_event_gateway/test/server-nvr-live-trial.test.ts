@@ -135,3 +135,47 @@ test('NVR state deadline cancels and holds the shared video slot until read clea
     assert.equal((await failed.text()).includes('Private vendor'), false); assert.equal(calls, 1);
   } finally { finishClose(); await server.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+for (const enabled of [false, true]) test(`saved event history opt-in=${enabled} requires auth and an idle camera`, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'nvr-history-http-'));
+  const state = new GatewayState();
+  state.registerCamera({ serial: 'synthetic', name: 'Synthetic', model: 'T8417', stationSerial: 'synthetic-station',
+    streamSupported: false, doorbellSupported: false });
+  const history = { events: [{
+    local_start_time: '2026-12-06T15:00:00', utc_start_time: '2026-12-06T05:00:00.000Z', trigger_type: 2,
+  }], truncated: false };
+  let calls = 0, busy = false;
+  const provider = { readNvrSavedEventHistory: async (serial: string, signal: AbortSignal) => {
+    assert.equal(serial, 'synthetic');
+    assert.equal(signal.aborted, false);
+    calls++;
+    return history;
+  } } as unknown as CameraProvider;
+  const streams = { hasActiveSession: () => busy } as unknown as LiveStreamManager;
+  const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: 'fixture', experimentalNvrLive: enabled },
+    state, new SnapshotStore(directory), streams, provider, null);
+  try {
+    await server.listen();
+    const url = `http://127.0.0.1:${server.port}/api/cameras/synthetic/saved-event-history`;
+    const options = { method: 'POST', headers: { authorization: 'Bearer fixture' } };
+    assert.equal((await fetch(url, { method: 'POST' })).status, 401);
+    if (!enabled) {
+      assert.equal((await fetch(url, options)).status, 409);
+      assert.equal(calls, 0);
+      return;
+    }
+    busy = true;
+    assert.equal((await fetch(url, options)).status, 409);
+    assert.equal(calls, 0);
+    busy = false;
+    const response = await fetch(url, options);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await response.json(), history);
+    assert.equal(calls, 1);
+    assert.equal(state.getCamera('synthetic')?.streamSupported, false);
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

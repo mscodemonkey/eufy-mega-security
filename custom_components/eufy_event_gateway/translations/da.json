@@ -22,6 +22,9 @@
       "multiview": {
         "name": "Multivisning"
       },
+      "nvr_layout": {
+        "name": "Layout"
+      },
       "shared_movable": {
         "name": "Bevægelig linse"
       },
@@ -317,6 +320,26 @@
           "fixed": "Fast",
           "movable": "Bevægelig"
         }
+      },
+      "nvr_layout": {
+        "name": "Layout",
+        "state": {
+          "auto": "Automatisk",
+          "single": "Ét kamera",
+          "stacked_2": "To over hinanden",
+          "stacked_3": "Tre over hinanden",
+          "grid_2x2": "2x2-gitter",
+          "grid_3x3": "3x3-gitter"
+        }
+      },
+      "nvr_layout_cell": {
+        "name": "I layout",
+        "state": {
+          "off": "Fra",
+          "on": "Til",
+          "fixed": "Fast",
+          "movable": "Bevægelig"
+        }
       }
     },
     "sensor": {
@@ -446,6 +469,9 @@
       },
       "camera_live_audio_experimental": {
         "name": "Live lyd (eksperimentel)"
+      },
+      "nvr_multiview_doorbell": {
+        "name": "Dørklokke i multivisning"
       },
       "auto_night_vision": {
         "name": "Auto night vision"
