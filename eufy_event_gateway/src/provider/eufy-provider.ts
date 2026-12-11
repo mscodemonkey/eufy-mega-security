@@ -7260,7 +7260,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
   }
 
-  /** Movement must not overlap another operation on any child sharing this HomeBase. */
+  /** Movement must not overlap another operation on this peer or any child sharing it. */
   #assertNoPanTiltConflict(device: MegaInventoryDevice): void {
     const peer = ppcsStreamRoute(device, this.#devices)!.peer;
     const related = [...this.#devices.values()].filter(row => (row.parentSerial || row.serial) === peer.serial || row.serial === peer.serial);
@@ -7274,16 +7274,25 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   }
 
   /** Select only: null means no open viewer; an unready viewer must not authorize another connection. */
-  #homeBaseViewerForPanTilt(device: MegaInventoryDevice) {
+  #viewerForPanTilt(device: MegaInventoryDevice) {
     const route = ppcsStreamRoute(device, this.#devices)!;
     const peer = route.peer;
+    if (!route.homeBaseAttached) {
+      if (device.model !== "T8417" || device.deviceType !== 105) return null;
+      const session = this.#ppcsStreams.get(device.serial);
+      if (!session || session.stats.closeReason !== "open") return null;
+      const binding = { stationSerial: peer.serial, p2pDid: peer.p2pDid!, appConnection: peer.p2pConnection!,
+        channel: device.channel!, accountId: device.adminUserId };
+      if (!session.hasDirectViewerBinding(binding)) throw new Error("Wait for the camera viewer to become ready");
+      return { source: device, session, binding, homeBaseAttached: false as const };
+    }
     const related = [...this.#devices.values()].filter(row => (row.parentSerial || row.serial) === peer.serial || row.serial === peer.serial);
     const viewers = related.flatMap(source => {
       const session = this.#ppcsStreams.get(source.serial);
       if (!session || session.stats.closeReason !== "open") return [];
       const binding = { stationSerial: peer.serial, p2pDid: peer.p2pDid!, appConnection: peer.p2pConnection!,
         channel: source.channel!, accountId: source.adminUserId };
-      return [{ source, session, binding }];
+      return [{ source, session, binding, homeBaseAttached: true as const }];
     });
     if (!viewers.length) return null;
     const viewer = viewers.find(({ session, binding }) => session.hasHomeBaseViewerBinding(binding));
@@ -7291,7 +7300,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return viewer;
   }
 
-  /** Borrow an eligible HomeBase viewer or own an isolated control session on an idle peer. */
+  /** Borrow an eligible viewer or own an isolated control session on an idle peer. */
   #runRegisteredPanTilt(device: MegaInventoryDevice, direction: "left" | "right" | "up" | "down", Controller: PanTiltDevice): Promise<void> {
     const route = ppcsStreamRoute(device, this.#devices)!;
     const peer = route.peer;
@@ -7310,7 +7319,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return (async () => {
       let ownedSession: FirstPartyPpcsSession | undefined;
       try {
-        const viewer = route.homeBaseAttached ? this.#homeBaseViewerForPanTilt(device) : null;
+        const viewer = this.#viewerForPanTilt(device);
         const activeViewer = [...this.#ppcsStreams.keys()].some(serial =>
           (this.#devices.get(serial)?.parentSerial || serial) === peer.serial);
         if (!viewer && activeViewer) throw new Error("Close live view before using pan controls");
@@ -7320,8 +7329,12 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           const liveSource = this.#devices.get(viewer.source.serial);
           const sourceUnchanged = liveSource && !inventoryBindingChanged(viewer.source, liveSource);
           const viewerStillOwned = this.#ppcsStreams.get(viewer.source.serial) === viewer.session
-            && viewer.session.hasHomeBaseViewerBinding(viewer.binding);
-          if (!sourceUnchanged || !viewerStillOwned) throw new Error("HomeBase viewer control route changed or retired");
+            && (viewer.homeBaseAttached
+              ? viewer.session.hasHomeBaseViewerBinding(viewer.binding)
+              : viewer.session.hasDirectViewerBinding(viewer.binding));
+          if (!sourceUnchanged || !viewerStillOwned) {
+            throw new Error(viewer.homeBaseAttached ? "HomeBase viewer control route changed or retired" : "Camera viewer control route changed or retired");
+          }
         };
         if (!viewer) {
           ownedSession = await this.#panControlSession(device);

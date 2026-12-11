@@ -2598,9 +2598,21 @@ export class FirstPartyPpcsSession {
     return this.#homeBaseViewerReady() && this.#matchesViewerBinding(binding);
   }
 
+  /** Only a current decoded direct T8417 viewer can lend its negotiated transport to its own control. */
+  hasDirectViewerBinding(binding: Pick<PpcsCameraOptions, "stationSerial" | "p2pDid" | "appConnection" | "channel" | "accountId">): boolean {
+    return this.#directViewerReady() && this.#matchesViewerBinding(binding);
+  }
+
   #homeBaseViewerReady(): boolean {
     if (this.#closed || !this.#remote || this.#options.homeBaseAttached !== true || (this.#options.purpose ?? "media") !== "media") return false;
     if (this.#options.stationModel !== "T8030" || this.#options.stationDeviceType !== 18) return false;
+    return this.#level2Key !== null && this.stats.videoOutputFrames > 0;
+  }
+
+  #directViewerReady(): boolean {
+    if (this.#closed || !this.#remote || this.#options.homeBaseAttached !== false || (this.#options.purpose ?? "media") !== "media") return false;
+    if (this.#options.cameraModel !== "T8417" || this.#options.cameraDeviceType !== 105 || this.#options.channel !== 0) return false;
+    if (this.#options.stationModel !== "T8417" || this.#options.stationDeviceType !== 105) return false;
     return this.#level2Key !== null && this.stats.videoOutputFrames > 0;
   }
 
@@ -2610,10 +2622,11 @@ export class FirstPartyPpcsSession {
       && this.#options.accountId === binding.accountId;
   }
 
-  /** A ready viewer can address siblings; an isolated control session can address only its own channel. */
+  /** A ready viewer can address its permitted channel(s); an isolated control session can address only its own channel. */
   #canRoutePanTiltTo(targetChannel: number): boolean {
     if (!Number.isInteger(targetChannel) || targetChannel < 0 || targetChannel > 254) return false;
     if (this.#homeBaseViewerReady()) return true;
+    if (this.#directViewerReady()) return targetChannel === this.#options.channel;
     if (this.#options.purpose !== "control" || targetChannel !== this.#options.channel) return false;
     return true;
   }
@@ -2641,9 +2654,8 @@ export class FirstPartyPpcsSession {
         if (this.#options.homeBaseAttached) await this.#waitForLevel2Key();
         check();
         if (this.#closed || this.#panTiltController !== controller || channel !== targetChannel) throw new Error("Pan control session retired");
-        const sequence = this.#level2Seq++;
         const payload = this.#options.homeBaseAttached
-          ? rawPayload(encryptLevel2(Buffer.from(value), this.#level2Key!, sequence), channel, 8, [8, 0], 0)
+          ? rawPayload(encryptLevel2(Buffer.from(value), this.#level2Key!, this.#level2Seq++), channel, 8, [8, 0], 0)
           : buildStandaloneJsonControlPayload(value, channel, commandKey(this.#options.stationSerial, this.#options.p2pDid));
         this.#sendCommand(command, payload);
         dispatched = true;
@@ -3899,9 +3911,15 @@ export class FirstPartyPpcsSession {
           && this.#options.cameraDeviceType === 88 && this.#options.homeBaseAttached === true
           && this.#options.stationModel === "T8030";
         const e330Light = this.#pendingControl.e330LightResult === true && command === 1400;
+        const standaloneE30Receipt = command === 1700 && this.#options.cameraModel === "T8417"
+          && this.#options.cameraDeviceType === 105 && this.#options.homeBaseAttached === false
+          && type === 0 && signCode === 1 && payload.length === 36;
         const result = e330Light && signCode === 0
           ? frameChannel === this.#pendingControl.strictChannel && header[15] === 0
             && payload.length === 132 && payload.subarray(4).every(value => value === 0) ? payload.readInt32LE(0) : null
+          : standaloneE30Receipt
+          ? frameChannel === this.#pendingControl.strictChannel && header[15] === 0
+            && payload.subarray(4).every(value => value === 0) ? payload.readInt32LE(0) : null
           : attachedMotion
           ? frameChannel === this.#pendingControl.strictChannel && signCode === 0 && header[15] === 0
             && payload.length === 132 ? payload.readInt32LE(0) : null
