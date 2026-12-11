@@ -7017,16 +7017,24 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   }
 
   /** Select only: null means no open viewer; an unready viewer must not authorize another connection. */
-  #homeBaseViewerForPanTilt(device: MegaInventoryDevice) {
+  #viewerForPanTilt(device: MegaInventoryDevice) {
     const route = ppcsStreamRoute(device, this.#devices)!;
     const peer = route.peer;
+    if (!route.homeBaseAttached) {
+      const session = this.#ppcsStreams.get(device.serial);
+      if (!session || session.stats.closeReason !== "open") return null;
+      const binding = { stationSerial: peer.serial, p2pDid: peer.p2pDid!, appConnection: peer.p2pConnection!,
+        channel: device.channel!, accountId: device.adminUserId };
+      if (!session.hasDirectViewerBinding(binding)) throw new Error("Wait for the camera viewer to become ready");
+      return { source: device, session, binding, homeBaseAttached: false as const };
+    }
     const related = [...this.#devices.values()].filter(row => (row.parentSerial || row.serial) === peer.serial || row.serial === peer.serial);
     const viewers = related.flatMap(source => {
       const session = this.#ppcsStreams.get(source.serial);
       if (!session || session.stats.closeReason !== "open") return [];
       const binding = { stationSerial: peer.serial, p2pDid: peer.p2pDid!, appConnection: peer.p2pConnection!,
         channel: source.channel!, accountId: source.adminUserId };
-      return [{ source, session, binding }];
+      return [{ source, session, binding, homeBaseAttached: true as const }];
     });
     if (!viewers.length) return null;
     const viewer = viewers.find(({ session, binding }) => session.hasHomeBaseViewerBinding(binding));
@@ -7034,8 +7042,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return viewer;
   }
 
-  /** Borrow a ready HomeBase viewer, or use the existing isolated-control lifecycle. */
-  #panTiltThroughHomeBase(device: MegaInventoryDevice, direction: "left" | "right" | "up" | "down", Controller: PanTiltDevice): Promise<void> {
+  /** Borrow a ready viewer, or use the existing isolated-control lifecycle. */
+  #panTiltWithController(device: MegaInventoryDevice, direction: "left" | "right" | "up" | "down", Controller: PanTiltDevice): Promise<void> {
     const peer = ppcsStreamRoute(device, this.#devices)!.peer;
     const generation = this.#startupGeneration, account = this.#client.authenticatedBinding();
     const checkRequest = (): void => {
@@ -7052,7 +7060,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return (async () => {
       let ownedSession: FirstPartyPpcsSession | undefined;
       try {
-        const viewer = this.#homeBaseViewerForPanTilt(device);
+        const viewer = this.#viewerForPanTilt(device);
         const activeViewer = [...this.#ppcsStreams.keys()].some(serial =>
           (this.#devices.get(serial)?.parentSerial || serial) === peer.serial);
         if (!viewer && activeViewer) throw new Error("Close live view before using pan controls");
@@ -7062,8 +7070,12 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           const liveSource = this.#devices.get(viewer.source.serial);
           const sourceUnchanged = liveSource && !inventoryBindingChanged(viewer.source, liveSource);
           const viewerStillOwned = this.#ppcsStreams.get(viewer.source.serial) === viewer.session
-            && viewer.session.hasHomeBaseViewerBinding(viewer.binding);
-          if (!sourceUnchanged || !viewerStillOwned) throw new Error("HomeBase viewer control route changed or retired");
+            && (viewer.homeBaseAttached
+              ? viewer.session.hasHomeBaseViewerBinding(viewer.binding)
+              : viewer.session.hasDirectViewerBinding(viewer.binding));
+          if (!sourceUnchanged || !viewerStillOwned) {
+            throw new Error(viewer.homeBaseAttached ? "HomeBase viewer control route changed or retired" : "Camera viewer control route changed or retired");
+          }
         };
         if (!viewer) {
           ownedSession = await this.#panControlSession(device);
@@ -7093,7 +7105,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const selected = this.#devices.get(serial);
     const Controller = selected && panTiltDevice(selected, ppcsStreamRoute(selected, this.#devices));
     if (selected && Controller && this.#panTiltAdmitted(selected, Controller) && ["left", "right", "up", "down"].includes(direction)) {
-      return this.#panTiltThroughHomeBase(selected, direction, Controller);
+      return this.#panTiltWithController(selected, direction, Controller);
     }
     if (!["left", "right", "up", "down"].includes(direction) || !selected || !this.#c37ControlRouteReady(selected)) {
       return Promise.reject(new Error("Direct camera movement is unavailable"));
@@ -7324,7 +7336,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         ? !device.model.toUpperCase().startsWith("T817L") && !supportsSoloCamPresetControl(device, route, true)
           && !(PanTiltController && this.#panTiltAdmitted(device, PanTiltController))
         : !supportsStandalonePanControl(device, route, true) && !supportsStandaloneC31Presets(device, route, true)
-          && !this.#c37ControlRouteReady(device))) {
+          && !this.#c37ControlRouteReady(device)
+          && !(PanTiltController && this.#panTiltAdmitted(device, PanTiltController)))) {
       throw new Error("Camera pan controls require a verified ready route");
     }
     return new FirstPartyPpcsSession({

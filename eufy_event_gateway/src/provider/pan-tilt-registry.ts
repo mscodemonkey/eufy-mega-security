@@ -3,6 +3,7 @@ import type { MegaInventoryDevice } from "./inventory-normalization.js";
 import type { PpcsStreamRoute } from "./eufy-provider.js";
 import type { PanTiltController, PpcsControlTransport } from "../stream/pan-tilt-controller.js";
 import { T8410 } from "../stream/t8410-pan-tilt.js";
+import { T8417 } from "../stream/t8417-pan-tilt.js";
 
 export interface PanTiltDevice {
   readonly requiresOwnerAccount: boolean;
@@ -10,7 +11,7 @@ export interface PanTiltDevice {
   new(transport: PpcsControlTransport, channel: number): PanTiltController;
 }
 
-const PAN_TILT_DEVICES: readonly PanTiltDevice[] = [T8410];
+const PAN_TILT_DEVICES: readonly PanTiltDevice[] = [T8410, T8417];
 
 export function panTiltDevice(device: MegaInventoryDevice, route: PpcsStreamRoute | null): PanTiltDevice | null {
   return PAN_TILT_DEVICES.find(Device => Device.supports(device, route)) ?? null;

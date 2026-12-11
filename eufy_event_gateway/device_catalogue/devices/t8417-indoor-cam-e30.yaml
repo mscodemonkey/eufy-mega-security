@@ -13,6 +13,15 @@ models:
 device_type: 105
 capabilities:
   controls:
+    pan_tilt:
+      connections:
+        direct:
+          status: tested
+          tested_on: 2026-12-10
+          tested_by: easilo
+          notes: Exact T8417/type 105 on direct Wi-Fi channel 0, mains-powered. Shared-account one-step movement in all four directions was confirmed both idle (isolated control session) and during live playback (borrowing the active direct viewer without restarting playback). Uses command 1700 with level-one ECB JSON (commandType 6030, zoom 1, ivalue -1) and a 36-byte signCode 1 zero-tail receipt. Requires experimental model controls and API authentication. HomeBase-attached routes are not admitted.
+      write:
+        command: 6030
     privacy_mode:
       connections:
         direct:
