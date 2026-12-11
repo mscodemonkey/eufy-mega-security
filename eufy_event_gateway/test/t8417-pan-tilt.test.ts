@@ -1,4 +1,8 @@
-/** Synthetic standalone T8417 fixtures never contact or move a real camera. */
+/**
+ * Exercises controller receipts and provider admission for standalone T8417.
+ * Each test owns synthetic transports and mock lifetimes. The Node test runner
+ * consumes these regressions without contacting or moving a physical camera.
+ */
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { MegaClient } from "../src/mega/client.js";

@@ -1,12 +1,24 @@
-/** One-step standalone T8417 (Indoor Cam E30) movement over direct Wi-Fi. */
+/**
+ * Defines standalone T8417 movement for the provider's opt-in controller registry.
+ * The owning PPCS session supplies transport and retires this controller. This
+ * module owns receipt interpretation, never sockets or physical position state.
+ */
 import type { MegaInventoryDevice } from "../provider/inventory-normalization.js";
 import type { PpcsStreamRoute } from "../provider/eufy-provider.js";
 import { PanTiltController, type PpcsControlTransport, type PanTiltDirection } from "./pan-tilt-controller.js";
 
+/**
+ * Sends one directional step and accepts only the observed standalone E30 receipt.
+ * The session owns this controller's lifetime and closes it on retirement. A
+ * successful receipt acknowledges the command, without confirming position.
+ */
 export class T8417 extends PanTiltController {
+
+  /** Camera access through the authenticated shared account is sufficient. */
   static readonly requiresOwnerAccount = false;
   constructor(transport: PpcsControlTransport, channel: number) { super("T8417", transport, channel); }
 
+  /** Restrict registry admission to the camera's own direct channel-zero peer. */
   static supports(device: MegaInventoryDevice, route: PpcsStreamRoute | null): boolean {
     return device.model === "T8417" && device.deviceType === 105 && device.category === "eufy_security"
       && device.channel === 0 && !!device.adminUserId && route?.homeBaseAttached === false
@@ -29,6 +41,7 @@ export class T8417 extends PanTiltController {
 
   protected movementResult(header: Buffer, payload: Buffer, type: number): number | null {
     if (!this.#isMovementReceipt(header, payload, type)) return null;
+
     // The 32-byte zero tail is not a position report; only the correlated result scalar is used.
     return payload.readInt32LE(0);
   }
