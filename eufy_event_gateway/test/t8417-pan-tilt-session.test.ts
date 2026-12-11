@@ -212,3 +212,34 @@ test("standalone T8417 writeModelControlTrial decodes 36-byte signCode-1 zero-ta
     session.close();
   }
 });
+
+test("a late T8417 movement receipt cannot acknowledge a second move on the same direct viewer", async context => {
+  const { session, socket, sent } = await peer(context, "media");
+  session.stats.videoOutputFrames = 1;
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const move = (direction: "left" | "right") =>
+    session.movePanTilt(direction, () => {}, transport => new T8417(transport, 0), 0);
+  try {
+    const first = assert.rejects(move("left"), /timed out/);
+    await new Promise(resolve => setImmediate(resolve));
+    context.mock.timers.tick(10_000);
+    await first;
+    const before = sent.length;
+    const second = move("right");
+    const rejected = assert.rejects(second, /unavailable/);
+    void rejected.catch(() => undefined);
+    await new Promise(resolve => setImmediate(resolve));
+    deliver(socket, 1700, Buffer.alloc(36, 0), 1, 1, 0, true);
+    await rejected;
+    const newMoves = sent.slice(before).filter(packet => {
+      const at = packet.indexOf("XZYH");
+      return at >= 0 && packet.readUInt16LE(at + 4) === 1700;
+    });
+    assert.equal(newMoves.length, 0);
+    assert.equal(session.stats.closeReason, "open");
+  } finally {
+    context.mock.timers.reset();
+    session.close();
+    await session.waitUntilClosed();
+  }
+});

@@ -7003,7 +7003,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
   }
 
-  /** Movement must not overlap another operation on any child sharing this HomeBase. */
+  /** Movement must not overlap another operation on this peer or any child sharing it. */
   #assertNoPanTiltConflict(device: MegaInventoryDevice): void {
     const peer = ppcsStreamRoute(device, this.#devices)!.peer;
     const related = [...this.#devices.values()].filter(row => (row.parentSerial || row.serial) === peer.serial || row.serial === peer.serial);
