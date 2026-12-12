@@ -306,6 +306,8 @@ function fakeClassList() {
 
 function fakeDocument() {
   const doc = new EventTarget();
+  doc.defaultView = new EventTarget();
+  doc.documentElement = { clientWidth: 390, clientHeight: 800 };
   let owner;
   doc.setOwner = (el) => {
     if (owner) owner.shadowRoot.fullscreenElement = null;
@@ -329,18 +331,26 @@ async function mountCard(t, { doc = fakeDocument(), hass = fakeHass(), config = 
   const attrs = new Map();
   const container = {
     classList: fakeClassList(),
+    offsetHeight: 219,
+    contains: (node) => node === container,
+    hasAttribute: (name) => attrs.has(name),
     setAttribute: (name, value) => attrs.set(name, value),
     removeAttribute: (name) => attrs.delete(name),
     requestFullscreen: async () => doc.setOwner(el),
   };
   const nodes = {
+    ".frame": { style: {} },
     "ha-card": container,
     ".stage": { classList: fakeClassList() },
     ".video": { style: { setProperty() {} }, replaceChildren: (...items) => writes.push(items) },
     ".overlay": new EventTarget(),
   };
   el.attachShadow = () => {
-    el.shadowRoot = { fullscreenElement: null, querySelector: (selector) => nodes[selector] };
+    el.shadowRoot = {
+      fullscreenElement: null,
+      querySelector: (selector) => nodes[selector],
+      elementFromPoint: () => container,
+    };
     return el.shadowRoot;
   };
   function disconnect() {
@@ -382,11 +392,13 @@ test("fullscreen", async (t) => {
       assert.match(el._overlay.innerHTML, /aria-label="Enter fullscreen"/);
       await click("fullscreen");
       assert.equal(el._fullscreen, "native");
+      assert.equal(el._frame.style.minHeight, "219px");
       assert.ok(container.classList.contains("fullscreen"));
       assert.match(el._overlay.innerHTML, /aria-label="Exit fullscreen"/);
       if (external) doc.setOwner(null);
       else await click("fullscreen");
       assert.equal(el._fullscreen, null);
+      assert.equal(el._frame.style.minHeight, "");
       assert.equal(container.classList.contains("fullscreen"), false);
       assert.equal(getEventListeners(doc, "fullscreenchange").length, 0);
       checkPlayer();
@@ -398,8 +410,12 @@ test("fullscreen", async (t) => {
     container.requestFullscreen = undefined;
     await click("fullscreen");
     assert.equal(el._fullscreen, "fallback");
+    assert.equal(el._frame.style.minHeight, "219px");
+    assert.equal(getEventListeners(doc.defaultView, "resize").length, 1);
     doc.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
     assert.equal(el._fullscreen, null);
+    assert.equal(el._frame.style.minHeight, "");
+    assert.equal(getEventListeners(doc.defaultView, "resize").length, 0);
     assert.equal(getEventListeners(doc, "keydown").length, 0);
 
     let requests = 0;
@@ -410,12 +426,92 @@ test("fullscreen", async (t) => {
       await click("fullscreen");
       assert.equal(el._fullscreen, "fallback");
       assert.equal(attrs.get("popover"), "manual");
+      assert.equal(getEventListeners(doc.defaultView, "resize").length, 0);
       await click("fullscreen");
       assert.equal(attrs.has("popover"), false);
       assert.equal(container.classList.contains("fullscreen"), false);
       checkPlayer();
     }
     assert.equal(requests, 1);
+  });
+
+  await t.test("a clipped fixed overlay rolls back before paint and preserves the player", async (t) => {
+    const { el, container, doc, click, checkPlayer, attrs } = await mountCard(t);
+    container.requestFullscreen = undefined;
+    container.showPopover = () => { throw new Error("popover denied"); };
+    // The card covers the top of the screen but its bottom controls are clipped.
+    el.shadowRoot.elementFromPoint = (x, y) => y > 400 ? null : container;
+    const entering = click("fullscreen");
+    assert.equal(el._fullscreen, null);
+    assert.equal(el._frame.style.minHeight, "");
+    assert.equal(container.classList.contains("fullscreen"), false);
+    assert.equal(attrs.has("popover"), false);
+    assert.equal(getEventListeners(doc, "keydown").length, 0);
+    assert.match(el._overlay.innerHTML, /Fullscreen is unavailable/);
+    await entering;
+    await click("dismiss");
+    await click("toggle-controls");
+    await click("toggle-controls");
+    assert.match(el._overlay.innerHTML, /aria-label="Enter fullscreen"/);
+    checkPlayer();
+  });
+
+  await t.test("ancestor style changes and rotation recover before a clipped frame", async (t) => {
+    const { el, container, doc, click, checkPlayer } = await mountCard(t);
+    container.requestFullscreen = undefined;
+    const dashboard = { getRootNode: () => doc };
+    el.getRootNode = () => ({ host: dashboard });
+    let notify;
+    const watched = new Set();
+    doc.defaultView.MutationObserver = class {
+      constructor(callback) { notify = callback; }
+      observe(node) { watched.add(node); }
+      disconnect() { watched.clear(); }
+    };
+    for (const change of ["style", "resize"]) {
+      el.shadowRoot.elementFromPoint = () => container;
+      await click("fullscreen");
+      assert.ok(watched.has(dashboard));
+      el.shadowRoot.elementFromPoint = () => null;
+      if (change === "style") notify();
+      else doc.defaultView.dispatchEvent(new Event("resize"));
+      assert.equal(el._fullscreen, null);
+      assert.equal(watched.size, 0);
+      assert.equal(getEventListeners(doc.defaultView, "resize").length, 0);
+      checkPlayer();
+    }
+  });
+
+  await t.test("later clipping restores the dashboard and stale observers cannot close a new session", async (t) => {
+    const { el, container, doc, click, checkPlayer, disconnect } = await mountCard(t);
+    container.requestFullscreen = undefined;
+    const observers = [];
+    doc.defaultView.IntersectionObserver = class {
+      constructor(callback) {
+        this.report = intersectionRatio => callback([{ intersectionRatio }], this);
+        observers.push(this);
+      }
+      observe(target) { this.target = target; }
+      disconnect() { this.target = null; }
+    };
+    await click("fullscreen");
+    const first = observers[0];
+    assert.equal(first.target, container);
+    first.report(1);
+    assert.equal(el._fullscreen, "fallback");
+    first.report(0.4);
+    assert.equal(first.target, null);
+    assert.equal(el._fullscreen, null);
+    assert.equal(el._frame.style.minHeight, "");
+    container.offsetHeight = 300;
+    await click("fullscreen");
+    first.report(0);
+    assert.equal(el._fullscreen, "fallback");
+    assert.equal(el._frame.style.minHeight, "300px");
+    checkPlayer();
+    disconnect();
+    assert.equal(observers[1].target, null);
+    assert.equal(el._frame.style.minHeight, "");
   });
 
   await t.test("rapid taps start only one native request", async (t) => {
@@ -438,7 +534,9 @@ test("fullscreen", async (t) => {
     const pending = Promise.withResolvers();
     container.requestFullscreen = () => pending.promise;
     const entering = el._toggleFullscreen();
+    assert.equal(el._frame.style.minHeight, "219px");
     disconnect();
+    assert.equal(el._frame.style.minHeight, "");
     doc.setOwner(el);
     pending.resolve();
     await entering;

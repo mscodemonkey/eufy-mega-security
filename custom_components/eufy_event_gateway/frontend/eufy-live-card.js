@@ -87,6 +87,7 @@ const STRINGS = {
     show_controls: "Show controls",
     enter_fullscreen: "Enter fullscreen",
     exit_fullscreen: "Exit fullscreen",
+    fullscreen_unavailable: "Fullscreen is unavailable in this dashboard layout.",
     more: "More controls",
     pan_tilt: "Pan and tilt",
     pan_tilt_short: "Pan/tilt",
@@ -655,7 +656,8 @@ export class EufyLiveCard extends BaseElement {
 
   _build() {
     const root = this.attachShadow({ mode: "open" });
-    root.innerHTML = `<style>${STYLE}</style><ha-card><div class="stage"><div class="video"></div><div class="overlay"></div></div></ha-card>`;
+    root.innerHTML = `<style>${STYLE}</style><div class="frame"><ha-card><div class="stage"><div class="video"></div><div class="overlay"></div></div></ha-card></div>`;
+    this._frame = root.querySelector(".frame");
     this._card = root.querySelector("ha-card");
     this._stage = root.querySelector(".stage");
     this._videoHost = root.querySelector(".video");
@@ -665,11 +667,14 @@ export class EufyLiveCard extends BaseElement {
   }
 
   _setFullscreen(mode) {
+    if (!mode && this._frame) this._frame.style.minHeight = "";
     if (mode === this._fullscreen) return;
     const doc = this.ownerDocument;
     if (this._fullscreen === "native") doc.removeEventListener("fullscreenchange", this._onFullscreenChange);
     if (this._fullscreen === "fallback") {
       doc.removeEventListener("keydown", this._onKeyDown);
+      this._stopWatchingOverlay?.();
+      this._stopWatchingOverlay = null;
       this._card.removeAttribute("popover");
     }
 
@@ -684,14 +689,66 @@ export class EufyLiveCard extends BaseElement {
         try {
           this._card.showPopover();
         } catch {
-          this._card.removeAttribute("popover"); // Fixed positioning still works.
+          this._card.removeAttribute("popover");
         }
       }
+      if (!this._card.hasAttribute("popover") && !this._watchFixedOverlay()) return;
     }
     if (!this.isConnected) return;
     const restoreFocus = this.shadowRoot.activeElement?.dataset?.action === "fullscreen";
     this._overlay.innerHTML = this._overlayHtml();
     if (restoreFocus) this._overlay.querySelector('[data-action="fullscreen"]')?.focus({ preventScroll: true });
+  }
+
+  _overlayFits() {
+    // A transformed ancestor can clip a fixed card even when its own bounding
+    // box is viewport-sized. Hit testing also checks the ancestor clips.
+    const { clientWidth: width, clientHeight: height } = this.ownerDocument.documentElement;
+    const points = [[4, 4], [width - 4, 4], [4, height - 4], [width - 4, height - 4]];
+    return points.every(([x, y]) => this._card.contains(this.shadowRoot.elementFromPoint?.(x, y)));
+  }
+
+  _watchFixedOverlay() {
+    if (!this._overlayFits()) {
+      this._cancelClippedOverlay();
+      return false;
+    }
+
+    // Catch rotation and dashboard style changes before paint. Waiting for
+    // intersection events alone can let the browser pause a hidden video.
+    const view = this.ownerDocument.defaultView;
+    const check = () => {
+      if (this._stopWatchingOverlay === stop && !this._overlayFits()) this._cancelClippedOverlay();
+    };
+    const layout = view.MutationObserver && new view.MutationObserver(check);
+    const clips = view.IntersectionObserver && new view.IntersectionObserver((entries) => {
+      if (this._stopWatchingOverlay === stop && entries[entries.length - 1].intersectionRatio < 0.99) {
+        this._cancelClippedOverlay();
+      }
+    }, { threshold: 0.99 });
+    const stop = () => {
+      view.removeEventListener("resize", check);
+      layout?.disconnect();
+      clips?.disconnect();
+    };
+    this._stopWatchingOverlay = stop;
+    view.addEventListener("resize", check);
+    clips?.observe(this._card);
+    // Observe only the card's ancestors, including hosts of HA shadow roots.
+    if (layout) {
+      for (let node = this; node; node = node.parentElement || node.getRootNode().host) {
+        layout.observe(node, { attributeFilter: ["class", "style"] });
+      }
+    }
+    return true;
+  }
+
+  _cancelClippedOverlay() {
+    if (!this._controller.busy && !this._controller.status) {
+      this._controller.status = { tone: "error", text: this._controller.text.fullscreen_unavailable };
+      this._scheduleStatusClear();
+    }
+    this._setFullscreen(null);
   }
 
   async _exitNativeFullscreen() {
@@ -711,6 +768,9 @@ export class EufyLiveCard extends BaseElement {
     if (this._fullscreen === "native") return this._exitNativeFullscreen();
     if (this._fullscreen === "fallback") return this._setFullscreen(null);
 
+    // Reserve the card's space before even a pending native request can take
+    // it out of flow and change the dashboard's scroll position.
+    this._frame.style.minHeight = `${this._card.offsetHeight}px`;
     const doc = this.ownerDocument;
     if (this._card.requestFullscreen && doc.exitFullscreen && doc.fullscreenEnabled !== false
         && "fullscreenElement" in this.shadowRoot) {

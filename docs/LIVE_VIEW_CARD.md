@@ -49,7 +49,9 @@ Tap **Enter fullscreen** beside the eye button. Tap **Exit fullscreen** to retur
 
 Pan, tilt, zoom and the camera picker work as usual. **Camera settings** exits fullscreen to show Home Assistant's dialog. Entering or leaving fullscreen keeps the same player and won't start playback when `autoplay: false` is set. Existing cards need no YAML changes or extra dashboard resources after updating.
 
-The picture fits the screen in portrait and landscape, including both panes of a stacked view. You can also use the browser's native fullscreen exit when available. If the browser or Companion App doesn't allow native fullscreen, the card expands in place. App or browser bars may remain visible, and older web views may limit the card to the dashboard container.
+The picture fits the screen in portrait and landscape, including both panes of a stacked view. You can also use the browser's native fullscreen exit when available.
+
+If the browser or Companion App doesn't allow native fullscreen, the card expands in place and keeps its spot on the dashboard. App or browser bars may remain visible. If the dashboard clips the expanded view, the card automatically returns to its original size so you can still see the picture and reach the controls.
 
 ## What the results mean
 
