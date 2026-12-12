@@ -68,6 +68,7 @@ function nativeProfile(model: string, type: number | null, standalone: boolean, 
     if (setting === "aiTracking") return { readParam: 6016, command: 1700, form: "attached-tracking", experimental: true };
   }
   if (setting === "audioRecording" || setting === "aiTracking") return null;
+  if (setting === "cameraEnabled" && model === "T8417" && type === 105 && standalone) return { readParam: 6250, command: 1350, form: "privacy" };
   if (setting === "cameraEnabled") return model === "T8110" && type === 10035
     ? standalone ? { readParam: 6250, command: 1350, form: "privacy" }
       : { readParam: 1035, command: 1035, form: "binary", experimental: true } : null;
@@ -110,6 +111,8 @@ export function cameraSettingProfile(route: ModelControlRoute, setting: CameraSe
   }
   if ((route.model === "T8170" || route.deviceType === 48) && setting === "streamingQuality"
     && !isS340LiveQualityRoute(route)) return null;
+  if (route.model === "T8417" && (route.homeBaseAttached || !route.selfPeer || route.channel !== 0
+    || route.peerModel !== "T8417" || (route.peerDeviceType !== undefined && route.peerDeviceType !== 105))) return null;
   if (route.model === "T8134" && route.peerModel !== "T8134") return null;
   if (!Number.isInteger(route.channel) || route.channel! < 0 || route.channel! > 255) return null;
   if (route.homeBaseAttached && !route.selfPeer && route.peerModel === "T8010"

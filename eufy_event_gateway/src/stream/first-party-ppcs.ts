@@ -2310,7 +2310,9 @@ export class FirstPartyPpcsSession {
     if (this.#pendingCameraInfo) {
       return Promise.reject(new Error("Camera-info refresh is already in progress"));
     }
-    if (c35 || this.#options.cameraModel === "T8171"
+    const standaloneT8417 = this.#options.cameraModel === "T8417" && this.#options.cameraDeviceType === 105
+      && this.#options.stationModel === "T8417" && this.#options.homeBaseAttached === false && this.#options.channel === 0;
+    if (c35 || standaloneT8417 || this.#options.cameraModel === "T8171"
       || (this.#options.cameraModel === "T817L" && this.#options.channel === 0)) {
       try { await this.#waitForLevel2Key(); } catch (error) {
         if (c35) throw new CameraInfoReadError("unavailable");
@@ -2320,7 +2322,7 @@ export class FirstPartyPpcsSession {
     if (this.#closed || !this.#remote) throw new CameraInfoReadError("unavailable");
     if (this.#pendingCameraInfo) throw new Error("Camera-info refresh is already in progress");
     const query = c35 ? buildC35CameraInfoQueryPayload(this.#level2Key!, this.#level2Seq++)
-      : this.#options.cameraModel === "T817L" && this.#options.channel === 0
+      : standaloneT8417 || (this.#options.cameraModel === "T817L" && this.#options.channel === 0)
         ? buildC31CameraInfoQueryPayload() : voidPayload(this.#options.channel);
     const initialFrames = this.stats.cameraInfoFrames;
     return new Promise<readonly PpcsCameraInfoParam[]>((resolve, reject) => {
@@ -2692,8 +2694,11 @@ export class FirstPartyPpcsSession {
     if (profile.form === "attached-quality" && (this.#options.cameraDeviceType !== 48 || this.#options.stationModel !== "T8030")) {
       throw new Error("S340 live quality session unavailable");
     }
-    if (profile.form === "privacy" && (this.#options.cameraDeviceType !== 10035 || this.#options.stationModel !== "T8110")) {
-      throw new Error("C35 camera enablement session unavailable");
+    if (profile.form === "privacy" && !((this.#options.cameraModel === "T8110"
+      && this.#options.cameraDeviceType === 10035 && this.#options.stationModel === "T8110")
+      || (this.#options.cameraModel === "T8417" && this.#options.cameraDeviceType === 105
+        && this.#options.stationModel === "T8417" && this.#options.homeBaseAttached === false && this.#options.channel === 0))) {
+      throw new Error("Camera enablement session unavailable");
     }
     cameraSettingWireValue(profile, change);
     if (profile.form === "solo-quality") {
