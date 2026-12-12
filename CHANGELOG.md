@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.292
+
+- Add pan and tilt controls for standalone T8417 Indoor Cam E30 cameras, including while live view is playing. Contributor testing covered all four directions. Other routes and models remain unchanged.
+- Clarify SoloCam E50 support and the remaining hardware checks.
+
 ## 0.1.291
 
 - Discover SoloCam E50 (T8180, type 315) in Home Assistant with reported battery readings and passive person alerts.
