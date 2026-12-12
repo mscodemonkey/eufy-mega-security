@@ -2407,6 +2407,9 @@ export async function remuxVideoToMp4(video: Buffer, codec: VideoCodec, audio?: 
       ...(audio?.length ? ["-f", "aac", "-i", "pipe:3", "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy", "-bsf:a", "aac_adtstoasc"] : []),
       "-c:v",
       "copy",
+
+      // Select the Apple-compatible HEVC sample entry without re-encoding.
+      ...(codec === "h265" ? ["-tag:v", "hvc1"] : []),
       "-movflags",
       "frag_keyframe+empty_moov+default_base_moof",
       "-f",
