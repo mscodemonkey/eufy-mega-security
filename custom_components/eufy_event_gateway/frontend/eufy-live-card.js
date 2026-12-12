@@ -85,6 +85,7 @@ const STRINGS = {
     settings: "Camera settings",
     hide_controls: "Hide controls",
     show_controls: "Show controls",
+    fullscreen: "Fullscreen",
     enter_fullscreen: "Enter fullscreen",
     exit_fullscreen: "Exit fullscreen",
     fullscreen_unavailable: "Fullscreen is unavailable in this dashboard layout.",
@@ -404,6 +405,8 @@ export class LiveController {
 }
 
 const BaseElement = globalThis.HTMLElement ?? class {};
+// Only one pending request or fallback overlay handles Escape per dashboard.
+const fullscreenOwners = new WeakMap();
 
 const STYLE = `
   :host { display: block; }
@@ -644,7 +647,6 @@ export class EufyLiveCard extends BaseElement {
   }
 
   disconnectedCallback() {
-    this._fullscreenRequest = null;
     if (this._fullscreen === "native") this._exitNativeFullscreen();
     this._setFullscreen(null);
     this._controller.reset();
@@ -667,12 +669,16 @@ export class EufyLiveCard extends BaseElement {
   }
 
   _setFullscreen(mode) {
+    const doc = this.ownerDocument;
+    this._fullscreenRequest = null;
+    if (mode !== "fallback" && fullscreenOwners.get(doc) === this) {
+      fullscreenOwners.delete(doc);
+      doc.removeEventListener("keydown", this._onKeyDown);
+    }
     if (!mode && this._frame) this._frame.style.minHeight = "";
     if (mode === this._fullscreen) return;
-    const doc = this.ownerDocument;
     if (this._fullscreen === "native") doc.removeEventListener("fullscreenchange", this._onFullscreenChange);
     if (this._fullscreen === "fallback") {
-      doc.removeEventListener("keydown", this._onKeyDown);
       this._stopWatchingOverlay?.();
       this._stopWatchingOverlay = null;
       this._card.removeAttribute("popover");
@@ -682,7 +688,6 @@ export class EufyLiveCard extends BaseElement {
     this._card.classList.toggle("fullscreen", !!mode);
     if (mode === "native") doc.addEventListener("fullscreenchange", this._onFullscreenChange);
     if (mode === "fallback") {
-      doc.addEventListener("keydown", this._onKeyDown);
       // The top layer escapes dashboard clipping without moving the player.
       if (this._card.showPopover) {
         this._card.setAttribute("popover", "manual");
@@ -768,25 +773,32 @@ export class EufyLiveCard extends BaseElement {
     if (this._fullscreen === "native") return this._exitNativeFullscreen();
     if (this._fullscreen === "fallback") return this._setFullscreen(null);
 
+    const doc = this.ownerDocument;
+    fullscreenOwners.get(doc)?._setFullscreen(null);
+    fullscreenOwners.set(doc, this);
+    doc.addEventListener("keydown", this._onKeyDown);
+
     // Reserve the card's space before even a pending native request can take
     // it out of flow and change the dashboard's scroll position.
     this._frame.style.minHeight = `${this._card.offsetHeight}px`;
-    const doc = this.ownerDocument;
     if (this._card.requestFullscreen && doc.exitFullscreen && doc.fullscreenEnabled !== false
         && "fullscreenElement" in this.shadowRoot) {
       const request = {};
       this._fullscreenRequest = request;
+      let denied = false;
       try {
         await this._card.requestFullscreen();
-      } catch {
-        // Embedded browsers can expose the API but deny the request.
+      } catch (error) {
+        // A cancelled request must stay inline. Embedded browsers can also
+        // expose the API but refuse it, in which case the fallback is useful.
+        denied = error?.name !== "AbortError";
       }
       if (this._fullscreenRequest !== request) {
         if (!this._fullscreenRequest && !this._fullscreen) await this._exitNativeFullscreen();
         return;
       }
-      this._fullscreenRequest = null;
       if (this.shadowRoot.fullscreenElement === this._card) return this._setFullscreen("native");
+      if (!denied) return this._setFullscreen(null);
     }
     this._setFullscreen("fallback");
   }
@@ -944,7 +956,7 @@ export class EufyLiveCard extends BaseElement {
     parts.push(`<div class="top"><div class="title"><span class="name">${escapeHtml(cameraName)}</span>${picker}</div><div class="actions glass">${
       c.siren ? `<button class="icon-btn" data-action="siren" title="${escapeHtml(t.siren)}" aria-label="${escapeHtml(t.siren)}"${busy ? " disabled" : ""}>${icon("mdi:alarm-light-outline")}</button>` : ""
     }<button class="icon-btn" data-action="toggle-controls" title="${escapeHtml(t.hide_controls)}" aria-label="${escapeHtml(t.hide_controls)}">${icon("mdi:eye-off-outline")}</button>
-      <button class="icon-btn" data-action="fullscreen" title="${escapeHtml(fullscreenLabel)}" aria-label="${escapeHtml(fullscreenLabel)}">${icon(this._fullscreen ? "mdi:fullscreen-exit" : "mdi:fullscreen")}</button>
+      <button class="icon-btn" data-action="fullscreen" title="${escapeHtml(fullscreenLabel)}" aria-label="${escapeHtml(t.fullscreen)}" aria-pressed="${!!this._fullscreen}">${icon(this._fullscreen ? "mdi:fullscreen-exit" : "mdi:fullscreen")}</button>
       <button class="icon-btn" data-action="settings" title="${escapeHtml(t.settings)}" aria-label="${escapeHtml(t.settings)}">${icon("mdi:cog-outline")}</button></div></div>`);
 
     if (!this._live) {

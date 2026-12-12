@@ -47,6 +47,8 @@ Pan, tilt and zoom stay unavailable until the camera reports live video, because
 
 Tap **Enter fullscreen** beside the eye button. Tap **Exit fullscreen** to return to the dashboard, or press Escape. If the controls are hidden, tap the picture to bring them back.
 
+Escape also cancels a pending fullscreen request. If you expand another card on the same dashboard, the previous fallback overlay closes first. Screen readers announce the **Fullscreen** button as pressed while the card is expanded.
+
 Pan, tilt, zoom and the camera picker work as usual. **Camera settings** exits fullscreen to show Home Assistant's dialog. Entering or leaving fullscreen keeps the same player and won't start playback when `autoplay: false` is set. Existing cards need no YAML changes or extra dashboard resources after updating.
 
 The picture fits the screen in portrait and landscape, including both panes of a stacked view. You can also use the browser's native fullscreen exit when available.

@@ -306,6 +306,7 @@ function fakeClassList() {
 
 function fakeDocument() {
   const doc = new EventTarget();
+  doc.fullscreenElement = null;
   doc.defaultView = new EventTarget();
   doc.documentElement = { clientWidth: 390, clientHeight: 800 };
   let owner;
@@ -389,15 +390,17 @@ test("fullscreen", async (t) => {
   await t.test("button toggles native mode and external exit restores the same player", async (t) => {
     const { el, doc, container, checkPlayer, click } = await mountCard(t);
     for (const external of [false, true]) {
-      assert.match(el._overlay.innerHTML, /aria-label="Enter fullscreen"/);
+      assert.match(el._overlay.innerHTML, /data-action="fullscreen" title="Enter fullscreen" aria-label="Fullscreen" aria-pressed="false"/);
       await click("fullscreen");
       assert.equal(el._fullscreen, "native");
       assert.equal(el._frame.style.minHeight, "219px");
       assert.ok(container.classList.contains("fullscreen"));
-      assert.match(el._overlay.innerHTML, /aria-label="Exit fullscreen"/);
+      assert.match(el._overlay.innerHTML, /data-action="fullscreen" title="Exit fullscreen" aria-label="Fullscreen" aria-pressed="true"/);
+      assert.equal(getEventListeners(doc, "keydown").length, 0);
       if (external) doc.setOwner(null);
       else await click("fullscreen");
       assert.equal(el._fullscreen, null);
+      assert.match(el._overlay.innerHTML, /data-action="fullscreen"[^>]*aria-pressed="false"/);
       assert.equal(el._frame.style.minHeight, "");
       assert.equal(container.classList.contains("fullscreen"), false);
       assert.equal(getEventListeners(doc, "fullscreenchange").length, 0);
@@ -452,7 +455,7 @@ test("fullscreen", async (t) => {
     await click("dismiss");
     await click("toggle-controls");
     await click("toggle-controls");
-    assert.match(el._overlay.innerHTML, /aria-label="Enter fullscreen"/);
+    assert.match(el._overlay.innerHTML, /data-action="fullscreen"[^>]*aria-pressed="false"/);
     checkPlayer();
   });
 
@@ -512,6 +515,71 @@ test("fullscreen", async (t) => {
     disconnect();
     assert.equal(observers[1].target, null);
     assert.equal(el._frame.style.minHeight, "");
+  });
+
+  await t.test("Escape retires pending entry even if the browser later denies or grants it", async (t) => {
+    const { el, doc, container, click, checkPlayer } = await mountCard(t);
+    for (const result of ["denied", "granted", "exited"]) {
+      const pending = Promise.withResolvers();
+      container.requestFullscreen = () => pending.promise;
+      const entering = click("fullscreen");
+      doc.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+      assert.equal(el._frame.style.minHeight, "");
+      assert.equal(getEventListeners(doc, "keydown").length, 0);
+      if (result === "granted") doc.setOwner(el);
+      if (result === "denied") pending.reject(new TypeError("denied"));
+      else pending.resolve();
+      await entering;
+      assert.equal(doc.fullscreenElement, null);
+      assert.equal(el._fullscreen, null);
+      assert.equal(container.classList.contains("fullscreen"), false);
+      checkPlayer();
+    }
+  });
+
+  await t.test("browser cancellation without a key event stays inline", async (t) => {
+    const { el, doc, container, click, checkPlayer } = await mountCard(t);
+    for (const abort of [false, true]) {
+      container.requestFullscreen = async () => {
+        if (abort) throw new DOMException("cancelled", "AbortError");
+      };
+      await click("fullscreen");
+      assert.equal(el._fullscreen, null);
+      assert.equal(el._frame.style.minHeight, "");
+      assert.equal(getEventListeners(doc, "keydown").length, 0);
+      checkPlayer();
+    }
+  });
+
+  await t.test("only the latest fallback owns Escape and an older request cannot reclaim it", async (t) => {
+    const a = await mountCard(t);
+    const b = await mountCard(t, { doc: a.doc, config: { entity: "camera.drive" } });
+    const pending = Promise.withResolvers();
+    a.container.requestFullscreen = () => pending.promise;
+    b.container.requestFullscreen = undefined;
+    b.container.showPopover = () => {};
+    const entering = a.click("fullscreen");
+    await b.click("fullscreen");
+    pending.reject(new TypeError("denied"));
+    await entering;
+    assert.equal(a.el._fullscreen, null);
+    assert.equal(b.el._fullscreen, "fallback");
+    assert.equal(b.attrs.get("popover"), "manual");
+
+    a.container.requestFullscreen = undefined;
+    await a.click("fullscreen");
+    assert.equal(b.attrs.has("popover"), false);
+    assert.equal(b.el._fullscreen, null);
+    assert.equal(b.el._frame.style.minHeight, "");
+    assert.match(b.el._overlay.innerHTML, /data-action="fullscreen"[^>]*aria-pressed="false"/);
+    assert.match(a.el._overlay.innerHTML, /data-action="fullscreen"[^>]*aria-pressed="true"/);
+    assert.deepEqual(getEventListeners(a.doc, "keydown"), [a.el._onKeyDown]);
+    a.doc.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+    assert.equal(a.el._fullscreen, null);
+    assert.equal(getEventListeners(a.doc, "keydown").length, 0);
+    assert.equal(getEventListeners(a.doc.defaultView, "resize").length, 0);
+    a.checkPlayer();
+    b.checkPlayer();
   });
 
   await t.test("rapid taps start only one native request", async (t) => {
