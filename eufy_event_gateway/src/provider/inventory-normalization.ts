@@ -514,8 +514,10 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
   const attachedT8171Settings = soloE30 && !standaloneChannelZero && t8171OutdoorMode === false;
   const attachedAudio = attachedT8171Settings ? readCameraSetting(settingRows, model, deviceType, false, "audioRecording") : undefined;
   const attachedTracking = attachedT8171Settings ? readCameraSetting(settingRows, model, deviceType, false, "aiTracking") : undefined;
+  const standaloneT8417Enabled = standaloneChannelZero && model === "T8417" && deviceType === 105;
   const c35Enabled = model === "T8110" && deviceType === 10035;
   const enabled = attachedT8171Settings ? readCameraSetting(settingRows, model, deviceType, false, "cameraEnabled") as boolean | undefined
+    : standaloneT8417Enabled ? readCameraSetting(settingRows, model, deviceType, true, "cameraEnabled") as boolean | undefined
     : c35Enabled ? readCameraSetting(settingRows, model, deviceType, standaloneChannelZero, "cameraEnabled") as boolean | undefined : c31
     ? privacy6250 === 0 || privacy6250 === 1 ? privacy6250 === 0 : undefined
     : openDevice === 0 || openDevice === 1

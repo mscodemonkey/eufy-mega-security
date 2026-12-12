@@ -4193,7 +4193,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (selected?.model === "T8171" && ppcsStreamRoute(selected, this.#devices)?.homeBaseAttached) {
       return this.#queueAttachedT8171Setting(serial, { setting: "cameraEnabled", value: enabled });
     }
-    if (selected?.model === "T8110" && selected.deviceType === 10035) {
+    if ((selected?.model === "T8110" && selected.deviceType === 10035)
+      || (selected?.model === "T8417" && selected.deviceType === 105 && selected.channel === 0
+        && ppcsStreamRoute(selected, this.#devices)?.homeBaseAttached === false)) {
       return this.setCameraSetting(serial, { setting: "cameraEnabled", value: enabled });
     }
     this.#assertRtcPreparationIdle();
@@ -4481,6 +4483,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (profile.experimental && (!this.config.apiAuthenticationConfigured || peer.adminUserId !== device.adminUserId)) throw new CameraSettingError("unavailable");
     const attachedC35 = device.model === "T8110" && change.setting === "cameraEnabled" && route.homeBaseAttached;
     if (attachedC35 && !this.#attachedC35EnableAccount(device, peer)) throw new CameraSettingError("unavailable");
+    const standaloneT8417 = device.model === "T8417" && change.setting === "cameraEnabled" && !route.homeBaseAttached;
+    const administratorStandaloneT8417 = standaloneT8417 && this.#standaloneT8417EnableAccount(device, peer);
+    if (standaloneT8417 && !administratorStandaloneT8417) throw new CameraSettingError("unavailable");
     const administratorLight = change.setting === "manualFloodlight" && profile.experimental === true
       && this.#manual2cLightMember(device, peer);
     const administratorSensitivity = change.setting === "motionSensitivity" && profile.experimental === true
@@ -4490,7 +4495,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (attachedSetting && !administratorAttached) throw new CameraSettingError("unavailable");
     const settingBinding = optInSetting ? this.#client.authenticatedBinding() : null;
     if (optInSetting && (!this.config.experimentalModelControls
-      || (!this.#client.isAuthenticatedUser(device.adminUserId) && !administratorLight && !administratorSensitivity && !administratorAttached)
+      || (!this.#client.isAuthenticatedUser(device.adminUserId) && !administratorLight && !administratorSensitivity && !administratorAttached && !administratorStandaloneT8417)
       || !settingBinding)) throw new CameraSettingError("unavailable");
     if (profile.form === "attached-quality" && (peer.adminUserId !== device.adminUserId
       || device.reads.streamingQualityTier === undefined)) throw new CameraSettingError("unavailable");
@@ -4521,14 +4526,16 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           || !lightWakeSource.hasAttached2CLightWakeBinding(peer.serial, current?.channel ?? null, current?.adminUserId ?? null)))
         || (administratorLight && !this.#manual2cLightMember(current, currentPeer))
         || (administratorSensitivity && !this.#hb2SensitivityMember(current, currentPeer))
+        || (standaloneT8417 && !this.#standaloneT8417EnableAccount(current, currentPeer))
         || (attachedC35 && !this.#attachedC35EnableAccount(current, currentPeer))
         || (attachedSetting && !this.#attachedT8171SettingAccount(current, currentPeer))) throw new CameraSettingError("unavailable");
     };
     const clear = (): void => {
-      this.#invalidateLiveReads(serial, profile.form === "attached-quality" ? [field, "s340LiveViewMode"] : [field]);
+      this.#invalidateLiveReads(serial, standaloneT8417 ? [field, "privacy6250Value"] : profile.form === "attached-quality" ? [field, "s340LiveViewMode"] : [field]);
       const current = this.#devices.get(serial);
       if (current && !inventoryBindingChanged(device, current)) {
         const reads = { ...current.reads }; delete reads[field];
+        if (standaloneT8417) delete reads.privacy6250Value;
         if (profile.form === "attached-quality") delete reads.s340LiveViewMode;
         this.#devices.set(serial, { ...current, reads });
       }
@@ -6783,6 +6790,16 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       && [...this.#devices.values()].filter(row => row.parentSerial === peer.serial && row.channel === device.channel).length === 1;
   }
 
+  /** Require the exact standalone E30 peer and an authenticated owner or shared administrator. */
+  #standaloneT8417EnableAccount(device: MegaInventoryDevice, peer: MegaInventoryDevice | undefined): boolean {
+    return device.model === "T8417" && device.deviceType === 105 && device.channel === 0
+      && peer?.serial === device.serial && peer.model === "T8417" && peer.deviceType === 105
+      && !!device.adminUserId && peer.adminUserId === device.adminUserId
+      && (this.#client.isAuthenticatedUser(device.adminUserId)
+        || ((device.memberType === 1 || device.memberType === 2) && !!device.memberUserId
+          && this.#client.isAuthenticatedUser(device.memberUserId)));
+  }
+
   /** Offer each opt-in setting only when its own strict current baseline is reported. */
   #attachedT8171SettingReady(device: MegaInventoryDevice, setting: "cameraEnabled" | "audioRecording" | "aiTracking"): boolean {
     const route = ppcsStreamRoute(device, this.#devices);
@@ -6967,7 +6984,12 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       liveAudioSupported: nvrLive ? nvrLiveAudioAdmitted(device, this.#devices.get(device.parentSerial))
         : supportsCameraLiveAudio(device, route, isPpcsStreamSupported(device, this.#devices, dskPeerSerials)),
       enabled: device.reads.enabled ?? null,
-      enableControlSupported: device.model === "T8171" && route?.homeBaseAttached
+      enableControlSupported: device.model === "T8417" && device.deviceType === 105 && route?.homeBaseAttached === false
+        ? this.config.experimentalModelControls === true && this.config.apiAuthenticationConfigured === true
+          && this.#client.authenticatedBinding() !== null && settingRouteReady && settingRoute !== null
+          && this.#standaloneT8417EnableAccount(device, route.peer)
+          && cameraSettingProfile(settingRoute, "cameraEnabled") !== null && typeof device.reads.enabled === "boolean"
+        : device.model === "T8171" && route?.homeBaseAttached
         ? this.#attachedT8171SettingReady(device, "cameraEnabled") : device.model === "T8110" && device.deviceType === 10035
         ? experimentalSettingsReady && this.config.apiAuthenticationConfigured === true
           && this.#client.authenticatedBinding() !== null && settingRouteReady && settingRoute !== null

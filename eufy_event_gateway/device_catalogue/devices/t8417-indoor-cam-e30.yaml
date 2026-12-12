@@ -25,18 +25,31 @@ capabilities:
     privacy_mode:
       connections:
         direct:
-          status: failing
-          tested_on: 2026-09-28
-          tested_by: nicofirst1
-          notes: Parameter 6250 remained 0 with the physical lens both open and closed, so it is not a usable privacy-state readback.
+          status: tested
+          tested_on: 2026-12-11
+          tested_by: easilo
+          notes: Exact standalone T8417/type 105 on direct Wi-Fi. Owner and shared-admin control accepted. Requires experimental_model_controls and API authentication. HomeBase-attached routes and T8417121 are excluded.
       read:
         parameter: 6250
       write:
-        command: 6250
+        command: 1350
       values:
-        "0": "Unknown polarity"
-        "1": "Unknown polarity"
-      notes: Diagnostic only. The integration reports the raw value without exposing a control or claiming physical privacy state.
+        "0": "Off"
+        "1": "On"
+    enabled:
+      connections:
+        direct:
+          status: tested
+          tested_on: 2026-12-11
+          tested_by: easilo
+          notes: Exact standalone T8417/type 105 on direct Wi-Fi. Owner and shared-admin control accepted. Requires experimental_model_controls and API authentication. HomeBase-attached routes and T8417121 are excluded.
+      read:
+        parameter: 6250
+      write:
+        command: 1350
+      values:
+        "0": "On"
+        "1": "Off"
     motion_detection:
       connections:
         direct:
