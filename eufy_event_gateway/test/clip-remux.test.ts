@@ -1,7 +1,7 @@
 /**
  * Exercises the gateway's FFmpeg remux contract for recorded clips.
  *
- * The fixture supplies deterministic H.264 bytes and verifies that the
+ * The fixtures supply deterministic video bytes and verify that the
  * resulting fragmented MP4 is usable without involving Mega or a camera.
  */
 import assert from "node:assert/strict";
@@ -66,3 +66,29 @@ test("preserves independently piped AAC alongside video in a decodable MP4", asy
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+for (const codec of ["h264", "h265"] as const) {
+  test(`packages ${codec} with a compatible sample entry and decodable fragments`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "eufy-codec-clip-test-"));
+    try {
+      const source = join(directory, "source.es");
+      await execFileAsync("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x96:rate=10",
+        "-t", "0.5", "-pix_fmt", "yuv420p", "-c:v", codec === "h265" ? "libx265" : "libx264",
+        ...(codec === "h265" ? ["-x265-params", "pools=1:frame-threads=1:log-level=error"] : []),
+        "-f", codec === "h265" ? "hevc" : "h264", source,
+      ]);
+      const mp4 = await remuxVideoToMp4(await readFile(source), codec);
+      assert.ok(mp4.includes(Buffer.from("moof")));
+      const target = join(directory, "clip.mp4");
+      await writeFile(target, mp4);
+      const probe = await execFileAsync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_tag_string,codec_name", "-of", "json", target]);
+      const stream = JSON.parse(probe.stdout).streams[0];
+      assert.equal(stream.codec_tag_string, codec === "h265" ? "hvc1" : "avc1");
+      assert.equal(stream.codec_name, codec === "h265" ? "hevc" : "h264");
+      await execFileAsync("ffmpeg", ["-v", "error", "-i", target, "-f", "null", "-"]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+}
