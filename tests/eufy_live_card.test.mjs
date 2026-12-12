@@ -4,6 +4,7 @@
 // module is loaded from its source text, so no package.json or DOM is needed.
 
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
@@ -291,4 +292,231 @@ test("disconnect cancels a waiting lens change and removes owned video", async (
   assert.equal(starts, 0);
   assert.equal(element._videoEl, null);
   assert.ok(cleared >= 1);
+});
+
+// Model just the shadow tree and document events used by the card. The player's
+// identity and every write to its host are observable, even across fast toggles.
+function fakeClassList() {
+  const names = new Set();
+  return {
+    toggle: (name, on) => on ? names.add(name) : names.delete(name),
+    contains: (name) => names.has(name),
+  };
+}
+
+function fakeDocument() {
+  const doc = new EventTarget();
+  let owner;
+  doc.setOwner = (el) => {
+    if (owner) owner.shadowRoot.fullscreenElement = null;
+    owner = el;
+    if (el) el.shadowRoot.fullscreenElement = el._card;
+    doc.fullscreenElement = el ?? null; // The document sees the shadow host.
+    doc.dispatchEvent(new Event("fullscreenchange"));
+  };
+  doc.exitFullscreen = async () => doc.setOwner(null);
+  return doc;
+}
+
+async function mountCard(t, { doc = fakeDocument(), hass = fakeHass(), config = {} } = {}) {
+  const el = new card.EufyLiveCard();
+  const calls = [];
+  const writes = [];
+  hass.callService = async (domain, service, data) => { calls.push(data.entity_id); };
+  el._controller.wait = async () => {};
+  el.ownerDocument = doc;
+  el.isConnected = true;
+  const attrs = new Map();
+  const container = {
+    classList: fakeClassList(),
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+    requestFullscreen: async () => doc.setOwner(el),
+  };
+  const nodes = {
+    "ha-card": container,
+    ".stage": { classList: fakeClassList() },
+    ".video": { style: { setProperty() {} }, replaceChildren: (...items) => writes.push(items) },
+    ".overlay": new EventTarget(),
+  };
+  el.attachShadow = () => {
+    el.shadowRoot = { fullscreenElement: null, querySelector: (selector) => nodes[selector] };
+    return el.shadowRoot;
+  };
+  function disconnect() {
+    el.isConnected = false;
+    el.disconnectedCallback();
+  }
+  t.after(() => { if (el.isConnected) disconnect(); });
+  el.setConfig({ entity: "camera.office", ...config });
+  el.hass = hass;
+  el.connectedCallback();
+  await Promise.resolve();
+  const player = el._videoEl;
+  assert.ok(player);
+  function checkPlayer() {
+    assert.equal(el._videoEl, player);
+    assert.deepEqual(writes, [[player]]);
+  }
+  function click(action, entity) {
+    const button = [...el._overlay.innerHTML.matchAll(/<button\b[^>]*>/g)].map(([tag]) => tag)
+      .find(tag => tag.includes(`data-action="${action}"`) && (!entity || tag.includes(`data-entity="${entity}"`)));
+    assert.ok(button, `missing ${entity ?? action}`);
+    assert.doesNotMatch(button, /\bdisabled\b/);
+    return el._onClick({ target: { closest: () => ({ dataset: { action, entity } }) } });
+  }
+  return { el, doc, attrs, container, calls, checkPlayer, click, disconnect };
+}
+
+test("fullscreen", async (t) => {
+  const previous = globalThis.window;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  globalThis.window = { loadCardHelpers: async () => ({ createCardElement: (config) => ({ config }) }) };
+
+  await t.test("button toggles native mode and external exit restores the same player", async (t) => {
+    const { el, doc, container, checkPlayer, click } = await mountCard(t);
+    for (const external of [false, true]) {
+      assert.match(el._overlay.innerHTML, /aria-label="Enter fullscreen"/);
+      await click("fullscreen");
+      assert.equal(el._fullscreen, "native");
+      assert.ok(container.classList.contains("fullscreen"));
+      assert.match(el._overlay.innerHTML, /aria-label="Exit fullscreen"/);
+      if (external) doc.setOwner(null);
+      else await click("fullscreen");
+      assert.equal(el._fullscreen, null);
+      assert.equal(container.classList.contains("fullscreen"), false);
+      assert.equal(getEventListeners(doc, "fullscreenchange").length, 0);
+      checkPlayer();
+    }
+  });
+
+  await t.test("unavailable, disabled and denied requests support in-place fallback and Escape", async (t) => {
+    const { el, doc, container, attrs, click, checkPlayer } = await mountCard(t);
+    container.requestFullscreen = undefined;
+    await click("fullscreen");
+    assert.equal(el._fullscreen, "fallback");
+    doc.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+    assert.equal(el._fullscreen, null);
+    assert.equal(getEventListeners(doc, "keydown").length, 0);
+
+    let requests = 0;
+    container.requestFullscreen = async () => { requests++; throw new Error("denied"); };
+    container.showPopover = () => assert.equal(attrs.get("popover"), "manual");
+    for (const enabled of [false, true]) {
+      doc.fullscreenEnabled = enabled;
+      await click("fullscreen");
+      assert.equal(el._fullscreen, "fallback");
+      assert.equal(attrs.get("popover"), "manual");
+      await click("fullscreen");
+      assert.equal(attrs.has("popover"), false);
+      assert.equal(container.classList.contains("fullscreen"), false);
+      checkPlayer();
+    }
+    assert.equal(requests, 1);
+  });
+
+  await t.test("rapid taps start only one native request", async (t) => {
+    const { el, doc, container, click, checkPlayer } = await mountCard(t);
+    const pending = Promise.withResolvers();
+    let requests = 0;
+    container.requestFullscreen = () => { requests++; return pending.promise; };
+    const first = click("fullscreen");
+    await click("fullscreen");
+    assert.equal(requests, 1);
+    doc.setOwner(el);
+    pending.resolve();
+    await first;
+    assert.equal(el._fullscreen, "native");
+    checkPlayer();
+  });
+
+  await t.test("disconnect retires a pending request and releases the viewer", async (t) => {
+    const { el, doc, container, disconnect } = await mountCard(t);
+    const pending = Promise.withResolvers();
+    container.requestFullscreen = () => pending.promise;
+    const entering = el._toggleFullscreen();
+    disconnect();
+    doc.setOwner(el);
+    pending.resolve();
+    await entering;
+    assert.equal(doc.fullscreenElement, null);
+    assert.equal(el._fullscreen, null);
+    assert.equal(el._videoEl, null);
+  });
+
+  await t.test("only the active card exits and removes its listeners on disconnect", async (t) => {
+    const a = await mountCard(t);
+    const b = await mountCard(t, { doc: a.doc, config: { entity: "camera.drive" } });
+    await a.click("fullscreen");
+    assert.equal(b.el._fullscreen, null);
+    b.disconnect();
+    assert.equal(a.doc.fullscreenElement, a.el);
+    a.disconnect();
+    assert.equal(a.doc.fullscreenElement, null);
+    assert.equal(getEventListeners(a.doc, "fullscreenchange").length, 0);
+
+    const fallback = await mountCard(t, { doc: a.doc });
+    fallback.container.requestFullscreen = undefined;
+    fallback.container.showPopover = () => {};
+    await fallback.click("fullscreen");
+    fallback.disconnect();
+    assert.equal(fallback.attrs.has("popover"), false);
+    assert.equal(getEventListeners(a.doc, "keydown").length, 0);
+    assert.equal(fallback.el._videoEl, null);
+  });
+
+  await t.test("pan, zoom, hide/show and camera selection stay usable", async (t) => {
+    const hass = fakeHass();
+    hass.states["camera.office"].state = "streaming";
+    const { el, calls, click, checkPlayer } = await mountCard(t, { hass });
+    await click("fullscreen");
+    const directions = ["up", "down", "left", "right"].map(dir => "button.office_" + dir);
+    for (const entity of directions) {
+      await click("pan", entity);
+      // The click handler starts the action without awaiting its cooldown.
+      await new Promise(setImmediate);
+    }
+    await click("zoom", "button.office_zoom_2");
+    assert.deepEqual(calls, [...directions, "button.office_zoom_2"]);
+    await click("toggle-controls");
+    assert.doesNotMatch(el._overlay.innerHTML, /data-action="fullscreen"/);
+    await click("toggle-controls");
+    checkPlayer();
+    assert.match(el._overlay.innerHTML, /<select[^>]*data-action="camera"/);
+    el._onChange({ target: { dataset: { action: "camera" }, value: "camera.drive" } });
+    assert.equal(el._camera, "camera.drive");
+    assert.equal(el._fullscreen, "native");
+  });
+
+  await t.test("settings opens the external dialog after leaving fullscreen", async (t) => {
+    const { el, doc, click, checkPlayer } = await mountCard(t);
+    let opened;
+    el.dispatchEvent = event => { opened = [event.type, event.detail.entityId, doc.fullscreenElement]; };
+    await click("fullscreen");
+    await click("settings");
+    assert.deepEqual(opened, ["hass-more-info", "camera.office", null]);
+    checkPlayer();
+  });
+
+  await t.test("autoplay stays off and Both retains the stacked layout", async (t) => {
+    const still = await mountCard(t, { config: { autoplay: false } });
+    await still.click("fullscreen");
+    assert.match(still.el._overlay.innerHTML, /data-action="play"/);
+    await still.click("fullscreen");
+    assert.equal(still.el._live, false);
+    still.checkPlayer();
+
+    const hass = fakeHass();
+    hass.states["select.drive_view"].state = "both";
+    const { el, click, checkPlayer } = await mountCard(t, { hass, config: { entity: "camera.drive" } });
+    await click("fullscreen");
+    assert.equal(el._videoEl.config.aspect_ratio, "8:9");
+    assert.match(el._overlay.innerHTML, /pane-label upper/);
+    await click("fullscreen");
+    assert.ok(el._stage.classList.contains("stacked"));
+    checkPlayer();
+  });
 });
