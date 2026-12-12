@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.293
+
+- Add opt-in camera enable and privacy control for exact standalone Indoor Cam E30 T8417/type 105 on direct Wi-Fi, with fresh state confirmation and protection of active streams. Contributor-tested on firmware 1.2.2.2 with a shared administrator account. HomeBase-attached cameras and T8417121 remain excluded.
+
 ## 0.1.292
 
 - Add pan and tilt controls for standalone T8417 Indoor Cam E30 cameras, including while live view is playing. Contributor testing covered all four directions. Other routes and models remain unchanged.
