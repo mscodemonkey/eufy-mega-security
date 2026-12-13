@@ -1340,6 +1340,24 @@ function latestInventoryPoll(f: ReturnType<typeof discoveryFixture>): () => void
   return timer.arguments[0] as () => void;
 }
 
+test("a partial standalone T8224 row refreshes the published battery without changing identity", async context => {
+  const f = discoveryFixture(context);
+  let reads = 0;
+  context.mock.method(MegaClient.prototype, "inventory", async () => ({
+    devices: [++reads === 1
+      ? { device_sn: "bell", device_model: "T8224", device_type: 96, category: "eufy_security",
+        parent_sn: "bell", device_channel: 0, params: [{ param_type: 1101, param_value: 55 }] }
+      : { device_sn: "bell", params: [{ param_type: 1101, param_value: 46 }] }],
+  }));
+  try {
+    await f.provider.start(f.events);
+    assert.equal(f.state.getCamera("bell").battery?.level, 55);
+    latestInventoryPoll(f)(); await settleDiscovery();
+    assert.equal(f.state.getCamera("bell").battery?.level, 46);
+    assert.equal(f.state.getCamera("bell").model, "T8224");
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
 test("periodic session rejection uses one-shot recovery and retires old poll callbacks", async context => {
   const f = discoveryFixture(context);
   const modes: (boolean | undefined)[] = [];

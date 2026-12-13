@@ -217,6 +217,19 @@ host-to-host boundary. The exact required port list remains unconfirmed.
 
 The actions work in Home Assistant automations and through Node-RED's Home Assistant Action node. An importable example is included in [`examples/node-red-gate-and-motion.json`](examples/node-red-gate-and-motion.json).
 
+### Read saved E30 event times from HomeBase S1
+
+In Home Assistant, open **Developer Tools → Actions**, select **List saved
+event history** (`eufy_event_gateway.list_saved_event_history`), and choose the
+Indoor Cam E30 camera entity. This action is available from v0.1.288 for an
+owned T8417 attached to HomeBase S1 T9000. It requires experimental NVR live
+and a gateway API token. Run it while the station is idle.
+
+The response contains today's saved event times for that camera, the UTC time
+when the station supplied an offset, and the trigger type when available. It
+returns up to 100 events and indicates when the result is truncated. It does
+not open the camera's live feed or return a playable recording.
+
 ## How it fits together
 
 This repository contains two parts, and Home Assistant needs both:
