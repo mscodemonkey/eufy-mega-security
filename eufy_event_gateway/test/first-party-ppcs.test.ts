@@ -1167,3 +1167,29 @@ test("plain T8113 HB2 audio still isolates the selected media consumer", () => {
     [true, 2, 2, "media", 7], [false, 0, 0, "media", 8],
   ] as const) assert.equal(acceptsSoloCamAudio("T8113", attached, requested, received, purpose, type, "T8010", 0), false);
 });
+
+test("T8417 standalone audio accepts channel 0 media and excludes mismatched routes", () => {
+  for (const [purpose, stationModel, stationDeviceType] of [
+    [undefined, undefined, undefined],
+    [undefined, "T8417", 105],
+    [undefined, "T8417", null],
+    ["media", undefined, undefined],
+    ["media", "T8417", 105],
+    ["media", "T8417", null],
+  ] as const) {
+    assert.equal(acceptsSoloCamAudio("T8417", false, 0, 0, purpose, 105, stationModel, stationDeviceType), true);
+  }
+  for (const [model, attached, requested, received, purpose, type, stationModel, stationDeviceType] of [
+    ["T8417121", false, 0, 0, "media", 105, "T8417", 105],
+    ["T8417", true, 0, 0, "media", 105, "T8417", 105],
+    ["T8417", false, 0, 0, "media", 104, "T8417", 105],
+    ["T8417", false, 1, 1, "media", 105, "T8417", 105],
+    ["T8417", false, 0, 1, "media", 105, "T8417", 105],
+    ["T8417", false, 0, 0, "control", 105, "T8417", 105],
+    ["T8417", false, 0, 0, "passive", 105, "T8417", 105],
+    ["T8417", false, 0, 0, "media", 105, "T8030", 105],
+    ["T8417", false, 0, 0, "media", 105, "T8417", 18],
+  ] as const) {
+    assert.equal(acceptsSoloCamAudio(model, attached, requested, received, purpose, type, stationModel, stationDeviceType), false);
+  }
+});

@@ -570,6 +570,10 @@ export function supportsCameraLiveAudio(
   if (device.model === "T8134" && device.deviceType === 63) {
     return !route.homeBaseAttached && device.channel === 0 && route.peer.serial === device.serial && Boolean(device.adminUserId);
   }
+  if (device.model === "T8417" && device.deviceType === 105) {
+    return !route.homeBaseAttached && device.channel === 0 && route.peer.serial === device.serial
+      && route.peer.model === "T8417" && Boolean(device.adminUserId);
+  }
   return device.model === "T8171" && device.deviceType === 88
     && ((route.homeBaseAttached && route.peer.model === "T8030")
       || (!route.homeBaseAttached && device.channel === 0 && route.peer.serial === device.serial));

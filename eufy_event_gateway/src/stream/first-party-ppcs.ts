@@ -205,7 +205,10 @@ export function acceptsSoloCamAudio(cameraModel: string, homeBaseAttached: boole
       && (purpose === undefined || purpose === "media"))
     || ((cameraModel === "T8113-Z" || cameraModel === "T8113") && cameraDeviceType === 8 && homeBaseAttached
       && (cameraModel !== "T8113" || stationModel === "T8010" && stationDeviceType === 0 && requestedChannel <= 31)
-      && (stationModel === "T8010" || stationModel === "T8030")))
+      && (stationModel === "T8010" || stationModel === "T8030"))
+    || (cameraModel === "T8417" && cameraDeviceType === 105 && !homeBaseAttached
+      && (stationModel === undefined || stationModel === "T8417")
+      && (stationDeviceType === undefined || stationDeviceType === null || stationDeviceType === 105)))
     && Number.isSafeInteger(requestedChannel) && requestedChannel >= 0
     && frameChannel === requestedChannel && (homeBaseAttached || requestedChannel === 0) && purpose !== "control" && purpose !== "passive";
 }

@@ -534,6 +534,21 @@ test("S220 audio requires exact type 63 on its own ready direct channel", () => 
   assert.equal(supportsCameraLiveAudio(device, { ...route, peer: { ...peer, serial: "foreign-peer" } }, true), false);
 });
 
+test("T8417 audio requires exact type 105 on its own ready direct channel", () => {
+  const device = { serial: "fixture-t8417", model: "T8417", deviceType: 105, channel: 0, adminUserId: "fixture-admin" };
+  const peer = { serial: device.serial, model: "T8417" } as MegaInventoryDevice;
+  const route = { homeBaseAttached: false, peer };
+  assert.equal(supportsCameraLiveAudio(device, route, true), true);
+  assert.equal(supportsCameraLiveAudio(device, route, false), false);
+  assert.equal(supportsCameraLiveAudio(device, null, true), false);
+  for (const changed of [{ model: "T8417121" }, { deviceType: 104 }, { deviceType: null }, { channel: 1 }, { channel: null }, { adminUserId: null }]) {
+    assert.equal(supportsCameraLiveAudio({ ...device, ...changed }, route, true), false);
+  }
+  assert.equal(supportsCameraLiveAudio(device, { ...route, homeBaseAttached: true }, true), false);
+  assert.equal(supportsCameraLiveAudio(device, { ...route, peer: { ...peer, serial: "foreign-peer" } }, true), false);
+  assert.equal(supportsCameraLiveAudio(device, { ...route, peer: { ...peer, model: "T8416" } }, true), false);
+});
+
 test("limits privacy parameter diagnostics to T8416 and T8417", () => {
   assert.equal(supportsPrivacyParameterProbe({ deviceType: 104 }), true);
   assert.equal(supportsPrivacyParameterProbe({ deviceType: 105 }), true);
