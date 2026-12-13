@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.296
+
+- Add a read-only SoloCam E50 motion setting check so shared accounts can report whether they receive the camera's current setting.
+- Align the Supervisor app version with the exact published gateway source. Retains the v0.1.295 doorbell, live-view and battery fixes.
+
 ## 0.1.295
 
 - Deliver T8213 radar motion alerts through HomeBase 3 and keep fresh snapshots separate.
