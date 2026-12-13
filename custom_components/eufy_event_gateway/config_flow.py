@@ -18,6 +18,8 @@ from homeassistant.const import CONF_URL
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -197,9 +199,15 @@ class EufyGatewayOptionsFlow(config_entries.OptionsFlowWithReload):
     ) -> ConfigFlowResult:
         """Offer reversible playback trials and reload the selected camera profiles."""
         if user_input is not None:
-            return self.async_create_entry(
-                title="", data={**self.config_entry.options, **user_input}
-            )
+            options = {**self.config_entry.options, **user_input}
+            fast = options.get(CONF_FAST_NATIVE_HLS)
+            if fast == "automatic":
+                options.pop(CONF_FAST_NATIVE_HLS)
+            elif fast in ("on", "off"):
+                options[CONF_FAST_NATIVE_HLS] = fast == "on"
+            return self.async_create_entry(title="", data=options)
+        fast = self.config_entry.options.get(CONF_FAST_NATIVE_HLS)
+        fast_selection = "on" if fast is True else "off" if fast is False else "automatic"
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema({
@@ -209,8 +217,10 @@ class EufyGatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                 ): bool,
                 vol.Optional(
                     CONF_FAST_NATIVE_HLS,
-                    default=self.config_entry.options.get(CONF_FAST_NATIVE_HLS, False),
-                ): bool,
+                    default=fast_selection,
+                ): SelectSelector(SelectSelectorConfig(
+                    options=["automatic", "on", "off"], translation_key="fast_native_hls",
+                )),
                 vol.Optional(
                     CONF_PLANNED_HLS_HANDOVER,
                     default=self.config_entry.options.get(CONF_PLANNED_HLS_HANDOVER, False),

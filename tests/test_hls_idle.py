@@ -133,6 +133,37 @@ class HlsIdleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(global_settings.min_segment_duration, 5.9)
         self.original.assert_called_once_with("hls", timeout=60)
 
+    async def test_automatic_fast_hls_is_limited_to_native_s1_camera_pairs(self):
+        """Preserve explicit opt-outs and require the inventoried S1 parent."""
+        for model, device_type, station, native, preference, expected in (
+            ("T8172", 89, "T9000", True, None, 1.9),
+            ("T8162", 26, "T9000", True, None, 1.9),
+            ("T8172", 89, "T9000", True, False, 5.9),
+            ("T8172", 89, "T9000", False, None, 5.9),
+            ("T8172", 89, "T8030", True, None, 5.9),
+            ("T8172", 89, None, True, None, 5.9),
+            ("T8172", 26, "T9000", True, None, 5.9),
+            ("T8417", 105, "T9000", True, None, 5.9),
+            ("T8417", 105, "T9000", True, True, 1.9),
+        ):
+            with self.subTest(model=model, device_type=device_type, station=station,
+                              native=native, preference=preference):
+                global_settings, own_settings = self._settings(), self._settings()
+                self.camera.hass = SimpleNamespace(data={"stream": {"settings": global_settings}})
+                self.camera.camera = {"model": model, "deviceType": device_type, "stationSerial": "station"}
+                self.camera.coordinator.stations = {"station": {"model": station}} if station else {}
+                self.camera._native_video = native
+                self.camera._fast_native_hls = preference
+                self.camera._hls_idle_stream = None
+                self.camera.stream = None
+                self.stream.add_provider = self.original
+                self.stream.outputs.return_value = {}
+                self.original.return_value.stream_settings = own_settings
+                await self.camera.async_create_stream()
+                self.stream.add_provider("hls")
+                self.assertEqual(own_settings.min_segment_duration, expected)
+                self.assertEqual(global_settings.min_segment_duration, 5.9)
+
     async def test_c31_ordinary_hls_starts_without_the_default_six_second_segments(self):
         """The C31's HLS fallback must stay responsive with either video preference."""
         for native in (False, True):
