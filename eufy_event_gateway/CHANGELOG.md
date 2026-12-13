@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.295
+
+- Deliver T8213 radar motion alerts through HomeBase 3 and keep fresh snapshots separate.
+- Start native HLS sooner for S4 and S3 Pro cameras paired with HomeBase S1.
+- Show clearer reasons when a standalone doorbell call cannot connect.
+- Refresh standalone T8224 battery readings from matching partial inventory updates.
+
 ## 0.1.294
 
 - Add fullscreen viewing to the Eufy live view card while retaining the existing player and camera controls. Support native fullscreen and an in-place fallback, with cancellation, clipping recovery and cleanup when leaving the dashboard. Companion app playback and pan/tilt tested by contributor Erin (@easilo) on Indoor Cam E30 T8417.
