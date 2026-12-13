@@ -78,7 +78,17 @@ capabilities:
     live_view:
       connections:
         direct:
-          status: declared
+          status: tested
+          tested_on: 2026-12-13
+          tested_by: easilo
+          notes: Exact standalone T8417/type 105 on direct Wi-Fi. Native H.265 video played in Home Assistant.
+    live_audio:
+      connections:
+        direct:
+          status: tested
+          tested_on: 2026-12-13
+          tested_by: easilo
+          notes: Exact standalone T8417/type 105 on channel 0. Home Assistant played receive-only AAC alongside native H.265 with Live audio enabled and the player unmuted. First audio arrived 9 ms after video. HomeBase routes and T8417121 are excluded.
     snapshot:
       connections:
         direct:

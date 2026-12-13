@@ -183,8 +183,9 @@ export function acceptsAttachedCameraMedia(command: number, frameChannel: number
 
 /**
  * Limit clear AAC to admitted models, their requested channel and media lifecycle.
- * Attached E30 routes may use assigned channels. Direct routes use zero, and
+ * Attached SoloCam E30 (T8171) routes may use assigned channels. Direct routes use zero, and
  * S220 additionally requires its exact reported device type.
+ * Indoor Cam E30 requires a direct channel-zero route with both camera and station reporting T8417/type 105.
  * T8210 requires type 7 and its HomeBase 3 parent, or the receive-only HB2 trial.
  * The HB2 trial also admits exact T8140-Z/type 14 through T8010/type 0.
  * T8113-Z requires type 8 and its observed HomeBase 2 or 3 parent.
@@ -205,7 +206,9 @@ export function acceptsSoloCamAudio(cameraModel: string, homeBaseAttached: boole
       && (purpose === undefined || purpose === "media"))
     || ((cameraModel === "T8113-Z" || cameraModel === "T8113") && cameraDeviceType === 8 && homeBaseAttached
       && (cameraModel !== "T8113" || stationModel === "T8010" && stationDeviceType === 0 && requestedChannel <= 31)
-      && (stationModel === "T8010" || stationModel === "T8030")))
+      && (stationModel === "T8010" || stationModel === "T8030"))
+    || (cameraModel === "T8417" && cameraDeviceType === 105 && !homeBaseAttached
+      && stationModel === "T8417" && stationDeviceType === 105))
     && Number.isSafeInteger(requestedChannel) && requestedChannel >= 0
     && frameChannel === requestedChannel && (homeBaseAttached || requestedChannel === 0) && purpose !== "control" && purpose !== "passive";
 }
