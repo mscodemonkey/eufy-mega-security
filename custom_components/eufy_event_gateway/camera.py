@@ -152,7 +152,7 @@ async def async_setup_entry(
                 (EufyGatewayLiveTalkbackCamera if _live_talkback_camera(coordinator.cameras[serial]) else EufyGatewayCamera)(
                     coordinator, serial,
                     short_hls_idle=entry.options.get(CONF_SHORT_HLS_IDLE) is True,
-                    fast_native_hls=entry.options.get(CONF_FAST_NATIVE_HLS) is True,
+                    fast_native_hls=entry.options.get(CONF_FAST_NATIVE_HLS),
                     planned_hls_handover=entry.options.get(CONF_PLANNED_HLS_HANDOVER) is True,
                     h264_compatibility=entry.options.get(CONF_H264_COMPATIBILITY) is True,
                 )
@@ -328,7 +328,7 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
 
     def __init__(
         self, coordinator: EufyGatewayCoordinator, serial: str,
-        *, short_hls_idle: bool = False, h264_compatibility: bool = False, fast_native_hls: bool = False,
+        *, short_hls_idle: bool = False, h264_compatibility: bool = False, fast_native_hls: bool | None = None,
         planned_hls_handover: bool = False,
     ) -> None:
         """Bind playback options for this entity until the next entry reload."""
@@ -486,7 +486,13 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
         c31_hls = (self.camera.get("model") == "T817L"
                    and self.camera.get("deviceType") == 10031
                    and self.camera.get("stationSerial") in (None, "", self.serial))
-        fast_hls = (c31_hls or self._fast_native_hls and self._native_video) and stream is not cached
+        fast_native = self._fast_native_hls is True
+        if self._fast_native_hls is None and self._native_video:
+            station = self.coordinator.stations.get(self.camera.get("stationSerial"), {})
+            fast_native = (station.get("model") == "T9000"
+                           and (self.camera.get("model"), self.camera.get("deviceType"))
+                           in (("T8172", 89), ("T8162", 26)))
+        fast_hls = (c31_hls or fast_native and self._native_video) and stream is not cached
         add_provider = stream.add_provider
 
         def add_output(fmt: str, timeout: int | None = None) -> StreamOutput:
