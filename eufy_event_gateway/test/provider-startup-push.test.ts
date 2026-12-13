@@ -578,11 +578,13 @@ function discoveryFixture(context: TestContext) {
 test("shared SoloCam E50 publishes inventory and only station-attributed person alerts", async context => {
   const f = discoveryFixture(context);
   let level = 54;
+  let motionRows: { param_type: number; param_value: string }[] = [{ param_type: 6040, param_value: "1" }];
   const camera = { device_sn: "e50", device_model: "T8180", device_type: 315, parent_sn: "peer",
     category: "eufy_security", channel: 5, admin_user_id: "fixture-owner" };
   context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [
     { device_sn: "peer", device_model: "T8030", device_type: 18, category: "eufy_security" },
-    { ...camera, params: [{ param_type: 1101, param_value: String(level) }] },
+    { ...camera, params: [{ param_type: 1101, param_value: String(level) },
+      { param_type: 1011, param_value: "0" }, ...motionRows] },
     { ...camera, device_sn: "wrong-model", device_model: "T8181" },
     { ...camera, device_sn: "wrong-type", device_type: 48 },
   ] }));
@@ -604,6 +606,8 @@ test("shared SoloCam E50 publishes inventory and only station-attributed person 
     const identity = f.state.getCamera("e50");
     assert.equal(identity.battery?.level, 54);
     assert.equal(identity.streamSupported, false);
+    assert.equal(identity.motionDetectionEnabled, true);
+    assert.equal(identity.motionDetectionControlSupported, false);
     assert.deepEqual(identity.supportedDetections, ["person"]);
     assert.equal(f.state.hasCamera("wrong-model"), false);
     assert.equal(f.state.hasCamera("wrong-type"), false);
@@ -622,9 +626,16 @@ test("shared SoloCam E50 publishes inventory and only station-attributed person 
     assert.deepEqual(delivered, [null]);
     assert.equal(download.mock.callCount(), 0);
     level = 27;
+    motionRows = [{ param_type: 6040, param_value: "0" }];
     pollDiscovery(f);
     await settleDiscovery();
     assert.equal(f.state.getCamera("e50").battery?.level, 27);
+    assert.equal(f.state.getCamera("e50").motionDetectionEnabled, false);
+    motionRows = [{ param_type: 6040, param_value: "1" }, { param_type: 6040, param_value: "0" }];
+    pollDiscovery(f);
+    await settleDiscovery();
+    assert.equal(f.state.getCamera("e50").motionDetectionEnabled, null);
+    assert.equal(f.state.getCamera("e50").motionDetectionControlSupported, false);
   } finally { await f.provider.close(); f.state.close(); }
 });
 

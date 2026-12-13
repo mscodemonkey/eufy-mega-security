@@ -6201,10 +6201,15 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
     const dskPeerSerials = new Set(this.#dskKeys.keys());
     const eventProfiles = new Map<string, ReturnType<typeof resolveCameraEventProfile>>();
+    const e50MotionGroups = new Map<string, number>();
     for (const device of devices) {
       const normalNvr = this.#normalNvrIdentity(device);
       if (normalNvr) events.camera(normalNvr);
-      else if (isE50(device)) events.camera(this.#e50Identity(device));
+      else if (isE50(device)) {
+        events.camera(this.#e50Identity(device));
+        const summary = this.#e50MotionBaselineSummary(device);
+        e50MotionGroups.set(summary, (e50MotionGroups.get(summary) ?? 0) + 1);
+      }
       else if (isSupportedMegaCamera(device)) {
         const eventProfile = resolveCameraEventProfile(device, ppcsStreamRoute(device, this.#devices)?.homeBaseAttached);
         eventProfiles.set(device.serial, eventProfile);
@@ -6217,6 +6222,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         }
       }
       else { const trial = this.#nvrTrialIdentity(device); if (trial) events.camera(trial); }
+    }
+    for (const [summary, count] of e50MotionGroups) {
+      logger.info("e50_motion_baseline", `model=T8180 count=${count} ${summary}`);
     }
     for (const device of devices) {
       const sensor = securitySensorState(device);
@@ -6827,6 +6835,23 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       && isPpcsRouteReady(device, this.#devices, new Set(this.#dskKeys.keys()));
   }
 
+  /** Describe the reported switch field and account binding without logging device identifiers or state. */
+  #e50MotionBaselineSummary(device: MegaInventoryDevice): string {
+    const peer = this.#devices.get(device.parentSerial);
+    const homeBase = peer?.serial !== device.serial && peer !== undefined && isHomeBase3(peer);
+    const rows = homeBase ? [device, peer] : [device];
+    const owner = device.adminUserId;
+    const role = owner && rows.every(row => row.adminUserId === owner) && this.#client.isAuthenticatedUser(owner) ? "owner"
+      : rows.every(row => (row.memberType === 1 || row.memberType === 2) && !!row.memberUserId
+          && this.#client.isAuthenticatedUser(row.memberUserId)) ? "administrator"
+        : rows.some(row => row.memberType === 0 && !!row.memberUserId && this.#client.isAuthenticatedUser(row.memberUserId)) ? "guest"
+          : "unconfirmed";
+    const route = homeBase ? "homebase3" : peer?.serial === device.serial ? "standalone" : "unconfirmed";
+    const baseline = typeof device.reads.motionDetectionEnabled === "boolean" ? "reported"
+      : device.paramTypes.includes(6040) ? "invalid" : "missing";
+    return `route=${route} role=${role} readback=${baseline}`;
+  }
+
   /** Publish cloud inventory and the observed alert without opening camera media or control paths. */
   #e50Identity(device: MegaInventoryDevice): CameraIdentity {
     return {
@@ -6837,6 +6862,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       stationSerial: device.parentSerial,
       firmware: device.firmware,
       battery: batteryState(device),
+      motionDetectionEnabled: device.reads.motionDetectionEnabled ?? null,
+      motionDetectionControlSupported: false,
       supportedDetections: ["person"],
       streamSupported: false,
       startupSnapshotSupported: false,

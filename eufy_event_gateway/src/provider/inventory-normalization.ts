@@ -530,8 +530,15 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
   const e30NativeMotion = soloE30 && (standaloneChannelZero || t8171OutdoorMode === true);
   const attachedMotionAmbiguous = soloE30 && !standaloneChannelZero
     && (t8171OutdoorMode === undefined || settingRows.filter(row => row.param_type === (e30NativeMotion ? 6040 : 1011)).length > 1);
-  const motionSwitch = attachedMotionAmbiguous ? null : floodlight ? (typeof reviewedMotion === "boolean" ? Number(reviewedMotion) : null)
-    : finiteNumber(params.get(e30NativeMotion || c31 || nativeLightMotion ? 6040 : 1011));
+  // The E50's v2 status parser reads native 6040 on both direct and attached inventory.
+  // Duplicates or non-binary values cannot establish a baseline for a future write.
+  const e50Motion = model?.toUpperCase() === "T8180" && deviceType === 315;
+  const e50MotionRows = e50Motion ? settingRows.filter(row => row.param_type === 6040) : [];
+  const e50Value = e50MotionRows.length === 1 ? e50MotionRows[0]!.param_value : undefined;
+  const e50MotionSwitch = e50Value === 0 || e50Value === "0" ? 0 : e50Value === 1 || e50Value === "1" ? 1 : null;
+  const motionSwitch = e50Motion ? e50MotionSwitch
+    : attachedMotionAmbiguous ? null : floodlight ? (typeof reviewedMotion === "boolean" ? Number(reviewedMotion) : null)
+      : finiteNumber(params.get(e30NativeMotion || c31 || nativeLightMotion ? 6040 : 1011));
   const guardMode = finiteNumber(params.get(1224));
   const autoNightVision = finiteNumber(params.get(1013));
   const nightVisionMode = finiteNumber(params.get(1277));
