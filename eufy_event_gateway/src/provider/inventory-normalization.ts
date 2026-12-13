@@ -289,6 +289,31 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
 }
 
 /**
+ * Keep the established standalone T8224 binding while accepting battery readings
+ * from an authenticated inventory row whose supplied identity still agrees.
+ */
+function partialT8224BatteryReads(existing: MegaInventoryDevice, fresh: MegaInventoryDevice): MegaInventoryDevice["reads"] {
+  if (existing.model !== "T8224" || existing.deviceType !== 96 || existing.category !== "eufy_security"
+    || (existing.parentSerial && existing.parentSerial !== existing.serial)
+    || (fresh.parentSerial && fresh.parentSerial !== existing.serial)
+    || (fresh.model !== "Unknown Eufy device" && fresh.model !== existing.model)
+    || (fresh.deviceType !== null && fresh.deviceType !== existing.deviceType)
+    || (fresh.category !== null && fresh.category !== existing.category)
+    || (fresh.channel !== null && fresh.channel !== existing.channel)
+    || (fresh.adminUserId !== null && fresh.adminUserId !== existing.adminUserId)
+    || (fresh.memberUserId !== undefined && fresh.memberUserId !== existing.memberUserId)
+    || (fresh.memberType !== undefined && fresh.memberType !== existing.memberType)) return existing.reads;
+  const { batteryLevel, batteryCharging, batteryHealth, batteryTemperature } = fresh.reads;
+  return {
+    ...existing.reads,
+    ...(batteryLevel !== undefined ? { batteryLevel } : {}),
+    ...(batteryCharging !== undefined ? { batteryCharging } : {}),
+    ...(batteryHealth !== undefined ? { batteryHealth } : {}),
+    ...(batteryTemperature !== undefined ? { batteryTemperature } : {}),
+  };
+}
+
+/**
  * Refresh complete cloud device rows, including renamed cameras and new station bindings.
  * Clearly partial metadata rows retain their prior routing identity. The provider
  * retires sessions and route-local overlays before publishing a changed binding.
@@ -299,7 +324,7 @@ export function mergeInventoryMetadata(existing: MegaInventoryDevice, fresh: Meg
   if (existing.serial !== fresh.serial) throw new Error("Inventory metadata ownership changed");
   const complete = fresh.model !== "Unknown Eufy device" && fresh.deviceType !== null && fresh.category !== null;
   const merged = {
-    ...(complete ? fresh : existing),
+    ...(complete ? fresh : { ...existing, reads: partialT8224BatteryReads(existing, fresh) }),
     firmware: fresh.firmware,
     hardwareVersion: fresh.hardwareVersion ?? null,
     firmwareSubVersion: fresh.firmwareSubVersion ?? null,
