@@ -47,10 +47,10 @@ export interface DoorbellRtcDependencies {
 
 function record(value: unknown, stage: DoorbellRtcStage): Record<string, unknown> {
   if (typeof value === "string") {
-    if (Buffer.byteLength(value) > 65536) throw new DoorbellRtcError(stage);
-    try { value = JSON.parse(value); } catch { throw new DoorbellRtcError(stage); }
+    if (Buffer.byteLength(value) > 65536) throw new DoorbellRtcError(stage, "signalling_message_invalid");
+    try { value = JSON.parse(value); } catch { throw new DoorbellRtcError(stage, "signalling_message_invalid"); }
   }
-  if (!nvrRecord(value)) throw new DoorbellRtcError(stage);
+  if (!nvrRecord(value)) throw new DoorbellRtcError(stage, "signalling_message_invalid");
   return value;
 }
 
@@ -154,11 +154,11 @@ export class DoorbellRtcSession {
         } catch { this.#fail("join"); }
       });
       observeRawSocket(this.#socket, "doorbell_rtc_signal", "ws");
-      this.#socket.on("error", () => this.#fail(this.#stage));
-      this.#socket.on("close", () => { if (!this.#retired) this.#fail(this.#stage); });
+      this.#socket.on("error", () => this.#fail(this.#stage, "signalling_error"));
+      this.#socket.on("close", () => { if (!this.#retired) this.#fail(this.#stage, "signalling_closed"); });
       this.#socket.on("message", raw => {
         if (this.#retired) return;
-        if (++this.#queued > 32) { this.#fail("call"); return; }
+        if (++this.#queued > 32) { this.#fail("call", "signalling_queue_limit"); return; }
         this.#chain = this.#chain.then(async () => { this.#guard(); await this.#message(raw.toString()); })
           .catch(error => this.#fail(error instanceof DoorbellRtcError ? error.stage : this.#stage,
             error instanceof DoorbellRtcError ? error.reason : "unspecified"))
@@ -258,21 +258,27 @@ export class DoorbellRtcSession {
       this.#heartbeat = setInterval(() => {
         try {
           this.#guard();
-          if (Date.now() - this.#lastPingAck >= 30_000) throw new DoorbellRtcError("call");
+          if (Date.now() - this.#lastPingAck >= 30_000) {
+            this.#fail("call", "signalling_heartbeat_timeout");
+            return;
+          }
           this.#send({ code: 200, action: 2, data: JSON.stringify({ source: "WEB" }) }, true);
         } catch { this.#fail("call"); }
       }, 10_000);
       return;
     }
     if (inner.action === 2 && this.#authenticated && inner.code === 200) { this.#lastPingAck = Date.now(); return; }
-    if (!this.#authenticated || inner.action !== 3 || inner.sessionId !== this.options.context.sign
-      || inner.sn !== this.options.station || inner.channelId !== 0
-      || inner.code !== undefined && inner.code !== 200
-      || inner.subSn !== undefined && inner.subSn !== "" && inner.subSn !== this.options.station) {
-      throw new DoorbellRtcError("call");
+    if (!this.#authenticated || inner.action !== 3 || inner.code !== undefined && inner.code !== 200) {
+      throw new DoorbellRtcError("call", "call_unexpected_action");
     }
+    if (inner.sessionId !== this.options.context.sign) throw new DoorbellRtcError("call", "session_mismatch");
+    if (inner.sn !== this.options.station
+      || inner.subSn !== undefined && inner.subSn !== "" && inner.subSn !== this.options.station) {
+      throw new DoorbellRtcError("call", "station_mismatch");
+    }
+    if (inner.channelId !== 0) throw new DoorbellRtcError("call", "channel_mismatch");
+    if (inner.dataType === "hangup") throw new DoorbellRtcError("call", "signalling_hangup");
     const data = record(inner.data, "call");
-    if (inner.dataType === "hangup") throw new DoorbellRtcError("call");
     if (inner.dataType === "call") {
       this.#callProgress = data.status === 100 ? "pending" : data.status === 200 ? "accepted"
         : data.status === 408 || data.status === 486 ? "rejected" : "invalid_response";
@@ -284,7 +290,7 @@ export class DoorbellRtcSession {
         const offer = this.#earlyOffer; this.#earlyOffer = null;
         if (offer) await this.#negotiate(offer);
       }
-      else if (data.status !== 200) throw new DoorbellRtcError("call");
+      else if (data.status !== 200) throw new DoorbellRtcError("call", "call_response_invalid");
       return;
     }
     if (inner.dataType !== "info") return;

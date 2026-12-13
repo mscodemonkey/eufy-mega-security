@@ -51,6 +51,12 @@ promise report it. The existing failure line adds only fixed metadata:
 - `offer_received=true` means a bound offer candidate arrived. It does not
   establish valid SDP, call acceptance, a connected peer or playable video.
 
+The `reason` field also distinguishes a service-reported call timeout, a
+hang-up from the bound call, a closed or failed signalling connection and an
+invalid or mismatched reply. An accepted call can still end before the first
+picture. These categories show where it stopped without guessing whether the
+doorbell was asleep.
+
 These fields remain available after cleanup. They include no received payload,
 account, address, timestamp, token or media. A queued local request is not proof
 that the camera received it. Existing call messages, authentication, service

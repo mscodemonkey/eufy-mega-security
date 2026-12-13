@@ -190,7 +190,8 @@ for (const scenario of ["video", "loss", "early-offer", "invalid-offer", "duplic
             : scenario === "wrong-owner" ? "call" : scenario === "invalid-offer" || scenario === "duplicate-offer" ? "offer"
               : scenario === "abort-early" ? "cancelled" : "deadline")
           && (scenario === "invalid-offer" ? error.reason === "offer_text"
-            : scenario === "duplicate-offer" ? error.reason === "unspecified" : true));
+            : scenario === "duplicate-offer" ? error.reason === "unspecified"
+              : scenario === "wrong-owner" ? error.reason === "station_mismatch" : true));
         assert.equal(chunks.length, 0);
         if (scenario === "wrong-owner") {
           assert.equal(session.callProgress, "waiting"); assert.equal(session.offerReceived, false);
@@ -232,7 +233,19 @@ for (const scenario of ["video", "loss", "early-offer", "invalid-offer", "duplic
 }
 
 
-for (const scenario of ["join", "call", "pending", "offer", "call-rejected"] as const) {
+const startupFailures = [
+  { scenario: "join", stage: "deadline", reason: "startup_join_timeout", progress: "not_sent" },
+  { scenario: "call", stage: "deadline", reason: "startup_call_timeout", progress: "waiting" },
+  { scenario: "pending", stage: "deadline", reason: "startup_call_timeout", progress: "pending" },
+  { scenario: "offer", stage: "deadline", reason: "startup_offer_timeout", progress: "accepted" },
+  { scenario: "call-rejected", stage: "call", reason: "call_timeout", progress: "rejected" },
+  { scenario: "hangup", stage: "call", reason: "signalling_hangup", progress: "accepted" },
+  { scenario: "close", stage: "call", reason: "signalling_closed", progress: "accepted" },
+  { scenario: "malformed", stage: "call", reason: "signalling_message_invalid", progress: "waiting" },
+  { scenario: "unexpected-status", stage: "call", reason: "call_response_invalid", progress: "invalid_response" },
+] as const;
+
+for (const { scenario, stage, reason, progress } of startupFailures) {
   test(`doorbell startup failure distinguishes ${scenario} without private signalling`, { timeout: 5000 }, async () => {
     const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await once(server, "listening");
@@ -241,11 +254,22 @@ for (const scenario of ["join", "call", "pending", "offer", "call-rejected"] as 
       const inner = JSON.parse(JSON.parse(raw.toString()).data);
       const send = (data: Record<string, unknown>): void => { socket.send(JSON.stringify({ data: JSON.stringify(data) })); };
       if (inner.action === 1 && scenario !== "join") send({ action: 1, code: 200 });
-      if (inner.dataType === "call" && ["pending", "offer", "call-rejected"].includes(scenario)) {
+      const reply = (dataType: string, data?: Record<string, unknown>): void => {
         send({ action: 3, code: 200, sessionId: "synthetic-sign", sn: "synthetic-station", channelId: 0,
-          dataType: "call", data: JSON.stringify({ status: scenario === "pending" ? 100 : scenario === "offer" ? 200 : 408,
-            ...(scenario === "pending" ? { turn: { turn_addr: "relay.example.test", turn_port: 3478, turn_user: "synthetic-user", turn_password: "synthetic-secret" } } : {}) }) });
+          dataType, ...(data ? { data: JSON.stringify(data) } : {}) });
+      };
+      if (inner.dataType === "call") {
+        if (scenario === "malformed") socket.send("synthetic-invalid-message");
+        if (scenario === "unexpected-status") reply("call", { status: 555 });
+        if (scenario === "call-rejected") reply("call", { status: 408 });
+        if (scenario === "pending") reply("call", { status: 100, turn: {
+          turn_addr: "relay.example.test", turn_port: 3478,
+          turn_user: "synthetic-user", turn_password: "synthetic-secret",
+        } });
+        if (scenario === "offer" || scenario === "hangup" || scenario === "close") reply("call", { status: 200 });
       }
+      if (inner.dataType === "ack" && scenario === "hangup") reply("hangup");
+      if (inner.dataType === "ack" && scenario === "close") socket.close();
     }));
     const session = new DoorbellRtcSession({ station: "synthetic-station", administrator: "synthetic-owner",
       context: { host: "security-smart-eu.eufylife.com", region: "EU", authToken: "synthetic-token", gtoken: "synthetic-gtoken", sign: "synthetic-sign" },
@@ -258,13 +282,12 @@ for (const scenario of ["join", "call", "pending", "offer", "call-rejected"] as 
     try {
       await assert.rejects(session.start(), error => {
         assert.ok(error instanceof DoorbellRtcError);
-        assert.equal(error.stage, scenario === "call-rejected" ? "call" : "deadline");
-        assert.equal(error.reason, scenario === "call-rejected" ? "call_timeout" : `startup_${scenario === "pending" ? "call" : scenario}_timeout`);
+        assert.equal(error.stage, stage);
+        assert.equal(error.reason, reason);
         assert.equal(error.message.includes("synthetic"), false);
         return true;
       });
-      assert.equal(session.callProgress, scenario === "join" ? "not_sent" : scenario === "call" ? "waiting"
-        : scenario === "pending" ? "pending" : scenario === "offer" ? "accepted" : "rejected");
+      assert.equal(session.callProgress, progress);
       await session.close();
       assert.doesNotMatch(session.callProgress, /synthetic|token|secret/);
       assert.equal(session.offerReceived, false);
