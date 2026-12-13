@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.297
+
+- Add opt-in, receive-only live audio for standalone Indoor Cam E30 T8417/type 105 on direct Wi-Fi, contributed and hardware-tested by @easilo. HomeBase routes and T8417121 remain excluded.
+
 ## 0.1.296
 
 - Add a read-only SoloCam E50 motion setting check so shared accounts can report whether they receive the camera's current setting.
