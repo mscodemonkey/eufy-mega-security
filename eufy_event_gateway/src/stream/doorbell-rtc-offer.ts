@@ -14,6 +14,9 @@ export type DoorbellRtcStage = "admission" | "sign" | "join" | "call" | "busy" |
 export type DoorbellRtcReason = "unspecified" | "region_or_authorization_rejected" | "offer_text" | "media_sections" | "media_kinds"
   | "media_shape" | "mid" | "video_count" | "video_shape" | "transport_field"
   | "startup_join_timeout" | "startup_call_timeout" | "startup_offer_timeout" | "startup_peer_timeout" | "startup_video_timeout" | "call_timeout"
+  | "signalling_closed" | "signalling_error" | "signalling_hangup" | "signalling_queue_limit"
+  | "signalling_message_invalid" | "signalling_heartbeat_timeout" | "call_unexpected_action"
+  | "session_mismatch" | "station_mismatch" | "channel_mismatch" | "call_response_invalid"
   | "payloads" | "codec" | "fmtp" | "candidate_limit" | "candidate" | "connection";
 
 /**
