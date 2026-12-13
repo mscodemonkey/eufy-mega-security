@@ -203,14 +203,17 @@ The integration also defines three Home Assistant actions for on-demand streamin
 
 Live viewing uses the gateway-owned Eufy Mega/PPCS transport. The gateway does not use the separate SmartLife/Thing login or an expiring Web Portal Access PIN. The transport has produced real stream and snapshot bytes from both a wired T8210 and USB-C-powered T817L, and v0.1.14 exposes it through the Home Assistant camera entities.
 
-Home Assistant should have direct network reachability to the HomeBase. On one
-tested isolated-VLAN setup, allowing Home Assistant to reach the HomeBase was
-enough for attached-camera video, but HomeBase state and storage remained
-unavailable until the HomeBase could also reach Home Assistant. Two
-host-specific firewall rules, one in each direction between Home Assistant and
-the HomeBase, were enough. The test allowed all protocols between those two
-hosts, so a narrower port list is not confirmed yet. You should not need to open
-the whole VLAN.
+Home Assistant and the HomeBase need local network reachability in both
+directions. If camera events or live view work but HomeBase state and storage
+stay unavailable, check the firewall on the Home Assistant host as well as
+any router or VLAN firewall between the two devices. This can happen even on
+the same subnet. A `station_refresh_unavailable` log with `data_datagrams=0`
+is consistent with a blocked reply, but can have other causes.
+
+On one routed setup, rules limited to the two hosts restored state and
+storage. On a flat network, a rule allowing the HomeBase to reach the Home
+Assistant host resolved the same symptom. These reports establish the
+host-to-host boundary. The exact required port list remains unconfirmed.
 
 The actions work in Home Assistant automations and through Node-RED's Home Assistant Action node. An importable example is included in [`examples/node-red-gate-and-motion.json`](examples/node-red-gate-and-motion.json).
 

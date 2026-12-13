@@ -44,6 +44,11 @@ This directs the existing local lookup to that address for the matching HomeBase
 and pass the existing route and authentication checks. Your networks must permit
 the normal Eufy UDP traffic in both directions. It does not add cloud-only controls
 or bypass VLAN isolation. Cross-VLAN hardware operation still needs confirmation.
+A firewall on the Home Assistant host can also block HomeBase replies when
+both devices are on the same subnet. If camera events work but station state
+or storage is unavailable, check the host firewall before changing the
+HomeBase address.
+
 Remove the row to return to the automatically reported address. Don't post your
 serial, address or full configuration in a public issue.
 

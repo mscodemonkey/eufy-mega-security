@@ -7816,6 +7816,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const e50PersonAccepted = e50 && isE50PersonPush(event)
       && event.stationSerial === (device.parentSerial || device.serial)
       && stationIdentity?.category === "eufy_security";
+    const radarMotion = isT8213HomeBase3RadarMotion(event, device, stationIdentity);
     const personName = e50 ? null : personNameFromPush(event);
     events.pushDiagnostic({
       receivedAt: new Date().toISOString(),
@@ -7840,6 +7841,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         stationIdentity !== undefined && !stationIdentity.parentSerial,
         station !== undefined,
         e50PersonAccepted,
+        radarMotion,
       ) + ` visit_ref=${this.#visitLogReference(event)}`,
     );
     if (this.#locks?.acceptPushHint(event)) return;
@@ -7946,7 +7948,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       }
       return;
     }
-    const detection = cameraDetectionKind(event.eventType);
+    const detection = radarMotion ? "motion" : cameraDetectionKind(event.eventType);
     if (!detection) return;
     if (detection === "motion") {
 
@@ -9114,11 +9116,31 @@ export function ppcsStreamLogSummary(
 }
 
 /**
+ * Preserve the generic motion meaning of the reported T8213 radar alert.
+ *
+ * Android names this event radar detection. The observed HomeBase 3 alert
+ * carries no person classification or image. Match the delivered envelope and
+ * current inventory binding before projecting the press-independent motion bit.
+ */
+function isT8213HomeBase3RadarMotion(
+  event: MegaPushEvent,
+  device: MegaInventoryDevice | undefined,
+  station: MegaInventoryDevice | undefined,
+): boolean {
+  return event.eventType === 3308 && event.messageType === null && event.notificationStyle === 1
+    && event.pictureUrl === null && event.detectionEvidence.length === 0 && event.personName === null
+    && device?.model === "T8213" && device.deviceType === 91 && device.category === "eufy_security"
+    && station?.model === "T8030" && station.deviceType === 18 && station.category === "eufy_security"
+    && device.parentSerial === station.serial && event.stationSerial === station.serial;
+}
+
+/**
  * Summarize push routing for copyable logs without private device or event fields.
  *
  * @param stationPresent Whether the station serial matched any Mega inventory row.
  * @param stationManaged Whether the station has a supported local control entity.
  * @param e50PersonAccepted Whether the exact E50 alert matched its current station.
+ * @param radarMotion Whether the T8213 alert matched its inventoried HomeBase 3 route.
  */
 export function safePushLogSummary(
   event: Pick<MegaPushEvent, "eventType" | "messageType" | "notificationStyle" | "pictureUrl" | "alarmType">
@@ -9127,6 +9149,7 @@ export function safePushLogSummary(
   stationPresent: boolean,
   stationManaged: boolean,
   e50PersonAccepted = false,
+  radarMotion = false,
 ): string {
   const deviceKnown = device !== null;
   const e50 = device !== null && isE50(device);
@@ -9156,6 +9179,7 @@ export function safePushLogSummary(
   }
   else if (device && isE21(device)) handling = careMonitorPushKind(device, event.messageType, event.eventType) ?? "unhandled";
   else if (e50) handling = e50PersonAccepted ? "person" : "unhandled";
+  else if (cameraAccepted && radarMotion) handling = "motion";
   else if (cameraAccepted && isCameraDetection(event.eventType)) {
     handling = cameraDetectionKind(event.eventType) ?? "unhandled";
   }
