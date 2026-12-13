@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.294
+
+- Add fullscreen viewing to the Eufy live view card while retaining the existing player and camera controls. Support native fullscreen and an in-place fallback, with cancellation, clipping recovery and cleanup when leaving the dashboard. Companion app playback and pan/tilt tested by contributor Erin (@easilo) on Indoor Cam E30 T8417.
+
 ## 0.1.293
 
 - Add opt-in camera enable and privacy control for exact standalone Indoor Cam E30 T8417/type 105 on direct Wi-Fi, with fresh state confirmation and protection of active streams. Contributor-tested on firmware 1.2.2.2 with a shared administrator account. HomeBase-attached cameras and T8417121 remain excluded.
