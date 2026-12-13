@@ -85,6 +85,10 @@ const STRINGS = {
     settings: "Camera settings",
     hide_controls: "Hide controls",
     show_controls: "Show controls",
+    fullscreen: "Fullscreen",
+    enter_fullscreen: "Enter fullscreen",
+    exit_fullscreen: "Exit fullscreen",
+    fullscreen_unavailable: "Fullscreen is unavailable in this dashboard layout.",
     more: "More controls",
     pan_tilt: "Pan and tilt",
     pan_tilt_short: "Pan/tilt",
@@ -401,10 +405,28 @@ export class LiveController {
 }
 
 const BaseElement = globalThis.HTMLElement ?? class {};
+// Only one pending request or fallback overlay handles Escape per dashboard.
+const fullscreenOwners = new WeakMap();
 
 const STYLE = `
   :host { display: block; }
   ha-card { overflow: hidden; background: #000; }
+  /* Keep the same picture card in the same shadow tree in both modes. */
+  ha-card.fullscreen { position: fixed; inset: 0; width: 100vw; height: 100vh; width: 100dvw; height: 100dvh;
+    max-width: none; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0; box-shadow: none;
+    z-index: 9999; background: #000; overscroll-behavior: contain; touch-action: manipulation; }
+  ha-card.fullscreen::backdrop { background: #000; }
+  ha-card.fullscreen .stage { width: 100%; height: 100%; max-width: none; margin: 0;
+    display: grid; place-items: center; grid-template: 100% / 100%; --video-max-height: none; }
+  ha-card.fullscreen .video { width: min(100%, calc(100vh * var(--eufy-ratio, 16 / 9)));
+    width: min(100%, calc(100dvh * var(--eufy-ratio, 16 / 9))); aspect-ratio: var(--eufy-ratio, 16 / 9); }
+  ha-card.fullscreen .overlay { inset: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+    env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+  ha-card.fullscreen .pad { min-width: 108px; min-height: 108px; }
+  ha-card.fullscreen .lens.beside-pad { left: max(124px, min(22%, 156px)); right: 8px; flex-wrap: wrap; }
+  ha-card.fullscreen .icon-btn { width: 44px; height: 44px; }
+  ha-card.fullscreen .status { top: 60px; }
+  ha-card.fullscreen .chips button { height: 36px; min-width: 36px; }
   .stage { position: relative; container-type: inline-size; background: #000; color: #fff;
     --ha-card-border-radius: 0; --ha-card-border-width: 0; --ha-card-box-shadow: none; --ha-card-background: #000; }
   .video { display: block; }
@@ -559,6 +581,17 @@ export class EufyLiveCard extends BaseElement {
     this._live = true;
     this._videoToken = 0;
     this._statusTimer = null;
+    this._fullscreen = null;
+    this._fullscreenRequest = null;
+    this._onFullscreenChange = () => {
+      if (this.shadowRoot.fullscreenElement !== this._card) this._setFullscreen(null);
+    };
+    this._onKeyDown = (event) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        this._setFullscreen(null);
+      }
+    };
     this._controller = new LiveController({
       callService: (domain, service, data) => this._hass.callService(domain, service, data, undefined, false),
       cameraState: () => this._hass?.states?.[this._camera]?.state,
@@ -614,6 +647,8 @@ export class EufyLiveCard extends BaseElement {
   }
 
   disconnectedCallback() {
+    if (this._fullscreen === "native") this._exitNativeFullscreen();
+    this._setFullscreen(null);
     this._controller.reset();
     this._stopVideo();
     clearTimeout(this._statusTimer);
@@ -623,12 +658,149 @@ export class EufyLiveCard extends BaseElement {
 
   _build() {
     const root = this.attachShadow({ mode: "open" });
-    root.innerHTML = `<style>${STYLE}</style><ha-card><div class="stage"><div class="video"></div><div class="overlay"></div></div></ha-card>`;
+    root.innerHTML = `<style>${STYLE}</style><div class="frame"><ha-card><div class="stage"><div class="video"></div><div class="overlay"></div></div></ha-card></div>`;
+    this._frame = root.querySelector(".frame");
+    this._card = root.querySelector("ha-card");
     this._stage = root.querySelector(".stage");
     this._videoHost = root.querySelector(".video");
     this._overlay = root.querySelector(".overlay");
     this._overlay.addEventListener("click", (event) => this._onClick(event));
     this._overlay.addEventListener("change", (event) => this._onChange(event));
+  }
+
+  _setFullscreen(mode) {
+    const doc = this.ownerDocument;
+    this._fullscreenRequest = null;
+    if (mode !== "fallback" && fullscreenOwners.get(doc) === this) {
+      fullscreenOwners.delete(doc);
+      doc.removeEventListener("keydown", this._onKeyDown);
+    }
+    if (!mode && this._frame) this._frame.style.minHeight = "";
+    if (mode === this._fullscreen) return;
+    if (this._fullscreen === "native") doc.removeEventListener("fullscreenchange", this._onFullscreenChange);
+    if (this._fullscreen === "fallback") {
+      this._stopWatchingOverlay?.();
+      this._stopWatchingOverlay = null;
+      this._card.removeAttribute("popover");
+    }
+
+    this._fullscreen = mode;
+    this._card.classList.toggle("fullscreen", !!mode);
+    if (mode === "native") doc.addEventListener("fullscreenchange", this._onFullscreenChange);
+    if (mode === "fallback") {
+      // The top layer escapes dashboard clipping without moving the player.
+      if (this._card.showPopover) {
+        this._card.setAttribute("popover", "manual");
+        try {
+          this._card.showPopover();
+        } catch {
+          this._card.removeAttribute("popover");
+        }
+      }
+      if (!this._card.hasAttribute("popover") && !this._watchFixedOverlay()) return;
+    }
+    if (!this.isConnected) return;
+    const restoreFocus = this.shadowRoot.activeElement?.dataset?.action === "fullscreen";
+    this._overlay.innerHTML = this._overlayHtml();
+    if (restoreFocus) this._overlay.querySelector('[data-action="fullscreen"]')?.focus({ preventScroll: true });
+  }
+
+  _overlayFits() {
+    // A transformed ancestor can clip a fixed card even when its own bounding
+    // box is viewport-sized. Hit testing also checks the ancestor clips.
+    const { clientWidth: width, clientHeight: height } = this.ownerDocument.documentElement;
+    const points = [[4, 4], [width - 4, 4], [4, height - 4], [width - 4, height - 4]];
+    return points.every(([x, y]) => this._card.contains(this.shadowRoot.elementFromPoint?.(x, y)));
+  }
+
+  _watchFixedOverlay() {
+    if (!this._overlayFits()) {
+      this._cancelClippedOverlay();
+      return false;
+    }
+
+    // Catch rotation and dashboard style changes before paint. Waiting for
+    // intersection events alone can let the browser pause a hidden video.
+    const view = this.ownerDocument.defaultView;
+    const check = () => {
+      if (this._stopWatchingOverlay === stop && !this._overlayFits()) this._cancelClippedOverlay();
+    };
+    const layout = view.MutationObserver && new view.MutationObserver(check);
+    const clips = view.IntersectionObserver && new view.IntersectionObserver((entries) => {
+      if (this._stopWatchingOverlay === stop && entries[entries.length - 1].intersectionRatio < 0.99) {
+        this._cancelClippedOverlay();
+      }
+    }, { threshold: 0.99 });
+    const stop = () => {
+      view.removeEventListener("resize", check);
+      layout?.disconnect();
+      clips?.disconnect();
+    };
+    this._stopWatchingOverlay = stop;
+    view.addEventListener("resize", check);
+    clips?.observe(this._card);
+    // Observe only the card's ancestors, including hosts of HA shadow roots.
+    if (layout) {
+      for (let node = this; node; node = node.parentElement || node.getRootNode().host) {
+        layout.observe(node, { attributeFilter: ["class", "style"] });
+      }
+    }
+    return true;
+  }
+
+  _cancelClippedOverlay() {
+    if (!this._controller.busy && !this._controller.status) {
+      this._controller.status = { tone: "error", text: this._controller.text.fullscreen_unavailable };
+      this._scheduleStatusClear();
+    }
+    this._setFullscreen(null);
+  }
+
+  async _exitNativeFullscreen() {
+    // Only the shadow root identifies the actual element behind HA's shadow hosts.
+    if (this.shadowRoot.fullscreenElement === this._card) {
+      try {
+        await this.ownerDocument.exitFullscreen();
+      } catch {
+        // An OS exit may already be in progress. Keep the button in sync below.
+      }
+    }
+    if (this._fullscreen === "native") this._onFullscreenChange();
+  }
+
+  async _toggleFullscreen() {
+    if (!this.isConnected || this._fullscreenRequest) return;
+    if (this._fullscreen === "native") return this._exitNativeFullscreen();
+    if (this._fullscreen === "fallback") return this._setFullscreen(null);
+
+    const doc = this.ownerDocument;
+    fullscreenOwners.get(doc)?._setFullscreen(null);
+    fullscreenOwners.set(doc, this);
+    doc.addEventListener("keydown", this._onKeyDown);
+
+    // Reserve the card's space before even a pending native request can take
+    // it out of flow and change the dashboard's scroll position.
+    this._frame.style.minHeight = `${this._card.offsetHeight}px`;
+    if (this._card.requestFullscreen && doc.exitFullscreen && doc.fullscreenEnabled !== false
+        && "fullscreenElement" in this.shadowRoot) {
+      const request = {};
+      this._fullscreenRequest = request;
+      let denied = false;
+      try {
+        await this._card.requestFullscreen();
+      } catch (error) {
+        // A cancelled request must stay inline. Embedded browsers can also
+        // expose the API but refuse it, in which case the fallback is useful.
+        denied = error?.name !== "AbortError";
+      }
+      if (this._fullscreenRequest !== request) {
+        if (!this._fullscreenRequest && !this._fullscreen) await this._exitNativeFullscreen();
+        return;
+      }
+      if (this.shadowRoot.fullscreenElement === this._card) return this._setFullscreen("native");
+      if (!denied) return this._setFullscreen(null);
+    }
+    this._setFullscreen("fallback");
   }
 
   _cameras() {
@@ -780,9 +952,12 @@ export class EufyLiveCard extends BaseElement {
       ? `<span class="chev">${icon("mdi:chevron-down")}</span><select data-action="camera" aria-label="${escapeHtml(t.camera)}">${cameras
         .map((id) => `<option value="${escapeHtml(id)}"${id === this._camera ? " selected" : ""}>${escapeHtml(friendlyName(hass, id))}</option>`).join("")}</select>`
       : "";
+    const fullscreenLabel = this._fullscreen ? t.exit_fullscreen : t.enter_fullscreen;
     parts.push(`<div class="top"><div class="title"><span class="name">${escapeHtml(cameraName)}</span>${picker}</div><div class="actions glass">${
       c.siren ? `<button class="icon-btn" data-action="siren" title="${escapeHtml(t.siren)}" aria-label="${escapeHtml(t.siren)}"${busy ? " disabled" : ""}>${icon("mdi:alarm-light-outline")}</button>` : ""
-    }<button class="icon-btn" data-action="toggle-controls" title="${escapeHtml(t.hide_controls)}" aria-label="${escapeHtml(t.hide_controls)}">${icon("mdi:eye-off-outline")}</button><button class="icon-btn" data-action="settings" title="${escapeHtml(t.settings)}" aria-label="${escapeHtml(t.settings)}">${icon("mdi:cog-outline")}</button></div></div>`);
+    }<button class="icon-btn" data-action="toggle-controls" title="${escapeHtml(t.hide_controls)}" aria-label="${escapeHtml(t.hide_controls)}">${icon("mdi:eye-off-outline")}</button>
+      <button class="icon-btn" data-action="fullscreen" title="${escapeHtml(fullscreenLabel)}" aria-label="${escapeHtml(t.fullscreen)}" aria-pressed="${!!this._fullscreen}">${icon(this._fullscreen ? "mdi:fullscreen-exit" : "mdi:fullscreen")}</button>
+      <button class="icon-btn" data-action="settings" title="${escapeHtml(t.settings)}" aria-label="${escapeHtml(t.settings)}">${icon("mdi:cog-outline")}</button></div></div>`);
 
     if (!this._live) {
       parts.push(`<button class="play glass" data-action="play" aria-label="${escapeHtml(t.play)}">${icon("mdi:play")}</button>`);
@@ -925,7 +1100,7 @@ export class EufyLiveCard extends BaseElement {
     if (event.target?.dataset?.action === "camera") this._selectCamera(event.target.value);
   }
 
-  _onClick(event) {
+  async _onClick(event) {
     const target = event.target.closest?.("button[data-action]");
     if (!target || target.disabled) return;
     const { action, entity, option, level, menu } = target.dataset;
@@ -933,6 +1108,11 @@ export class EufyLiveCard extends BaseElement {
     switch (action) {
       case "settings":
         this._menu = null;
+        // Home Assistant opens its dialog outside the fullscreen card.
+        if (this._fullscreen) {
+          await this._toggleFullscreen();
+          if (!this.isConnected) return;
+        }
         this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: this._camera }, bubbles: true, composed: true }));
         break;
       case "play":
@@ -947,6 +1127,8 @@ export class EufyLiveCard extends BaseElement {
           this._controlsHidden = !this._controlsHidden;
         }
         break;
+      case "fullscreen":
+        return this._toggleFullscreen();
       case "pad":
         this._padOpen = !this._padOpen;
         break;

@@ -35,12 +35,25 @@ The card shows only the controls a camera already has as entities. If a control 
 | Light on, Light off | **More** menu | The light buttons |
 | Siren | Top right, after a confirmation | The camera siren |
 | Settings | Top right | Opens the camera's normal Home Assistant dialog |
+| Fullscreen | Top right, beside the eye button | Enters or exits fullscreen |
 
 Tap an empty part of the picture, or the eye button at the top right, to hide the controls and see the whole picture. Tap the picture again to bring them back. Results of a request stay visible while the controls are hidden.
 
 The T8416 and T8E00 each have two lenses, a wide one and a 3x telephoto. Step 2 selects the telephoto, and on hardware step 3 after step 2 changed nothing, so the card shows 1x and 3x for these models rather than the three zoom buttons.
 
 Pan, tilt and zoom stay unavailable until the camera reports live video, because the gateway accepts them only while a viewer is attached. One request runs at a time, and the next waits at least one second.
+
+## Fullscreen
+
+Tap **Enter fullscreen** beside the eye button. Tap **Exit fullscreen** to return to the dashboard, or press Escape. If the controls are hidden, tap the picture to bring them back.
+
+Escape also cancels a pending fullscreen request. If you expand another card on the same dashboard, the previous fallback overlay closes first. Screen readers announce the **Fullscreen** button as pressed while the card is expanded.
+
+Pan, tilt, zoom and the camera picker work as usual. **Camera settings** exits fullscreen to show Home Assistant's dialog. Entering or leaving fullscreen keeps the same player and won't start playback when `autoplay: false` is set. Existing cards need no YAML changes or extra dashboard resources after updating.
+
+The picture fits the screen in portrait and landscape, including both panes of a stacked view. You can also use the browser's native fullscreen exit when available.
+
+If the browser or Companion App doesn't allow native fullscreen, the card expands in place and keeps its spot on the dashboard. App or browser bars may remain visible. If the dashboard clips the expanded view, the card automatically returns to its original size so you can still see the picture and reach the controls.
 
 ## What the results mean
 
