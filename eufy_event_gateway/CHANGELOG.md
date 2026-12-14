@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.298
+
+- Add a no-sound settings check for the standalone Wall Light Cam S100. It requires an owner session, an acknowledged query and a usable parameter reply. The siren trial stays separate and hardware confirmation remains pending.
+
 ## 0.1.297
 
 - Add opt-in, receive-only live audio for standalone Indoor Cam E30 T8417/type 105 on direct Wi-Fi, contributed and hardware-tested by @easilo. HomeBase routes and T8417121 remain excluded.
