@@ -208,7 +208,8 @@ export function modelControlTrialCommand(
 ): { readonly command: number; readonly value: string | boolean } {
   if (request.action === "alarmState") throw new Error("Alarm state read cannot dispatch controls");
   if (request.action === "spotlightState") throw new Error("Spotlight state read cannot dispatch controls");
-  if (request.action === "sirenConnection" || request.action === "s100Read") throw new Error("S100 diagnostic cannot dispatch controls");
+  if (request.action === "sirenConnection") throw new Error("S100 connection check cannot dispatch controls");
+  if (request.action === "s100Read") throw new Error("S100 settings check cannot dispatch controls");
   if (request.action === "siren") throw new Error("S100 siren requires its dedicated encrypted trial session");
   if (!accountId || !modelControlTrialActions(route).includes(request.action)) throw new Error("Model control trial route unavailable");
   if (!Number.isSafeInteger(transaction) || transaction < 1_000_000_000_000) throw new Error("Invalid control transaction");
@@ -270,7 +271,8 @@ export async function runModelControlTrial(
   };
   if (request.action === "alarmState") throw new Error("Alarm state read cannot dispatch controls");
   if (request.action === "spotlightState") throw new Error("Spotlight state read cannot dispatch controls");
-  if (request.action === "sirenConnection" || request.action === "s100Read") throw new Error("S100 diagnostic cannot dispatch controls");
+  if (request.action === "sirenConnection") throw new Error("S100 connection check cannot dispatch controls");
+  if (request.action === "s100Read") throw new Error("S100 settings check cannot dispatch controls");
   checkOwnership();
   if (request.action === "siren") throw new Error("S100 siren requires its dedicated pulse runner");
   if (request.action === "ptz" || request.action === "manualLight") {
