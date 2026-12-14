@@ -4646,8 +4646,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const route = device ? ppcsStreamRoute(device, this.#devices) : null;
     if (!device) return { actions: [], unavailableReason: "unsupported_identity" };
     if (!route || !route.peer.p2pDid || !route.peer.p2pConnection) return { actions: [], unavailableReason: "direct_route_unavailable" };
-    if (!device.adminUserId) return { actions: [], unavailableReason: "owner_account_required" };
-    const actions = modelControlTrialActions(this.#modelTrialRoute(device, route));
+    const accountId = device.adminUserId;
+    if (!accountId) return { actions: [], unavailableReason: "owner_account_required" };
+    const actions = modelControlTrialActions(this.#modelTrialRoute(device, route)).filter(action =>
+      action !== "s100Read" || (this.config.apiAuthenticationConfigured
+        && route.peer.adminUserId === accountId && this.#client.isAuthenticatedUser(accountId)));
     if (!actions.length) return { actions: [], unavailableReason: "unsupported_identity" };
     if (device.model === "T8425" && (!this.config.apiAuthenticationConfigured
       || route.peer.adminUserId !== device.adminUserId || !this.#client.isAuthenticatedUser(device.adminUserId))) {
@@ -4764,12 +4767,14 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const checkOwnership = () => {
       const current = this.#devices.get(serial);
       const currentPeer = this.#devices.get(peer.serial);
-      if (this.#recordingClosing || !current || !currentPeer || inventoryBindingChanged(device, current)
+      const ownerLost = request.action === "s100Read" && (!device.adminUserId
+        || !this.#client.isAuthenticatedUser(device.adminUserId));
+      if (ownerLost || this.#recordingClosing || !current || !currentPeer || inventoryBindingChanged(device, current)
         || inventoryBindingChanged(peer, currentPeer) || currentPeer.p2pDid !== peer.p2pDid
         || currentPeer.p2pConnection !== peer.p2pConnection
         || (device.model === "T8110" && device.deviceType === 10035 && (signal?.aborted || !this.#c35LightRouteReady(current)))
         || (device.model === "T814X" && device.deviceType === 10037 && (signal?.aborted || !this.#c37ControlRouteReady(current)))) {
-        if (request.action === "sirenConnection") throw new S100SirenTrialError(["session_prepare"]);
+        if (request.action === "sirenConnection" || request.action === "s100Read") throw new S100SirenTrialError(["session_prepare"]);
         throw new Error("Model control route changed or closed");
       }
     };
@@ -4804,6 +4809,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           !route.homeBaseAttached && device.channel === 0).spotlightEnabled;
         if (typeof value !== "boolean") throw new CameraInfoReadError("setting_missing");
         result = { outcome: "reported", readOnly: true, spotlightEnabled: value };
+      } else if (request.action === "s100Read") {
+        sirenSetupStage = "legacy_read";
+        await owned.readCameraInfo("s100-legacy");
+        checkOwnership();
+        result = { outcome: "prepared", physicalConfirmationRequired: true };
       } else if (request.action === "sirenConnection") {
 
         // HTTP cancellation cannot authorize a stop or sound command. Provider shutdown closes the session.
@@ -4842,12 +4852,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       } else logger.info("model_control_trial_result", `Model control trial: model=${safeLogModel(device.model)} action=${request.action} outcome=${result.outcome} physical_confirmation_required=true`);
       return result;
     } catch (error) {
-      const s100 = request.action === "siren" || request.action === "sirenConnection";
+      const s100 = request.action === "siren" || request.action === "sirenConnection" || request.action === "s100Read";
       const stages = error instanceof S100SirenTrialError ? error.stages : [sirenSetupStage];
-      const readReason = !s100 && ["initial_read", "confirmation_read"].includes(failureStage)
+      const readReason = request.action === "s100Read" && sirenSetupStage === "legacy_read"
+        || (!s100 && ["initial_read", "confirmation_read"].includes(failureStage))
         ? ` ${cameraInfoFailureDiagnostic(error)}` : "";
       logger.warn("model_control_trial_failed", `Model control trial failed: model=${safeLogModel(device.model)} action=${request.action}${s100 ? ` stages=${stages.join(",")}` : ` stage=${failureStage}${readReason}`}`);
-      if (s100) throw new S100SirenTrialError(stages, request.action === "sirenConnection");
+      if (s100) throw new S100SirenTrialError(stages, request.action !== "siren");
       if (request.action === "spotlightState") return { outcome: "unavailable", readOnly: true, reason: cameraInfoFailureReason(error) };
       throw error;
     } finally {

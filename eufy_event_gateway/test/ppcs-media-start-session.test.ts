@@ -1481,3 +1481,40 @@ for (const variant of ["disabled", "wrong-model", "wrong-type", "attached", "con
     } finally { f.session.close(); }
   });
 }
+
+/** Build a synthetic legacy parameter table without carrying any device data. */
+function s100LegacyParameterTable(): Buffer {
+  const text = Buffer.from(JSON.stringify({ params: [{ param_type: 1224, param_value: "1" }] }));
+  const padded = Buffer.alloc(Math.ceil((text.length + 1) / 16) * 16);
+  text.copy(padded);
+  const encryption = createCipheriv("aes-128-ecb", Buffer.from("1234567-12345678"), null);
+  encryption.setAutoPadding(false);
+  return Buffer.concat([encryption.update(padded), encryption.final()]);
+}
+
+for (const order of ["reply-first", "ack-first", "wrong-ack", "clear-reply"] as const) {
+  test(`S100 legacy diagnostic sends only one read and handles ${order}`, async context => {
+    const f = await peer(context, false, "T84A1", "control", "T84A1", undefined, 0, 151,
+      { modelControlTrial: true });
+    try {
+      const table = s100LegacyParameterTable();
+      const reading = f.session.readCameraInfo("s100-legacy");
+      const result = order === "wrong-ack" || order === "clear-reply"
+        ? assert.rejects(reading, order === "wrong-ack" ? /request_unacknowledged/ : /protection_mismatch/)
+        : reading.then(values => assert.deepEqual(values, []));
+      const commands = f.sent.filter(packet => packet.length >= 24 && packet.toString("ascii", 8, 12) === "XZYH");
+      const queries = commands.filter(packet => packet.readUInt16LE(12) === 1103);
+      assert.equal(queries.length, 1);
+      assert.equal(queries[0]![20], 0);
+      assert.ok(commands.every(packet => ![1201, 1202].includes(packet.readUInt16LE(12))));
+      const sequence = queries[0]!.readUInt16BE(6);
+      if (order === "ack-first" || order === "clear-reply") f.ack(sequence);
+      if (order === "clear-reply") f.frame(1103, Buffer.from('{"params":[{"param_type":1224,"param_value":"1"}]}'), 0);
+      else f.frame(1103, table, 0, false, 1);
+      if (order === "reply-first") f.ack(sequence);
+      if (order === "wrong-ack") f.ack((sequence + 1) & 0xffff);
+      if (order === "wrong-ack" || order === "clear-reply") context.mock.timers.tick(40_000);
+      await result;
+    } finally { f.session.close(); }
+  });
+}

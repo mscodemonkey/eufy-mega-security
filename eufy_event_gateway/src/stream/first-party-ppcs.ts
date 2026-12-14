@@ -1637,6 +1637,9 @@ interface AlarmReadOwner {
 
 interface PendingCameraInfo {
   readonly protectedReply?: boolean;
+
+  /** Keep transport acknowledgement separate from the observed parameter reply. */
+  readonly s100Read?: { readonly sequence: number; acknowledged: boolean; observed: boolean };
   protectionObserved?: PpcsReplyProtection;
 
   /** Latest protection failure observed during this exact protected read, never reply bytes. */
@@ -2294,15 +2297,22 @@ export class FirstPartyPpcsSession {
    * Exact standalone C31 sessions use the SDK integer query on station channel
    * 255. Other routes retain their direct camera-channel query. Decoded replies
    * must satisfy the parameter-table schema and belong to this owned session.
-   * The optional C35 state-only profile uses the app-observed protected integer
-   * query, requires an authenticated reply, and never authorizes a control write.
+   * The C35 profile requires authenticated protection. The S100 diagnostic
+   * sends one direct query and checks for a transport acknowledgement and a
+   * legacy-protected parameter table on the same peer. It returns no values,
+   * never negotiates a fallback for a write, and makes no siren claim.
    */
-  async readCameraInfo(profile?: "c35-spotlight-state"): Promise<readonly PpcsCameraInfoParam[]> {
+  async readCameraInfo(profile?: "c35-spotlight-state" | "s100-legacy"): Promise<readonly PpcsCameraInfoParam[]> {
     const c35 = profile === "c35-spotlight-state";
-    if (profile !== undefined && (!c35 || this.#options.cameraModel !== "T8110"
-      || this.#options.cameraDeviceType !== 10035 || this.#options.channel !== 0
-      || this.#options.homeBaseAttached !== false || this.#options.purpose !== "control"
-      || !this.#options.modelControlTrial)) throw new CameraInfoReadError("unavailable");
+    const s100 = profile === "s100-legacy";
+    if (profile !== undefined && (this.#options.channel !== 0 || this.#options.homeBaseAttached !== false
+      || this.#options.purpose !== "control" || !this.#options.modelControlTrial
+      || (c35 ? this.#options.cameraModel !== "T8110" || this.#options.cameraDeviceType !== 10035
+        : !s100 || this.#options.cameraModel !== "T84A1" || this.#options.cameraDeviceType !== 151
+          || !this.#options.accountId || !!this.#pendingControl || !!this.#pendingControlQuery
+          || !!this.#pending2cLightState || !!this.#recordings || !!this.#alarmRead))) {
+      throw new CameraInfoReadError("unavailable");
+    }
     if (this.#options.purpose !== "control" && !this.#allowsViewerPanControl()) {
       return Promise.reject(new Error("Camera-info refresh requires a control session"));
     }
@@ -2330,14 +2340,15 @@ export class FirstPartyPpcsSession {
     const initialFrames = this.stats.cameraInfoFrames;
     return new Promise<readonly PpcsCameraInfoParam[]>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const protectionFailure = this.#pendingCameraInfo?.protectionFailure;
-        const protection = this.#pendingCameraInfo?.protectionObserved;
+        const pending = this.#pendingCameraInfo;
         this.#pendingCameraInfo = null;
-        reject(new CameraInfoReadError(protectionFailure ?? cameraInfoTimeoutReason(
+        reject(new CameraInfoReadError(pending?.s100Read?.observed && !pending.s100Read.acknowledged
+          ? "request_unacknowledged" : pending?.protectionFailure ?? cameraInfoTimeoutReason(
           this.stats.cameraInfoFrames > initialFrames, this.stats.cameraInfoDecoded, this.stats.cameraInfoParseStage,
-        ), protection));
+        ), pending?.protectionObserved));
       }, CONTROL_TIMEOUT_MILLISECONDS);
-      this.#pendingCameraInfo = { resolve, reject, timer, protectedReply: c35 };
+      this.#pendingCameraInfo = { resolve, reject, timer, protectedReply: c35,
+        ...(s100 ? { s100Read: { sequence: this.#seq & 0xffff, acknowledged: false, observed: false } } : {}) };
       try { this.#sendCommand(1103, query); } catch {
         clearTimeout(timer);
         this.#pendingCameraInfo = null;
@@ -3697,6 +3708,11 @@ export class FirstPartyPpcsSession {
           this.#gatewayInfoRequest.acknowledge(sequence);
           this.#pendingControlQuery?.trace?.acknowledge(sequence);
           this.#lockStatus?.trace.acknowledge(sequence);
+          const s100 = this.#pendingCameraInfo?.s100Read;
+          if (s100?.sequence === sequence) {
+            s100.acknowledged = true;
+            this.#finishS100LegacyRead();
+          }
         }
       }
       return false;
@@ -4229,8 +4245,12 @@ export class FirstPartyPpcsSession {
     this.stats.cameraInfoDecoded = false;
     this.stats.cameraInfoJsonOffset = -1;
     let clear = payload;
-    if (this.#pendingCameraInfo?.protectedReply) {
+    if (this.#pendingCameraInfo?.protectedReply || this.#pendingCameraInfo?.s100Read) {
       this.#pendingCameraInfo.protectionObserved = mergeReplyProtection(this.#pendingCameraInfo.protectionObserved, signCode);
+    }
+    if (this.#pendingCameraInfo?.s100Read && signCode !== 1) {
+      this.#pendingCameraInfo.protectionFailure = "protection_mismatch";
+      return;
     }
     if (this.#pendingCameraInfo?.protectedReply && signCode !== 8) {
       this.#pendingCameraInfo.protectionFailure = "protection_mismatch";
@@ -4250,6 +4270,7 @@ export class FirstPartyPpcsSession {
     this.stats.cameraInfoDecoded = signCode === 0 || clear !== payload;
     this.stats.cameraInfoJsonOffset = clear.indexOf(0x7b);
     const text = cameraInfoDocumentText(clear);
+    if (this.#pendingCameraInfo?.s100Read && clear !== payload) clear.fill(0);
     this.stats.cameraInfoParseStage = "invalid_json";
     if (!text.startsWith("{")) return;
     try {
@@ -4269,6 +4290,16 @@ export class FirstPartyPpcsSession {
           }]
           : []
       ));
+      const s100 = this.#pendingCameraInfo?.s100Read;
+      if (s100) {
+        if (params.length === 0) {
+          this.stats.cameraInfoParseStage = "invalid_schema";
+          return;
+        }
+        s100.observed = true;
+        this.#finishS100LegacyRead();
+        return;
+      }
       this.stats.cameraInfoParamTypes = [...new Set(params.map(({ param_type }) => param_type))]
         .sort((left, right) => left - right)
         .slice(0, 256);
@@ -4291,6 +4322,15 @@ export class FirstPartyPpcsSession {
     } catch {
       return;
     }
+  }
+
+  /** Complete the S100 observation after both events arrive, in either order. */
+  #finishS100LegacyRead(): void {
+    const pending = this.#pendingCameraInfo;
+    if (!pending?.s100Read?.acknowledged || !pending.s100Read.observed) return;
+    this.#pendingCameraInfo = null;
+    clearTimeout(pending.timer);
+    pending.resolve([]);
   }
 
   /**
