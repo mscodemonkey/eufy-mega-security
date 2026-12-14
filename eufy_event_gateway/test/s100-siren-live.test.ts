@@ -23,10 +23,12 @@ function clear(payload: Buffer): string {
 }
 
 test("S100 trial admission is exact and never reaches generic or legacy commands", () => {
-  assert.deepEqual(modelControlTrialActions(route), ["motion", "siren", "sirenConnection"]);
+  assert.deepEqual(modelControlTrialActions(route), ["motion", "siren", "sirenConnection", "s100Read"]);
   for (const patch of [{ model: "T84A1X" }, { deviceType: 150 }, { peerModel: "T8423" }, { selfPeer: false },
     { channel: 1 }, { channel: null }, { homeBaseAttached: true }]) {
-    assert.equal(modelControlTrialActions({ ...route, ...patch }).includes("siren"), false);
+    const actions = modelControlTrialActions({ ...route, ...patch });
+    assert.equal(actions.includes("siren"), false);
+    assert.equal(actions.includes("s100Read"), false);
     assert.throws(() => buildS100SirenTrialFrames({ ...route, ...patch }, true, key, 0));
   }
   assert.deepEqual(parseModelControlTrial({ action: "siren", enabled: false }), { action: "siren", enabled: false });
@@ -34,6 +36,7 @@ test("S100 trial admission is exact and never reaches generic or legacy commands
     assert.throws(() => parseModelControlTrial(value), SyntaxError);
   }
   assert.throws(() => modelControlTrialCommand({ action: "siren", enabled: true }, route, "synthetic", 1800000000000), /dedicated/);
+  assert.throws(() => modelControlTrialCommand({ action: "s100Read", enabled: false }, route, "synthetic", 1800000000000), /cannot dispatch controls/);
 });
 
 test("S100 seals start and ordered stops with distinct reserved counters and exact channels", () => {

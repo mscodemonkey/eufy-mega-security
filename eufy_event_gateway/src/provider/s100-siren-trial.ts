@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 /** Closed failure stages safe for HTTP responses and aggregate diagnostics. */
 export type S100SirenFailureStage = "start" | "primary_stop" | "secondary_stop" | "ownership"
   | "session_key" | "session_connect" | "session_prepare"
-  | "session_identity" | "session_gateway" | "session_cipher" | "session_counter"
+  | "session_identity" | "session_gateway" | "session_cipher" | "session_counter" | "legacy_read"
   | "gateway_decrypt" | "cipher_lookup_error" | "cipher_missing_key" | "cipher_unwrap_failed";
 
 /** Carries only fixed stage names, excluding transport errors and private inputs. */

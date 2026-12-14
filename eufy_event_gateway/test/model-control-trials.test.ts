@@ -70,10 +70,11 @@ test("trial admission requires exact model, type, channel and topology", () => {
 
 test("trial requests reject arbitrary commands, unknown fields and implicit values", () => {
   for (const value of [null, [], {}, { action: "motion", enabled: 1 }, { action: "ptz", direction: "stop" },
-    { action: "motion", enabled: true, command: 1011 }, { action: "ptz", direction: { toString: () => "left" } }]) {
+    { action: "motion", enabled: true, command: 1011 }, { action: "s100Read", enabled: true }, { action: "ptz", direction: { toString: () => "left" } }]) {
     assert.throws(() => parseModelControlTrial(value), SyntaxError);
   }
   assert.deepEqual(parseModelControlTrial({ action: "motion", enabled: false }), { action: "motion", enabled: false });
+  assert.deepEqual(parseModelControlTrial({ action: "s100Read", enabled: false }), { action: "s100Read", enabled: false });
 });
 
 test("C35 state reads cannot enter any control command builder or writer", async () => {

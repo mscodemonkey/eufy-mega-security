@@ -38,3 +38,19 @@ The legacy envelope has no authentication check. A wrong but well-formed private
 key can therefore produce a key without triggering an unwrap failure. A
 `prepared` result does not rule that out and does not prove a sound test will work.
 Please use only the connection check and share its existing failure line.
+
+## Check the legacy settings read
+
+On an owned standalone T84A1, select **Check S100 settings read (no sound)**
+instead of repeating the negotiated connection check. It uses the same
+experimental opt-in, authenticated gateway, and exclusive camera selection.
+
+The check sends one settings query. Success requires an acknowledgement of that
+request and a decoded legacy-protected parameter table from the selected peer
+and channel. These observations do not prove that the parameter table was
+caused by the request or that the siren will work. The test returns no setting
+values and sends no siren or setting-change command.
+
+Share the displayed result, or the complete `model_control_trial_failed` line
+if the read fails. The existing negotiated connection and siren trials use
+their original transport.

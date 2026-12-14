@@ -1535,7 +1535,7 @@ export class GatewayServer {
       }
       if (error instanceof S100SirenTrialError) {
         const allowed: readonly S100SirenFailureStage[] = ["start", "primary_stop", "secondary_stop", "ownership", "session_key",
-          "session_connect", "session_prepare", "session_identity", "session_gateway", "session_cipher", "session_counter",
+          "session_connect", "session_prepare", "session_identity", "session_gateway", "session_cipher", "session_counter", "legacy_read",
           "gateway_decrypt", "cipher_lookup_error", "cipher_missing_key", "cipher_unwrap_failed"];
         let stages: readonly S100SirenFailureStage[] = ["session_prepare"], connectionOnly = false;
         try {

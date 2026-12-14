@@ -9,10 +9,10 @@ import { replyProtectionSummary, type PpcsReplyProtection } from "./ppcs-reply-e
 export type CameraInfoFailureReason =
   | "no_reply" | "not_decoded" | "invalid_json" | "invalid_schema"
   | "setting_missing" | "unavailable"
-  | "protection_mismatch" | "authentication_failed";
+  | "protection_mismatch" | "authentication_failed" | "request_unacknowledged";
 
 const reasons = new Set<string>([
-  "no_reply", "not_decoded", "invalid_json", "invalid_schema", "setting_missing", "unavailable", "protection_mismatch", "authentication_failed",
+  "no_reply", "not_decoded", "invalid_json", "invalid_schema", "setting_missing", "unavailable", "protection_mismatch", "authentication_failed", "request_unacknowledged",
 ]);
 
 /**

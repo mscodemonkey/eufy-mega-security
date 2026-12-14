@@ -18,6 +18,7 @@ export type ModelControlTrial =
   | { readonly action: "spotlight"; readonly enabled: boolean }
   | { readonly action: "siren"; readonly enabled: boolean }
   | { readonly action: "sirenConnection"; readonly enabled: false }
+  | { readonly action: "s100Read"; readonly enabled: false }
   | { readonly action: "ptz"; readonly direction: "left" | "right" | "up" | "down" };
 
 /** Fixed, privacy-safe explanations for an unavailable exact-model trial. */
@@ -143,6 +144,7 @@ export function parseModelControlTrial(value: unknown): ModelControlTrial {
   if (row.action === "alarmState" && row.enabled === false) return { action: "alarmState", enabled: false };
   if (row.action === "spotlightState" && row.enabled === false) return { action: "spotlightState", enabled: false };
   if (row.action === "sirenConnection" && row.enabled === false) return { action: "sirenConnection", enabled: false };
+  if (row.action === "s100Read" && row.enabled === false) return { action: "s100Read", enabled: false };
   if ((row.action === "manualLight" || row.action === "motion" || row.action === "aiTracking" || row.action === "spotlight" || row.action === "siren") && typeof row.enabled === "boolean") {
     return { action: row.action, enabled: row.enabled };
   }
@@ -195,7 +197,7 @@ export function modelControlTrialActions(route: ModelControlRoute): readonly Mod
     return route.peerModel === "T8417" ? ["motion", "ptz"] : ["motion"];
   }
   if (route.model === "T84A1" && route.deviceType === 151) {
-    return route.peerModel === "T84A1" ? ["motion", "siren", "sirenConnection"] : ["motion"];
+    return route.peerModel === "T84A1" ? ["motion", "siren", "sirenConnection", "s100Read"] : ["motion"];
   }
   return [];
 }
@@ -207,6 +209,7 @@ export function modelControlTrialCommand(
   if (request.action === "alarmState") throw new Error("Alarm state read cannot dispatch controls");
   if (request.action === "spotlightState") throw new Error("Spotlight state read cannot dispatch controls");
   if (request.action === "sirenConnection") throw new Error("S100 connection check cannot dispatch controls");
+  if (request.action === "s100Read") throw new Error("S100 settings check cannot dispatch controls");
   if (request.action === "siren") throw new Error("S100 siren requires its dedicated encrypted trial session");
   if (!accountId || !modelControlTrialActions(route).includes(request.action)) throw new Error("Model control trial route unavailable");
   if (!Number.isSafeInteger(transaction) || transaction < 1_000_000_000_000) throw new Error("Invalid control transaction");
@@ -269,6 +272,7 @@ export async function runModelControlTrial(
   if (request.action === "alarmState") throw new Error("Alarm state read cannot dispatch controls");
   if (request.action === "spotlightState") throw new Error("Spotlight state read cannot dispatch controls");
   if (request.action === "sirenConnection") throw new Error("S100 connection check cannot dispatch controls");
+  if (request.action === "s100Read") throw new Error("S100 settings check cannot dispatch controls");
   checkOwnership();
   if (request.action === "siren") throw new Error("S100 siren requires its dedicated pulse runner");
   if (request.action === "ptz" || request.action === "manualLight") {

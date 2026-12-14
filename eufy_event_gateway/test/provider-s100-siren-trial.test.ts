@@ -153,3 +153,40 @@ for (const mode of ["prepared", "failure", "shutdown", "drift"]) {
     } finally { resume(); await provider.close(); await rm(directory, { recursive: true, force: true }); }
   });
 }
+
+test("the standalone S100 settings check requires its owner and never prepares the siren", async context => {
+  const directory = await mkdtemp(join(tmpdir(), "eufy-s100-read-"));
+  context.mock.method(globalThis, "fetch", async () => { assert.fail("Network forbidden"); });
+  context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
+  context.mock.method(MegaClient.prototype, "inventory", async () => ({
+    devices: [{ device_sn: "test camera", device_model: "T84A1", device_type: 151,
+      category: "eufy_security", device_channel: 0, p2p_did: "test peer", p2p_conn: "synthetic-route",
+      member: { admin_user_id: "synthetic-owner" } }],
+  }));
+  let owner = false;
+  context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (id: string) => owner && id === "synthetic-owner");
+  context.mock.method(MegaClient.prototype, "dskKeys", async () => ({ "test camera": { key: "synthetic-key", expiresAt: null } }));
+  context.mock.method(MegaPushReceiver.prototype, "start", async () => undefined);
+  context.mock.method(FirstPartyPpcsSession.prototype, "start", async () => undefined);
+  const read = context.mock.method(FirstPartyPpcsSession.prototype, "readCameraInfo", async (profile: Parameters<FirstPartyPpcsSession["readCameraInfo"]>[0]) => {
+    assert.equal(profile, "s100-legacy");
+    return [];
+  });
+  const siren = context.mock.method(FirstPartyPpcsSession.prototype, "prepareS100SirenTrial", async () => {
+    assert.fail("Siren preparation forbidden");
+  });
+  const events = new Proxy({}, { get: () => () => undefined }) as ProviderEvents;
+  const provider = new EufyProvider({ username: "fixture", password: "redacted", country: "AU",
+    persistentDirectory: directory, maxStreamSeconds: 120, experimentalModelControls: true,
+    apiAuthenticationConfigured: true });
+  try {
+    await provider.start(events);
+    const request = { action: "s100Read", enabled: false } as const;
+    await assert.rejects(provider.performModelControlTrial("test camera", request), /unavailable/);
+    owner = true;
+    assert.deepEqual(await provider.performModelControlTrial("test camera", request),
+      { outcome: "prepared", physicalConfirmationRequired: true });
+    assert.equal(read.mock.callCount(), 1);
+    assert.equal(siren.mock.callCount(), 0);
+  } finally { await provider.close(); await rm(directory, { recursive: true, force: true }); }
+});
