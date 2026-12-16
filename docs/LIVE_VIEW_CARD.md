@@ -53,6 +53,8 @@ Pan, tilt, zoom and the camera picker work as usual. **Camera settings** exits f
 
 The picture fits the screen in portrait and landscape, including both panes of a stacked view. You can also use the browser's native fullscreen exit when available.
 
+While in fullscreen, you can digitally zoom up to 5× and pan around the picture—pinch and drag on touchscreens, scroll-wheel and drag with a mouse, double-tap or double-click the picture to toggle 2.5×, or press `+`, `-`, and `0` on a keyboard. Digital zoom is local to the viewer (separate from the camera's optical lens controls) and resets to 1× when you exit fullscreen.
+
 If the browser or Companion App doesn't allow native fullscreen, the card expands in place and keeps its spot on the dashboard. App or browser bars may remain visible. If the dashboard clips the expanded view, the card automatically returns to its original size so you can still see the picture and reach the controls.
 
 ## What the results mean

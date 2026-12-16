@@ -339,12 +339,27 @@ async function mountCard(t, { doc = fakeDocument(), hass = fakeHass(), config = 
     removeAttribute: (name) => attrs.delete(name),
     requestFullscreen: async () => doc.setOwner(el),
   };
+  const videoNode = {
+    style: { transform: "", setProperty() {} },
+    offsetWidth: 400,
+    offsetHeight: 225,
+    getBoundingClientRect() {
+      const { scale, x, y } = el._zoom;
+      const width = this.offsetWidth * scale;
+      const height = this.offsetHeight * scale;
+      const cx = this.offsetWidth / 2 + x;
+      const cy = this.offsetHeight / 2 + y;
+      return { left: cx - width / 2, top: cy - height / 2, width, height, right: cx + width / 2, bottom: cy + height / 2 };
+    },
+    replaceChildren: (...items) => writes.push(items),
+  };
   const nodes = {
     ".frame": { style: {} },
     "ha-card": container,
-    ".stage": { classList: fakeClassList() },
-    ".video": { style: { setProperty() {} }, replaceChildren: (...items) => writes.push(items) },
+    ".stage": Object.assign(new EventTarget(), { classList: fakeClassList() }),
+    ".video": videoNode,
     ".overlay": new EventTarget(),
+    ".zoom-pill": { classList: fakeClassList(), textContent: "" },
   };
   el.attachShadow = () => {
     el.shadowRoot = {
@@ -396,7 +411,7 @@ test("fullscreen", async (t) => {
       assert.equal(el._frame.style.minHeight, "219px");
       assert.ok(container.classList.contains("fullscreen"));
       assert.match(el._overlay.innerHTML, /data-action="fullscreen" title="Exit fullscreen" aria-label="Fullscreen" aria-pressed="true"/);
-      assert.equal(getEventListeners(doc, "keydown").length, 0);
+      assert.equal(getEventListeners(doc, "keydown").length, 1);
       if (external) doc.setOwner(null);
       else await click("fullscreen");
       assert.equal(el._fullscreen, null);
@@ -404,6 +419,7 @@ test("fullscreen", async (t) => {
       assert.equal(el._frame.style.minHeight, "");
       assert.equal(container.classList.contains("fullscreen"), false);
       assert.equal(getEventListeners(doc, "fullscreenchange").length, 0);
+      assert.equal(getEventListeners(doc, "keydown").length, 0);
       checkPlayer();
     }
   });
@@ -684,5 +700,308 @@ test("fullscreen", async (t) => {
     await click("fullscreen");
     assert.ok(el._stage.classList.contains("stacked"));
     checkPlayer();
+  });
+});
+
+test("digital zoom math helpers", () => {
+  assert.deepEqual(card.clampPan(1, 50, -50, 400, 200), { x: 0, y: 0 });
+  assert.deepEqual(card.clampPan(0.5, 50, -50, 400, 200), { x: 0, y: 0 });
+  assert.deepEqual(card.clampPan(2, 500, -500, 400, 200), { x: 200, y: -100 });
+  assert.deepEqual(card.clampPan(3, -120, 45, 400, 200), { x: -120, y: 45 });
+
+  const rect = { left: 0, top: 0, width: 400, height: 200 };
+  // Anchoring at (300, 150) — offset (+100, +50) from center (200, 100) — keeps that media pixel fixed.
+  const z2 = card.zoomAtPoint({ scale: 1, x: 0, y: 0 }, 2, { x: 300, y: 150 }, rect);
+  assert.deepEqual(z2, { scale: 2, x: -100, y: -50 });
+  const z4 = card.zoomAtPoint(z2, 4, { x: 300, y: 150 }, rect);
+  assert.deepEqual(z4, { scale: 4, x: -300, y: -150 });
+  // Scale clamps to [1, 5] and pan clamps to media bounds.
+  const zMax = card.zoomAtPoint({ scale: 1, x: 0, y: 0 }, 9, { x: 400, y: 200 }, rect);
+  assert.deepEqual(zMax, { scale: 5, x: -800, y: -400 });
+  assert.deepEqual(card.zoomAtPoint(z2, 0.4, { x: 300, y: 150 }, rect), { scale: 1, x: 0, y: 0 });
+
+  assert.deepEqual(card.finalizeZoom({ scale: 1.04, x: 12, y: -8 }), { scale: 1, x: 0, y: 0 });
+  assert.deepEqual(card.finalizeZoom({ scale: 1.05, x: 12, y: -8 }), { scale: 1.05, x: 12, y: -8 });
+
+  assert.equal(card.formatZoom(1), "1.0×");
+  assert.equal(card.formatZoom(2.44), "2.4×");
+  assert.equal(card.formatZoom(8), "5.0×");
+});
+
+test("fullscreen digital zoom", async (t) => {
+  const previous = globalThis.window;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  globalThis.window = { loadCardHelpers: async () => ({ createCardElement: (config) => ({ config }) }) };
+
+  function catcherTarget() {
+    const classList = fakeClassList();
+    classList.toggle("catcher", true);
+    const node = { classList, dataset: { action: "toggle-controls" } };
+    node.closest = () => node;
+    return node;
+  }
+
+  function makeEvent(type, props = {}, options = {}) {
+    const { target, ...rest } = props;
+    const ev = Object.assign(new Event(type, options), rest);
+    if (target !== undefined) Object.defineProperty(ev, "target", { value: target, configurable: true });
+    return ev;
+  }
+
+  await t.test("inline mode ignores wheel/zoom and toggles controls immediately", async (t) => {
+    const { el } = await mountCard(t);
+    const wheel = Object.assign(new Event("wheel", { cancelable: true }), { deltaY: -120, clientX: 200, clientY: 112 });
+    el._stage.dispatchEvent(wheel);
+    assert.equal(el._zoom.scale, 1);
+    assert.equal(el._videoHost.style.transform, "");
+    assert.equal(getEventListeners(el._stage, "wheel").length, 0);
+
+    el._onClick({ target: catcherTarget(), detail: 1 });
+    assert.equal(el._controlsHidden, true, "inline single-tap toggles immediately with 0ms delay");
+  });
+
+  await t.test("fullscreen double-tap toggles 1x <-> 2.5x without flickering controls and single-tap waits 220ms", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { el, click } = await mountCard(t);
+    await click("fullscreen");
+    assert.equal(el._controlsHidden, false);
+
+    // First tap schedules toggle, double-click cancels it and zooms to 2.5x.
+    el._onClick({ target: catcherTarget(), detail: 1 });
+    assert.equal(el._controlsHidden, false);
+    el._stage.dispatchEvent(makeEvent("dblclick", { target: catcherTarget(), clientX: 200, clientY: 112.5 }));
+    assert.equal(el._zoom.scale, card.ZOOM_DOUBLE_TAP);
+    assert.equal(el._controlsHidden, true, "zooming above 1x auto-hides controls");
+    assert.equal(el._zoomPill.classList.contains("visible"), true);
+    assert.equal(el._zoomPill.textContent, "2.5×");
+
+    // Advancing past TAP_DELAY_MS must not toggle controls back on.
+    t.mock.timers.tick(card.TAP_DELAY_MS + 10);
+    assert.equal(el._controlsHidden, true);
+
+    // Advancing past ZOOM_PILL_MS hides the transient pill.
+    t.mock.timers.tick(card.ZOOM_PILL_MS);
+    assert.equal(el._zoomPill.classList.contains("visible"), false);
+
+    // Double-click again resets to 1x.
+    el._stage.dispatchEvent(makeEvent("dblclick", { target: catcherTarget(), clientX: 200, clientY: 112.5 }));
+    assert.equal(el._zoom.scale, 1);
+    assert.equal(el._videoHost.style.transform, "");
+
+    // Single tap in fullscreen waits TAP_DELAY_MS before toggling controls.
+    el._onClick({ target: catcherTarget(), detail: 1 });
+    t.mock.timers.tick(card.TAP_DELAY_MS - 20);
+    assert.equal(el._controlsHidden, true);
+    t.mock.timers.tick(20);
+    assert.equal(el._controlsHidden, false);
+  });
+
+  await t.test("pinch, drag-pan, wheel zoom and snap-reset below 1.05x", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const { el, doc, click } = await mountCard(t);
+    const captured = [];
+    el._stage.setPointerCapture = (id) => captured.push(id);
+    await click("fullscreen");
+    const target = catcherTarget();
+
+    // Simple tap must NOT call setPointerCapture (so click still reaches .overlay/.catcher).
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 9, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 9, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    assert.deepEqual(captured, []);
+    t.mock.timers.tick(card.TAP_DELAY_MS + 50);
+
+    // Touch double-tap followed by synthesized click/dblclick stays at 2.5x (does not bounce back to 1x).
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 10, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 10, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 11, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 11, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    el._onClick({ target, detail: 1 });
+    el._stage.dispatchEvent(makeEvent("dblclick", { target, clientX: 200, clientY: 112.5 }));
+    t.mock.timers.tick(card.TAP_DELAY_MS + 10);
+    assert.equal(el._zoom.scale, card.ZOOM_DOUBLE_TAP);
+    assert.equal(el._controlsHidden, true);
+
+    // Second touch double-tap resets to 1x and ignores the browser's synthesized click and dblclick.
+    t.mock.timers.tick(500);
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 14, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 14, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 15, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 15, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    el._onClick({ target, detail: 1 });
+    el._stage.dispatchEvent(makeEvent("dblclick", { target, clientX: 200, clientY: 112.5 }));
+    t.mock.timers.tick(card.TAP_DELAY_MS + 10);
+    assert.equal(el._zoom.scale, 1);
+    assert.equal(el._videoHost.style.transform, "");
+    assert.equal(el._controlsHidden, true, "synthetic click after double-tap reset does not toggle controls");
+    el._resetZoom(false);
+
+    // Wheel zoom in fullscreen (pixel mode and Firefox DOM_DELTA_LINE mode).
+    const wheelPx = makeEvent("wheel", { deltaY: -200, deltaMode: 0, clientX: 200, clientY: 112.5, target }, { cancelable: true });
+    el._stage.dispatchEvent(wheelPx);
+    assert.equal(wheelPx.defaultPrevented, true);
+    assert.ok(el._zoom.scale > 1.4);
+    const scaleAfterPx = el._zoom.scale;
+    const wheelLine = makeEvent("wheel", { deltaY: -3, deltaMode: 1, clientX: 200, clientY: 112.5, target }, { cancelable: true });
+    el._stage.dispatchEvent(wheelLine);
+    assert.ok(el._zoom.scale > scaleAfterPx * 1.15, "Firefox line-mode wheel scales meaningfully");
+    el._resetZoom(false);
+
+    // Two-finger pinch zoom in.
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 150, clientY: 112.5, target }));
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 2, pointerType: "touch", clientX: 250, clientY: 112.5, target }));
+    assert.deepEqual(captured, [1, 2]);
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 1, pointerType: "touch", clientX: 100, clientY: 112.5, target }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 2, pointerType: "touch", clientX: 300, clientY: 112.5, target }));
+    assert.ok(el._zoom.scale > 1.9 && el._zoom.scale < 2.1);
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 2, pointerType: "touch", clientX: 300, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 1, pointerType: "touch", clientX: 100, clientY: 112.5, target }));
+
+    // A fresh tap after pinch (without an intermediate synthetic click) must still toggle controls.
+    el._controlsHidden = true;
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 12, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 12, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    el._onClick({ target, detail: 1 });
+    t.mock.timers.tick(card.TAP_DELAY_MS);
+    assert.equal(el._controlsHidden, false, "next tap after pinch toggles controls");
+
+    // Mouse left-click drag pans 1:1 and suppresses click toggle.
+    el._controlsHidden = true;
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 3, pointerType: "mouse", button: 0, clientX: 200, clientY: 112.5, target }));
+    el._stage.dispatchEvent(makeEvent("pointermove", { pointerId: 3, pointerType: "mouse", clientX: 240, clientY: 132.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 3, pointerType: "mouse", clientX: 240, clientY: 132.5, target }));
+    assert.equal(el._zoom.x, 40);
+    assert.equal(el._zoom.y, 20);
+    el._onClick({ target, detail: 1 });
+    t.mock.timers.tick(card.TAP_DELAY_MS + 10);
+    assert.equal(el._controlsHidden, true, "click after drag does not toggle controls");
+
+    // pointercancel cleans up active pointers.
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 13, pointerType: "touch", clientX: 180, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointercancel", { pointerId: 13, pointerType: "touch", clientX: 180, clientY: 112.5, target }));
+    assert.equal(el._pointers.size, 0);
+
+    // Pinch back down below 1.05x snaps to 1x on release.
+    el._zoom = { scale: 1.03, x: 5, y: 5 };
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 4, pointerType: "touch", clientX: 150, clientY: 112.5, target }));
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 5, pointerType: "touch", clientX: 250, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 5, pointerType: "touch", clientX: 250, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 4, pointerType: "touch", clientX: 150, clientY: 112.5, target }));
+    assert.deepEqual(el._zoom, { scale: 1, x: 0, y: 0 });
+    assert.equal(el._videoHost.style.transform, "");
+  });
+
+  await t.test("keyboard +, -, 0 work in native and fallback fullscreen and ignore selects", async (t) => {
+    const { el, doc, container, click } = await mountCard(t);
+    for (const mode of ["native", "fallback"]) {
+      if (mode === "fallback") container.requestFullscreen = undefined;
+      await click("fullscreen");
+      assert.equal(el._fullscreen, mode);
+
+      doc.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "+" }));
+      assert.equal(el._zoom.scale, 1.5);
+      doc.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "=" }));
+      assert.equal(el._zoom.scale, 2);
+      // Ignored when target is a <select>.
+      doc.dispatchEvent(makeEvent("keydown", { key: "+", target: { tagName: "SELECT" } }, { cancelable: true }));
+      assert.equal(el._zoom.scale, 2);
+      doc.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "-" }));
+      assert.equal(el._zoom.scale, 1.5);
+      doc.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "0" }));
+      assert.equal(el._zoom.scale, 1);
+
+      if (mode === "native") {
+        // Escape in native mode does not get intercepted by card handler.
+        const esc = Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" });
+        doc.dispatchEvent(esc);
+        assert.equal(esc.defaultPrevented, false);
+        assert.equal(el._fullscreen, "native");
+        doc.setOwner(null);
+        await click("toggle-controls");
+      } else {
+        doc.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" }));
+      }
+      assert.equal(el._fullscreen, null);
+      assert.equal(getEventListeners(doc, "keydown").length, 0);
+      assert.equal(getEventListeners(el._stage, "wheel").length, 0);
+    }
+  });
+
+  await t.test("fullscreen exit and disconnect reset zoom, clear timers and remove listeners", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { el, doc, click, disconnect } = await mountCard(t);
+    let observed = null;
+    doc.defaultView.ResizeObserver = class {
+      constructor(cb) { this.cb = cb; }
+      observe(target) { observed = target; }
+      disconnect() { observed = null; }
+    };
+    await click("fullscreen");
+    assert.equal(observed, el._videoHost);
+    doc.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "+" }));
+    assert.equal(el._zoom.scale, 1.5);
+    assert.equal(el._zoomPill.classList.contains("visible"), true);
+
+    doc.setOwner(null);
+    assert.deepEqual(el._zoom, { scale: 1, x: 0, y: 0 });
+    assert.equal(el._videoHost.style.transform, "");
+    assert.equal(el._zoomPill.classList.contains("visible"), false);
+    assert.equal(observed, null);
+    assert.equal(getEventListeners(doc, "keydown").length, 0);
+    assert.equal(getEventListeners(doc, "pointerup").length, 0);
+    assert.equal(getEventListeners(doc, "pointercancel").length, 0);
+    assert.equal(getEventListeners(el._stage, "wheel").length, 0);
+
+    // Re-enter, zoom, then disconnect directly without exiting fullscreen first.
+    await click("toggle-controls");
+    await click("fullscreen");
+    doc.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "+" }));
+    assert.equal(el._zoom.scale, 1.5);
+    disconnect();
+    assert.deepEqual(el._zoom, { scale: 1, x: 0, y: 0 });
+    assert.equal(el._videoHost.style.transform, "");
+    assert.equal(observed, null);
+    assert.equal(getEventListeners(doc, "keydown").length, 0);
+    assert.equal(getEventListeners(doc, "pointerup").length, 0);
+    assert.equal(getEventListeners(el._stage, "wheel").length, 0);
+  });
+
+  await t.test("stacked Both view, still->live swap and resize preserve scale and re-clamp pan", async (t) => {
+    const hass = fakeHass();
+    hass.states["select.drive_view"].state = "both";
+    const { el, doc, click } = await mountCard(t, { hass, config: { entity: "camera.drive", autoplay: false } });
+    let onResize;
+    doc.defaultView.ResizeObserver = class {
+      constructor(cb) { onResize = cb; }
+      observe() {}
+      disconnect() {}
+    };
+    await click("fullscreen");
+
+    // Zoom to 3x and pan to max edge (width=400 -> maxX=400, height=225 -> maxY=225).
+    el._applyZoom({ scale: 3, x: 400, y: 225 }, { showPill: false });
+    assert.equal(el._zoom.scale, 3);
+
+    // Still -> live swap via play button keeps scale and re-clamps to new layout bounds.
+    el._videoHost.offsetWidth = 200;
+    el._videoHost.offsetHeight = 225;
+    el._controlsHidden = false;
+    el._render(true);
+    await click("play");
+    await Promise.resolve();
+    assert.equal(el._live, true);
+    assert.equal(el._zoom.scale, 3);
+    assert.equal(el._zoom.x, 200, "pan re-clamped to narrower 8:9 width on live swap");
+    assert.equal(el._zoom.y, 225);
+
+    // Viewport resize re-clamps pan while preserving scale.
+    el._videoHost.offsetWidth = 100;
+    el._videoHost.offsetHeight = 112;
+    onResize();
+    assert.equal(el._zoom.scale, 3);
+    assert.equal(el._zoom.x, 100);
+    assert.equal(el._zoom.y, 112);
   });
 });
