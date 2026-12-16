@@ -813,13 +813,29 @@ test("fullscreen digital zoom", async (t) => {
     assert.deepEqual(captured, []);
     t.mock.timers.tick(card.TAP_DELAY_MS + 50);
 
-    // Touch double-tap followed by synthesized dblclick stays at 2.5x (does not bounce back to 1x).
+    // Touch double-tap followed by synthesized click/dblclick stays at 2.5x (does not bounce back to 1x).
     el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 10, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
     doc.dispatchEvent(makeEvent("pointerup", { pointerId: 10, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
     el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 11, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
     doc.dispatchEvent(makeEvent("pointerup", { pointerId: 11, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    el._onClick({ target, detail: 1 });
     el._stage.dispatchEvent(makeEvent("dblclick", { target, clientX: 200, clientY: 112.5 }));
+    t.mock.timers.tick(card.TAP_DELAY_MS + 10);
     assert.equal(el._zoom.scale, card.ZOOM_DOUBLE_TAP);
+    assert.equal(el._controlsHidden, true);
+
+    // Second touch double-tap resets to 1x and ignores the browser's synthesized click and dblclick.
+    t.mock.timers.tick(500);
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 14, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 14, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    el._stage.dispatchEvent(makeEvent("pointerdown", { pointerId: 15, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    doc.dispatchEvent(makeEvent("pointerup", { pointerId: 15, pointerType: "touch", clientX: 200, clientY: 112.5, target }));
+    el._onClick({ target, detail: 1 });
+    el._stage.dispatchEvent(makeEvent("dblclick", { target, clientX: 200, clientY: 112.5 }));
+    t.mock.timers.tick(card.TAP_DELAY_MS + 10);
+    assert.equal(el._zoom.scale, 1);
+    assert.equal(el._videoHost.style.transform, "");
+    assert.equal(el._controlsHidden, true, "synthetic click after double-tap reset does not toggle controls");
     el._resetZoom(false);
 
     // Wheel zoom in fullscreen (pixel mode and Firefox DOM_DELTA_LINE mode).

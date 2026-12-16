@@ -854,13 +854,15 @@ export class EufyLiveCard extends BaseElement {
     this._tapTimer = null;
   }
 
-  _resetZoom(showPill = false) {
+  _resetZoom(showPill = false, { preserveGuard = false } = {}) {
     this._clearTapTimer();
     this._pointers.clear();
     this._gesture = null;
     this._lastTap = null;
-    this._suppressClickUntil = 0;
-    this._lastTouchDoubleTap = 0;
+    if (!preserveGuard) {
+      this._suppressClickUntil = 0;
+      this._lastTouchDoubleTap = 0;
+    }
     const wasZoomed = this._zoom.scale > ZOOM_MIN;
     this._zoom = { scale: ZOOM_MIN, x: 0, y: 0 };
     this._syncVideoTransform();
@@ -949,7 +951,7 @@ export class EufyLiveCard extends BaseElement {
   _toggleDoubleTapZoom(point) {
     if (!this._fullscreen) return;
     if (this._zoom.scale > ZOOM_MIN) {
-      this._resetZoom(true);
+      this._resetZoom(true, { preserveGuard: true });
       return;
     }
     const rect = this._mediaRect();
