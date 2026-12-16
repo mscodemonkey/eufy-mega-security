@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.299
+
+- Add fullscreen digital zoom to the live view card, with pinch, pan, mouse wheel and keyboard controls. Thanks to Erin A. (@easilo) for the contribution.
+- Keep touch zoom reset stable when the browser sends duplicate click events.
+
 ## 0.1.298
 
 - Add a no-sound settings check for the standalone Wall Light Cam S100. It requires an owner session, an acknowledged query and a usable parameter reply. The siren trial stays separate and hardware confirmation remains pending.
