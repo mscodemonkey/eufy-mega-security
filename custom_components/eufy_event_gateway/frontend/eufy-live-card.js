@@ -173,6 +173,64 @@ export function pictureLayout(view, aspectRatio) {
   return { stacked: false, aspectRatio: aspectRatio || "16:9", fitMode: "contain" };
 }
 
+/** Digital zoom bounds and gesture timings (active only in fullscreen). */
+export const ZOOM_MIN = 1;
+export const ZOOM_MAX = 5;
+export const ZOOM_SNAP_RESET = 1.05;
+export const ZOOM_DOUBLE_TAP = 2.5;
+export const TAP_DELAY_MS = 220;
+export const ZOOM_PILL_MS = 1000;
+const ZOOM_KEY_STEP = 0.5;
+const DRAG_THRESHOLD_PX = 6;
+const DOUBLE_TAP_DISTANCE_PX = 32;
+const SYNTHETIC_CLICK_GUARD_MS = 400;
+
+/** Clamp pan offsets (px) to media bounds so zoomed video never reveals empty space. */
+export function clampPan(scale, x, y, width, height) {
+  if (!Number.isFinite(scale) || scale <= ZOOM_MIN) return { x: 0, y: 0 };
+  const maxX = Math.max(0, ((scale - 1) * (Number.isFinite(width) ? width : 0)) / 2);
+  const maxY = Math.max(0, ((scale - 1) * (Number.isFinite(height) ? height : 0)) / 2);
+  const cx = Number.isFinite(x) ? Math.min(maxX, Math.max(-maxX, x)) : 0;
+  const cy = Number.isFinite(y) ? Math.min(maxY, Math.max(-maxY, y)) : 0;
+  return { x: cx === 0 ? 0 : cx, y: cy === 0 ? 0 : cy };
+}
+
+/** Zoom toward a viewport point while keeping that point anchored on the media. */
+export function zoomAtPoint(state, nextScale, point, rect) {
+  const oldScale = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number.isFinite(state?.scale) ? state.scale : ZOOM_MIN));
+  const scale = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number.isFinite(nextScale) ? nextScale : ZOOM_MIN));
+  if (scale <= ZOOM_MIN) return { scale: ZOOM_MIN, x: 0, y: 0 };
+  const width = Number.isFinite(rect?.width) ? rect.width : 0;
+  const height = Number.isFinite(rect?.height) ? rect.height : 0;
+  const cx = (Number.isFinite(rect?.left) ? rect.left : 0) + width / 2;
+  const cy = (Number.isFinite(rect?.top) ? rect.top : 0) + height / 2;
+  const px = (Number.isFinite(point?.x) ? point.x : cx) - cx;
+  const py = (Number.isFinite(point?.y) ? point.y : cy) - cy;
+  const oldX = Number.isFinite(state?.x) ? state.x : 0;
+  const oldY = Number.isFinite(state?.y) ? state.y : 0;
+  const rawX = px - ((px - oldX) / oldScale) * scale;
+  const rawY = py - ((py - oldY) / oldScale) * scale;
+  const clamped = clampPan(scale, rawX, rawY, width, height);
+  return { scale, x: clamped.x, y: clamped.y };
+}
+
+/** Snap back to 1x when a gesture finishes below the reset threshold. */
+export function finalizeZoom(state) {
+  if (!state || !Number.isFinite(state.scale) || state.scale < ZOOM_SNAP_RESET) {
+    return { scale: ZOOM_MIN, x: 0, y: 0 };
+  }
+  const scale = Math.min(ZOOM_MAX, state.scale);
+  const x = Number.isFinite(state.x) && state.x !== 0 ? state.x : 0;
+  const y = Number.isFinite(state.y) && state.y !== 0 ? state.y : 0;
+  return { scale, x, y };
+}
+
+/** Format a zoom factor for the transient pill (e.g. "2.4×"). */
+export function formatZoom(scale) {
+  const clamped = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number.isFinite(scale) ? scale : ZOOM_MIN));
+  return `${clamped.toFixed(1)}×`;
+}
+
 /** Fill {name} placeholders in a card string. */
 export function format(text, values = {}) {
   return text.replace(/\{(\w+)\}/g, (match, key) => (key in values ? String(values[key]) : match));
@@ -414,12 +472,13 @@ const STYLE = `
   /* Keep the same picture card in the same shadow tree in both modes. */
   ha-card.fullscreen { position: fixed; inset: 0; width: 100vw; height: 100vh; width: 100dvw; height: 100dvh;
     max-width: none; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0; box-shadow: none;
-    z-index: 9999; background: #000; overscroll-behavior: contain; touch-action: manipulation; }
+    z-index: 9999; background: #000; overscroll-behavior: contain; touch-action: none; }
   ha-card.fullscreen::backdrop { background: #000; }
-  ha-card.fullscreen .stage { width: 100%; height: 100%; max-width: none; margin: 0;
-    display: grid; place-items: center; grid-template: 100% / 100%; --video-max-height: none; }
+  ha-card.fullscreen .stage { width: 100%; height: 100%; max-width: none; margin: 0; overflow: hidden;
+    display: grid; place-items: center; grid-template: 100% / 100%; --video-max-height: none; touch-action: none; }
+  ha-card.fullscreen .catcher { touch-action: none; }
   ha-card.fullscreen .video { width: min(100%, calc(100vh * var(--eufy-ratio, 16 / 9)));
-    width: min(100%, calc(100dvh * var(--eufy-ratio, 16 / 9))); aspect-ratio: var(--eufy-ratio, 16 / 9); }
+    width: min(100%, calc(100dvh * var(--eufy-ratio, 16 / 9))); aspect-ratio: var(--eufy-ratio, 16 / 9); will-change: transform; }
   ha-card.fullscreen .overlay { inset: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
     env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
   ha-card.fullscreen .pad { min-width: 108px; min-height: 108px; }
@@ -429,7 +488,11 @@ const STYLE = `
   ha-card.fullscreen .chips button { height: 36px; min-width: 36px; }
   .stage { position: relative; container-type: inline-size; background: #000; color: #fff;
     --ha-card-border-radius: 0; --ha-card-border-width: 0; --ha-card-box-shadow: none; --ha-card-background: #000; }
-  .video { display: block; }
+  .video { display: block; transform-origin: center center; }
+  .zoom-pill { position: absolute; top: max(14px, env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%);
+    padding: 4px 12px; border-radius: 999px; font: 600 13px/1.3 var(--ha-font-family-body, system-ui, sans-serif);
+    font-variant-numeric: tabular-nums; color: #fff; pointer-events: none; opacity: 0; transition: opacity .18s ease; z-index: 2; }
+  .zoom-pill.visible { opacity: 1; }
 
   /* Both is taller than it is wide. Home Assistant caps live video at the
      window height less 97 px and would crop it, so lift the cap and size the
@@ -532,7 +595,7 @@ const STYLE = `
     .lens { bottom: 16px; }
     .lens.beside-pad { left: 156px; }
   }
-  @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.4s; } }
+  @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.4s; } .zoom-pill { transition: none; } }
 `;
 
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -583,15 +646,49 @@ export class EufyLiveCard extends BaseElement {
     this._statusTimer = null;
     this._fullscreen = null;
     this._fullscreenRequest = null;
+    // Fullscreen-only digital zoom state; listeners and timers are attached in
+    // _attachZoom() on fullscreen entry and torn down in _detachZoom() on exit
+    // or disconnect.
+    this._zoom = { scale: ZOOM_MIN, x: 0, y: 0 };
+    this._pointers = new Map();
+    this._gesture = null;
+    this._suppressClickUntil = 0;
+    this._lastTap = null;
+    this._lastTouchDoubleTap = 0;
+    this._tapTimer = null;
+    this._zoomPillTimer = null;
+    this._zoomResizeObserver = null;
+    this._zoomListenersAttached = false;
     this._onFullscreenChange = () => {
       if (this.shadowRoot.fullscreenElement !== this._card) this._setFullscreen(null);
     };
     this._onKeyDown = (event) => {
-      if (event.key === "Escape" && !event.defaultPrevented) {
+      if (event.defaultPrevented) return;
+      if (event.key === "Escape") {
+        if (this._fullscreen === "fallback" || this._fullscreenRequest) {
+          event.preventDefault();
+          this._setFullscreen(null);
+        }
+        return;
+      }
+      if (!this._fullscreen || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (this._isEditableTarget(event)) return;
+      if (event.key === "+" || event.key === "=") {
         event.preventDefault();
-        this._setFullscreen(null);
+        this._zoomByStep(1);
+      } else if (event.key === "-") {
+        event.preventDefault();
+        this._zoomByStep(-1);
+      } else if (event.key === "0") {
+        event.preventDefault();
+        this._resetZoom(true);
       }
     };
+    this._onWheel = (event) => this._handleWheel(event);
+    this._onPointerDown = (event) => this._handlePointerDown(event);
+    this._onPointerMove = (event) => this._handlePointerMove(event);
+    this._onPointerUp = (event) => this._handlePointerUp(event);
+    this._onDblClick = (event) => this._handleDblClick(event);
     this._controller = new LiveController({
       callService: (domain, service, data) => this._hass.callService(domain, service, data, undefined, false),
       cameraState: () => this._hass?.states?.[this._camera]?.state,
@@ -649,6 +746,7 @@ export class EufyLiveCard extends BaseElement {
   disconnectedCallback() {
     if (this._fullscreen === "native") this._exitNativeFullscreen();
     this._setFullscreen(null);
+    this._detachZoom();
     this._controller.reset();
     this._stopVideo();
     clearTimeout(this._statusTimer);
@@ -658,12 +756,13 @@ export class EufyLiveCard extends BaseElement {
 
   _build() {
     const root = this.attachShadow({ mode: "open" });
-    root.innerHTML = `<style>${STYLE}</style><div class="frame"><ha-card><div class="stage"><div class="video"></div><div class="overlay"></div></div></ha-card></div>`;
+    root.innerHTML = `<style>${STYLE}</style><div class="frame"><ha-card><div class="stage"><div class="video"></div><div class="overlay"></div><div class="zoom-pill glass" aria-live="off"></div></div></ha-card></div>`;
     this._frame = root.querySelector(".frame");
     this._card = root.querySelector("ha-card");
     this._stage = root.querySelector(".stage");
     this._videoHost = root.querySelector(".video");
     this._overlay = root.querySelector(".overlay");
+    this._zoomPill = root.querySelector(".zoom-pill");
     this._overlay.addEventListener("click", (event) => this._onClick(event));
     this._overlay.addEventListener("change", (event) => this._onChange(event));
   }
@@ -671,7 +770,7 @@ export class EufyLiveCard extends BaseElement {
   _setFullscreen(mode) {
     const doc = this.ownerDocument;
     this._fullscreenRequest = null;
-    if (mode !== "fallback" && fullscreenOwners.get(doc) === this) {
+    if (!mode && fullscreenOwners.get(doc) === this) {
       fullscreenOwners.delete(doc);
       doc.removeEventListener("keydown", this._onKeyDown);
     }
@@ -699,10 +798,339 @@ export class EufyLiveCard extends BaseElement {
       }
       if (!this._card.hasAttribute("popover") && !this._watchFixedOverlay()) return;
     }
+    if (mode) {
+      if (fullscreenOwners.get(doc) !== this) {
+        fullscreenOwners.get(doc)?._setFullscreen(null);
+        fullscreenOwners.set(doc, this);
+        doc.addEventListener("keydown", this._onKeyDown);
+      }
+      this._attachZoom();
+    } else {
+      this._detachZoom();
+    }
     if (!this.isConnected) return;
     const restoreFocus = this.shadowRoot.activeElement?.dataset?.action === "fullscreen";
     this._overlay.innerHTML = this._overlayHtml();
     if (restoreFocus) this._overlay.querySelector('[data-action="fullscreen"]')?.focus({ preventScroll: true });
+  }
+
+  _attachZoom() {
+    if (this._zoomListenersAttached || !this._stage) return;
+    this._zoomListenersAttached = true;
+    const doc = this.ownerDocument;
+    this._stage.addEventListener("wheel", this._onWheel, { passive: false });
+    this._stage.addEventListener("pointerdown", this._onPointerDown);
+    this._stage.addEventListener("pointermove", this._onPointerMove);
+    this._stage.addEventListener("dblclick", this._onDblClick);
+    // Listen on document for release/cancel so uncaptured taps released outside
+    // .stage still clear active pointer state.
+    doc?.addEventListener("pointerup", this._onPointerUp);
+    doc?.addEventListener("pointercancel", this._onPointerUp);
+    const ResizeObs = doc?.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
+    if (ResizeObs && this._videoHost) {
+      this._zoomResizeObserver = new ResizeObs(() => this._reclampZoom());
+      this._zoomResizeObserver.observe(this._videoHost);
+    }
+  }
+
+  _detachZoom() {
+    if (this._zoomListenersAttached && this._stage) {
+      this._zoomListenersAttached = false;
+      const doc = this.ownerDocument;
+      this._stage.removeEventListener("wheel", this._onWheel, { passive: false });
+      this._stage.removeEventListener("pointerdown", this._onPointerDown);
+      this._stage.removeEventListener("pointermove", this._onPointerMove);
+      this._stage.removeEventListener("dblclick", this._onDblClick);
+      doc?.removeEventListener("pointerup", this._onPointerUp);
+      doc?.removeEventListener("pointercancel", this._onPointerUp);
+    }
+    this._zoomResizeObserver?.disconnect();
+    this._zoomResizeObserver = null;
+    this._resetZoom(false);
+  }
+
+  _clearTapTimer() {
+    clearTimeout(this._tapTimer);
+    this._tapTimer = null;
+  }
+
+  _resetZoom(showPill = false) {
+    this._clearTapTimer();
+    this._pointers.clear();
+    this._gesture = null;
+    this._lastTap = null;
+    this._suppressClickUntil = 0;
+    this._lastTouchDoubleTap = 0;
+    const wasZoomed = this._zoom.scale > ZOOM_MIN;
+    this._zoom = { scale: ZOOM_MIN, x: 0, y: 0 };
+    this._syncVideoTransform();
+    if (showPill && wasZoomed) {
+      this._showZoomPill();
+    } else {
+      clearTimeout(this._zoomPillTimer);
+      this._zoomPillTimer = null;
+      this._zoomPill?.classList.toggle("visible", false);
+    }
+  }
+
+  /**
+   * Untransformed bounding box of the media host in viewport coordinates.
+   * getBoundingClientRect() reflects the active CSS transform, so invert the
+   * current pan/scale (and prefer layout offsetWidth/Height when available) to
+   * keep zoom anchoring and pan clamping stable across consecutive gestures.
+   */
+  _mediaRect() {
+    const host = this._videoHost;
+    const rect = host?.getBoundingClientRect?.();
+    if (!rect) return { left: 0, top: 0, width: 0, height: 0 };
+    const { scale, x, y } = this._zoom;
+    const hasLayout = typeof host.offsetWidth === "number" && host.offsetWidth > 0
+      && typeof host.offsetHeight === "number" && host.offsetHeight > 0;
+    const width = hasLayout ? host.offsetWidth : (scale > 0 ? rect.width / scale : rect.width);
+    const height = hasLayout ? host.offsetHeight : (scale > 0 ? rect.height / scale : rect.height);
+    const cx = rect.left + rect.width / 2 - x;
+    const cy = rect.top + rect.height / 2 - y;
+    return { left: cx - width / 2, top: cy - height / 2, width, height };
+  }
+
+  _syncVideoTransform() {
+    if (!this._videoHost?.style) return;
+    if (this._zoom.scale <= ZOOM_MIN) {
+      this._videoHost.style.transform = "";
+    } else {
+      this._videoHost.style.transform = `translate3d(${this._zoom.x}px, ${this._zoom.y}px, 0) scale(${this._zoom.scale})`;
+    }
+  }
+
+  _applyZoom(next, { showPill = true } = {}) {
+    const prev = this._zoom;
+    const changed = next.scale !== prev.scale || next.x !== prev.x || next.y !== prev.y;
+    this._zoom = { scale: next.scale, x: next.x, y: next.y };
+    this._syncVideoTransform();
+    if (prev.scale <= ZOOM_MIN && this._zoom.scale > ZOOM_MIN && !this._controlsHidden) {
+      this._controlsHidden = true;
+      this._menu = null;
+      this._confirm = null;
+      this._render(true);
+    }
+    if (showPill && (changed || this._zoom.scale > ZOOM_MIN)) this._showZoomPill();
+  }
+
+  _reclampZoom() {
+    if (!this._fullscreen || this._zoom.scale <= ZOOM_MIN) {
+      this._syncVideoTransform();
+      return;
+    }
+    const rect = this._mediaRect();
+    const clamped = clampPan(this._zoom.scale, this._zoom.x, this._zoom.y, rect.width, rect.height);
+    this._zoom = { scale: this._zoom.scale, x: clamped.x, y: clamped.y };
+    this._syncVideoTransform();
+  }
+
+  _showZoomPill() {
+    if (!this._zoomPill) return;
+    this._zoomPill.textContent = formatZoom(this._zoom.scale);
+    this._zoomPill.classList.toggle("visible", true);
+    clearTimeout(this._zoomPillTimer);
+    this._zoomPillTimer = setTimeout(() => {
+      this._zoomPillTimer = null;
+      this._zoomPill?.classList.toggle("visible", false);
+    }, ZOOM_PILL_MS);
+  }
+
+  _zoomByStep(direction) {
+    const rect = this._mediaRect();
+    const center = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    const targetScale = this._zoom.scale + direction * ZOOM_KEY_STEP;
+    const next = zoomAtPoint(this._zoom, targetScale, center, rect);
+    this._applyZoom(direction < 0 ? finalizeZoom(next) : next, { showPill: true });
+  }
+
+  _toggleDoubleTapZoom(point) {
+    if (!this._fullscreen) return;
+    if (this._zoom.scale > ZOOM_MIN) {
+      this._resetZoom(true);
+      return;
+    }
+    const rect = this._mediaRect();
+    this._applyZoom(zoomAtPoint(this._zoom, ZOOM_DOUBLE_TAP, point, rect), { showPill: true });
+  }
+
+  _isEditableTarget(event) {
+    const candidates = [event.composedPath?.()[0], event.target, this.shadowRoot?.activeElement];
+    return candidates.some((el) => {
+      if (!el) return false;
+      const tag = el.tagName?.toUpperCase?.();
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+    });
+  }
+
+  _isZoomTarget(event) {
+    if (!this._fullscreen) return false;
+    const target = event.target;
+    if (!target || target === this._stage || target === this._videoHost) return true;
+    if (target.classList?.contains("catcher")) return true;
+    if (target.closest) {
+      const control = target.closest("button, select, input, .menu, .pad, .lens, .strip, .top, .status");
+      if (control) return !!control.classList?.contains("catcher");
+    }
+    return true;
+  }
+
+  _handleWheel(event) {
+    if (!this._isZoomTarget(event)) return;
+    event.preventDefault();
+    const deltaY = Number(event.deltaY) || 0;
+    if (deltaY === 0) return;
+    // Normalize DOM_DELTA_LINE (Firefox) and DOM_DELTA_PAGE to pixel-like steps.
+    const unit = event.deltaMode === 1 ? 32 : event.deltaMode === 2 ? 300 : 1;
+    const factor = Math.exp(-deltaY * unit * 0.002);
+    const rect = this._mediaRect();
+    const next = zoomAtPoint(this._zoom, this._zoom.scale * factor, { x: event.clientX, y: event.clientY }, rect);
+    this._applyZoom(deltaY > 0 ? finalizeZoom(next) : next, { showPill: true });
+  }
+
+  _capturePointer(pointerId) {
+    try {
+      this._stage.setPointerCapture?.(pointerId);
+    } catch {
+      // Synthetic or uncapturable pointers do not need capture.
+    }
+  }
+
+  _handlePointerDown(event) {
+    if (!this._isZoomTarget(event)) return;
+    if (event.pointerType === "mouse" && event.button !== undefined && event.button !== 0) return;
+    this._pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, type: event.pointerType });
+    if (this._pointers.size >= 2) {
+      this._clearTapTimer();
+      this._lastTap = null;
+      this._suppressClickUntil = Date.now() + SYNTHETIC_CLICK_GUARD_MS;
+      for (const id of this._pointers.keys()) this._capturePointer(id);
+      const [p1, p2] = [...this._pointers.values()];
+      this._gesture = {
+        type: "pinch",
+        lastDist: Math.hypot(p2.x - p1.x, p2.y - p1.y),
+        lastMid: { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 },
+      };
+    } else {
+      // Do not capture on initial single-pointer press; capturing on .stage
+      // retargets the subsequent click away from .overlay/.catcher.
+      this._suppressClickUntil = 0;
+      this._gesture = {
+        type: "pan",
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        lastX: event.clientX,
+        lastY: event.clientY,
+        moved: false,
+      };
+    }
+  }
+
+  _handlePointerMove(event) {
+    if (!this._fullscreen || !this._pointers.has(event.pointerId)) return;
+    const prev = this._pointers.get(event.pointerId);
+    this._pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, type: prev?.type ?? event.pointerType });
+    if (this._pointers.size >= 2 && this._gesture?.type === "pinch") {
+      const [p1, p2] = [...this._pointers.values()];
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const mid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+      if (this._gesture.lastDist > 0 && dist > 0) {
+        const rect = this._mediaRect();
+        const shifted = {
+          scale: this._zoom.scale,
+          x: this._zoom.x + (mid.x - this._gesture.lastMid.x),
+          y: this._zoom.y + (mid.y - this._gesture.lastMid.y),
+        };
+        const next = zoomAtPoint(shifted, this._zoom.scale * (dist / this._gesture.lastDist), mid, rect);
+        this._applyZoom(next, { showPill: true });
+      }
+      this._gesture.lastDist = dist;
+      this._gesture.lastMid = mid;
+      return;
+    }
+    if (this._pointers.size === 1 && this._gesture?.type === "pan" && this._zoom.scale > ZOOM_MIN) {
+      if (!this._gesture.moved && Math.hypot(event.clientX - this._gesture.startX, event.clientY - this._gesture.startY) > DRAG_THRESHOLD_PX) {
+        this._gesture.moved = true;
+        this._suppressClickUntil = Date.now() + SYNTHETIC_CLICK_GUARD_MS;
+        this._capturePointer(event.pointerId);
+        this._clearTapTimer();
+        this._lastTap = null;
+      }
+      if (this._gesture.moved) {
+        const rect = this._mediaRect();
+        const dx = event.clientX - this._gesture.lastX;
+        const dy = event.clientY - this._gesture.lastY;
+        const clamped = clampPan(this._zoom.scale, this._zoom.x + dx, this._zoom.y + dy, rect.width, rect.height);
+        this._applyZoom({ scale: this._zoom.scale, x: clamped.x, y: clamped.y }, { showPill: false });
+      }
+      this._gesture.lastX = event.clientX;
+      this._gesture.lastY = event.clientY;
+    }
+  }
+
+  _handlePointerUp(event) {
+    if (!this._pointers.has(event.pointerId)) return;
+    const pointer = this._pointers.get(event.pointerId);
+    this._pointers.delete(event.pointerId);
+    try {
+      this._stage.releasePointerCapture?.(event.pointerId);
+    } catch {
+      // Ignore if pointer was not captured.
+    }
+    if (this._gesture?.type === "pinch") {
+      if (this._pointers.size < 2) {
+        this._applyZoom(finalizeZoom(this._zoom), { showPill: true });
+        if (this._pointers.size === 1) {
+          const [id, remaining] = [...this._pointers.entries()][0];
+          this._gesture = {
+            type: "pan",
+            pointerId: id,
+            startX: remaining.x,
+            startY: remaining.y,
+            lastX: remaining.x,
+            lastY: remaining.y,
+            moved: true,
+          };
+        } else {
+          this._gesture = null;
+        }
+      } else {
+        const [p1, p2] = [...this._pointers.values()];
+        this._gesture.lastDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        this._gesture.lastMid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+      }
+      return;
+    }
+    if (this._gesture?.type === "pan") {
+      const wasMoved = this._gesture.moved;
+      this._gesture = null;
+      if (wasMoved) {
+        this._suppressClickUntil = Date.now() + SYNTHETIC_CLICK_GUARD_MS;
+      } else if (event.type === "pointerup" && pointer?.type === "touch") {
+        const now = Date.now();
+        if (this._lastTap && now - this._lastTap.time <= TAP_DELAY_MS
+          && Math.hypot(event.clientX - this._lastTap.x, event.clientY - this._lastTap.y) <= DOUBLE_TAP_DISTANCE_PX) {
+          this._lastTap = null;
+          this._clearTapTimer();
+          this._suppressClickUntil = now + SYNTHETIC_CLICK_GUARD_MS;
+          this._lastTouchDoubleTap = now;
+          this._toggleDoubleTapZoom({ x: event.clientX, y: event.clientY });
+        } else {
+          this._lastTap = { time: now, x: event.clientX, y: event.clientY };
+        }
+      }
+    }
+  }
+
+  _handleDblClick(event) {
+    if (!this._isZoomTarget(event)) return;
+    if (Date.now() - this._lastTouchDoubleTap < SYNTHETIC_CLICK_GUARD_MS) return;
+    this._clearTapTimer();
+    this._lastTap = null;
+    this._toggleDoubleTapZoom({ x: event.clientX, y: event.clientY });
   }
 
   _overlayFits() {
@@ -850,6 +1278,7 @@ export class EufyLiveCard extends BaseElement {
     element.hass = this._hass;
     this._videoEl = element;
     this._videoHost.replaceChildren(element);
+    this._reclampZoom();
   }
 
   /** The shown camera's Camera view option, if it has one. */
@@ -1104,6 +1533,7 @@ export class EufyLiveCard extends BaseElement {
     const target = event.target.closest?.("button[data-action]");
     if (!target || target.disabled) return;
     const { action, entity, option, level, menu } = target.dataset;
+    if (action !== "toggle-controls") this._clearTapTimer();
     const controller = this._controller;
     switch (action) {
       case "settings":
@@ -1120,13 +1550,24 @@ export class EufyLiveCard extends BaseElement {
         this._startVideo();
         break;
       case "toggle-controls":
-        if (this._menu !== null || this._confirm !== null) {
-          this._menu = null;
-          this._confirm = null;
-        } else {
-          this._controlsHidden = !this._controlsHidden;
+        if (this._fullscreen && target.classList?.contains("catcher")) {
+          if (Date.now() < this._suppressClickUntil) {
+            this._suppressClickUntil = 0;
+            return;
+          }
+          if (event.detail >= 2) {
+            this._clearTapTimer();
+            return;
+          }
+          this._clearTapTimer();
+          this._tapTimer = setTimeout(() => {
+            this._tapTimer = null;
+            this._toggleControls();
+          }, TAP_DELAY_MS);
+          return;
         }
-        break;
+        this._toggleControls();
+        return;
       case "fullscreen":
         return this._toggleFullscreen();
       case "pad":
@@ -1193,6 +1634,16 @@ export class EufyLiveCard extends BaseElement {
         break;
       default:
         return;
+    }
+    this._render(true);
+  }
+
+  _toggleControls() {
+    if (this._menu !== null || this._confirm !== null) {
+      this._menu = null;
+      this._confirm = null;
+    } else {
+      this._controlsHidden = !this._controlsHidden;
     }
     this._render(true);
   }
