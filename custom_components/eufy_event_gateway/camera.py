@@ -280,6 +280,16 @@ def _with_view(url: str, view: str | None, handover: str | None = None) -> str:
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
+def _renew_view_url(previous_url: str, new_url: str) -> str:
+    """Refresh the signed URL while keeping a ticket scoped to its original source."""
+    previous = urlsplit(previous_url)
+    renewed = urlsplit(new_url)
+    ticket = (dict(parse_qsl(previous.query)).get("handover")
+              if (previous.scheme, previous.netloc, previous.path)
+              == (renewed.scheme, renewed.netloc, renewed.path) else None)
+    return _with_view(new_url, _view_of(previous_url), ticket)
+
+
 def _carries_audio(url: str) -> bool:
     """Return whether a gateway URL is a live audio transport rather than raw video."""
     return urlsplit(url).path.rsplit("/", 1)[-1] in ("live.ts", "live-native.ts")
@@ -475,7 +485,7 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
 
                             # Ordinary reconnects retain the output and view mark.
                             # Restarting here would invalidate its browser playlist.
-                            stream.source = _with_view(source, _view_of(stream.source))
+                            stream.source = _renew_view_url(stream.source, source)
                     else:
                         stream.source = _view_for(self, source)
             except (GatewayClientError, asyncio.TimeoutError):
@@ -684,17 +694,14 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
             return
         self._stream_source_refreshing = True
         try:
-            source = await self._async_stream_url()
+            source = await asyncio.wait_for(
+                self._async_stream_url(), timeout=STREAM_URL_RENEWAL_TIMEOUT
+            )
             if self.hass is not None and self.stream is stream and (
                 stream.outputs() or stream.dynamic_stream_settings.preload_stream
             ):
-                previous = urlsplit(stream.source)
-                renewed = urlsplit(source)
-                ticket = (dict(parse_qsl(previous.query)).get("handover")
-                          if (previous.scheme, previous.netloc, previous.path)
-                          == (renewed.scheme, renewed.netloc, renewed.path) else None)
-                stream.source = _with_view(source, _view_of(stream.source), ticket)
-        except GatewayClientError:
+                stream.source = _renew_view_url(stream.source, source)
+        except (GatewayClientError, asyncio.TimeoutError):
             _LOGGER.debug("Stream URL renewal failed, keeping the previous URL")
         finally:
             self._stream_source_refreshing = False

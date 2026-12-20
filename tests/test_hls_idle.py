@@ -32,7 +32,8 @@ class HlsIdleTest(unittest.IsolatedAsyncioTestCase):
         cls = ast.ClassDef(name="TestCamera", bases=[ast.Name(id="CameraBase", ctx=ast.Load())],
                            keywords=[], body=[n for n in camera.body if getattr(n, "name", None) in methods],
                            decorator_list=[])
-        helpers = [n for n in tree.body if getattr(n, "name", None) in {"_with_view", "_view_of"}]
+        helpers = [n for n in tree.body
+                   if getattr(n, "name", None) in {"_with_view", "_view_of", "_renew_view_url"}]
         module = ast.fix_missing_locations(ast.Module(body=[*helpers, cls], type_ignores=[]))
         namespace = {"HlsViewActivity": SimpleNamespace(install=Mock(return_value=None)), "CameraBase": base,
                      "Stream": object, "StreamOutput": object, "GatewayClientError": RuntimeError,
