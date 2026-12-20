@@ -713,6 +713,9 @@ export interface InventoryLogSummary {
   readonly peerPpcsReady: boolean;
   readonly peerDskReady: boolean;
   readonly streamSupported: boolean;
+
+  /** Content-free S4 evidence for a specific inventory group, with no effect on admission. */
+  readonly unboundS4RtcMetadata?: MegaInventoryDevice["unboundS4RtcMetadata"];
 }
 
 /** Selects the peer that owns a camera's PPCS connection and DSK key. */
@@ -6347,6 +6350,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           `peer_ppcs_ready=${summary.peerPpcsReady}`,
           `peer_dsk_ready=${summary.peerDskReady}`,
           `stream_supported=${summary.streamSupported}`,
+          ...(summary.unboundS4RtcMetadata ? [
+            `webrtc_sdk_version_present=${summary.unboundS4RtcMetadata.sdkVersionPresent}`,
+            `signaling_servers_present=${summary.unboundS4RtcMetadata.signalingServersPresent}`,
+          ] : []),
         ].join(" "),
       );
     }
@@ -9065,6 +9072,7 @@ export function inventoryLogSummaries(
       peerPpcsReady: Boolean(peer?.p2pDid && peer.p2pConnection),
       peerDskReady: Boolean(peer && dskStationSerials.has(peer.serial)),
       streamSupported: isPpcsStreamSupported(device, bySerial, dskStationSerials),
+      ...(device.unboundS4RtcMetadata ? { unboundS4RtcMetadata: device.unboundS4RtcMetadata } : {}),
     };
     const key = JSON.stringify(values);
     const existing = groups.get(key);
