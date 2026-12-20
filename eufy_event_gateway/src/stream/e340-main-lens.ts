@@ -16,7 +16,8 @@ export function e340MainLensArguments(codec: VideoCodec): string[] {
   return ["-hide_banner", "-loglevel", "error", "-probesize", "2048", "-analyzeduration", "1", "-fpsprobesize", "0",
     "-f", codec === "h265" ? "hevc" : "h264", "-i", "pipe:0", "-an", "-vf",
     "crop=w='if(eq(iw,1600)*eq(ih,2200),1600,0)':h=1100:x=0:y=0", "-c:v", "libx264",
-    "-threads", "1", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "26", "-maxrate", "3M", "-bufsize", "1.5M",
+    "-threads", "1", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+    "-crf", "26", "-maxrate", "3M", "-bufsize", "1.5M",
     "-x264-params", "repeat-headers=1:keyint=10", "-f", "h264", "pipe:1"];
 }
 

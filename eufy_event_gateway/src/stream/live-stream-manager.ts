@@ -757,9 +757,9 @@ export class LiveStreamManager extends EventEmitter {
     const fresh = !view;
     if (!view) {
       const owned = new SharedLensViews(() => new VideoParameterSetCache(), spawnE340MainLensConverter,
-        terminateMediaProcess, reason => {
+        terminateMediaProcess, (reason, converterFailure) => {
           if (this.#mainLensViews.get(serial) === owned) this.#mainLensViews.delete(serial);
-          this.emit("shared-lens-closed", { model: "T8214", reason });
+          this.emit("shared-lens-closed", { model: "T8214", reason, converterFailure });
         }, admitted, 30_000, this.nowMilliseconds, ["fixed"]);
       view = owned; this.#mainLensViews.set(serial, owned);
     }
