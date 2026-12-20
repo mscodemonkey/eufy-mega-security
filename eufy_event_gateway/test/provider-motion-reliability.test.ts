@@ -74,6 +74,34 @@ async function fixture(context: TestContext, standalone = false, stationModel = 
     dispose: async () => { await provider.close(); assert.equal(network.mock.callCount(), 0); await rm(directory, { recursive: true, force: true }); } };
 }
 
+test("HB3 motion sends no command if inventory changes the camera channel during connect", async context => {
+  const refreshTimers: (() => void)[] = [];
+  const setInterval = globalThis.setInterval;
+  context.mock.method(globalThis, "setInterval", (callback: () => void, milliseconds: number) => {
+    if (milliseconds === 60_000) refreshTimers.push(callback);
+    return setInterval(callback, milliseconds);
+  });
+  const f = await fixture(context, false, "T8030");
+  const originalInventory = MegaClient.prototype.inventory;
+  context.mock.method(MegaClient.prototype, "inventory", async function (
+    this: MegaClient, ...args: Parameters<typeof originalInventory>
+  ) {
+    const inventory = await originalInventory.apply(this, args);
+    return { ...inventory, devices: inventory.devices.map(device =>
+      device.device_sn === "camera" ? { ...device, device_channel: 2 } : device) };
+  });
+  context.mock.method(FirstPartyPpcsSession.prototype, "start", async () => {
+    assert.ok(refreshTimers.length);
+    refreshTimers.at(-1)!();
+    await new Promise(resolve => setImmediate(resolve));
+  });
+  try {
+    await assert.rejects(f.provider.setCameraMotionDetection("camera", false), /route changed before dispatch/);
+    assert.equal(f.write.mock.callCount(), 0);
+    assert.equal(f.closes.length, 1);
+  } finally { await f.dispose(); }
+});
+
 test("HB2 stops live media before its owned motion session and confirms fresh inventory", async context => {
   const f = await fixture(context);
   try {
