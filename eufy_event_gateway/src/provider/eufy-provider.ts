@@ -4086,8 +4086,12 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           if (recoverOwnedPeer) {
             startupDeadline ??= performance.now() + 20_000;
             maximumDeadline ??= performance.now() + this.config.maxStreamSeconds * 1000;
+
+            // One failed T8171 start emitted its non-decodable prefix through 8.5 seconds.
+            // Leave room to observe the ensuing stall and still retry within the original budget.
+            const observationMilliseconds = recoverT8171 ? 12_000 : 6_000;
             const observed = await observeOwnedStartup(stream.output, stream.stats,
-              Math.min(recoverT8171 ? 8000 : 6000, Math.max(0, startupDeadline - performance.now())), signal);
+              Math.min(observationMilliseconds, Math.max(0, startupDeadline - performance.now())), signal);
             current();
             const replacementAllowed = recoverHb2Silence
               ? observed === "silent" && stream.stats.audioFrames === 0 && this.#startupPeerIdle(serial, peer.serial)

@@ -197,16 +197,22 @@ test("T8171 bootstrap recovery admits only an opted-in owned T8171 on HomeBase 3
 
 test("T8171 replaces one stalled undecodable source only after it has closed", async context => {
   const f = await fixture(context, true, "T8171");
-  f.control.video = true; f.control.bootstrap = false;
+  f.control.bootstrap = false;
   let release!: () => void;
   f.control.teardown = new Promise<void>(resolve => { release = resolve; f.control.release = resolve; });
   const start = f.provider.startStream("camera"); await flush();
-  context.mock.timers.tick(7999); await flush();
+  const facts = f.sessions[0]!.stats;
+  for (const [delay, normalizedFrames] of [[4500, 1], [1250, 16], [2800, 17]] as const) {
+    context.mock.timers.tick(delay);
+    facts.videoFrames = facts.videoOutputFrames = normalizedFrames;
+    context.mock.timers.tick(50);
+  }
+  context.mock.timers.tick(3299); await flush();
   assert.deepEqual(f.order, ["start"]);
   context.mock.timers.tick(1); await flush();
   assert.deepEqual(f.order, ["start", "close", "wait"]);
   assert.equal(f.published.length, 0);
-  f.control.bootstrap = true; release(); await start;
+  f.control.video = true; f.control.bootstrap = true; release(); await start;
   assert.equal(f.sessions.length, 2);
   assert.equal(f.published[0]?.[1], f.sessions[1]!.output);
 });
@@ -215,7 +221,7 @@ test("T8171 does not retry a second stalled startup", async context => {
   const f = await fixture(context, true, "T8171");
   f.control.video = true; f.control.bootstrap = false;
   const start = f.provider.startStream("camera"); await flush();
-  context.mock.timers.tick(8000); await flush();
+  context.mock.timers.tick(12000); await flush();
   context.mock.timers.tick(8000); await start;
   assert.equal(f.sessions.length, 2);
 });
@@ -231,7 +237,7 @@ for (const reason of ["disabled", "guest", "silent", "decoder-ready", "sibling"]
     f.control.video = reason !== "silent";
     f.control.bootstrap = reason === "decoder-ready";
     const start = f.provider.startStream("camera"); await flush();
-    context.mock.timers.tick(8000); await start;
+    context.mock.timers.tick(12000); await start;
     assert.equal(f.sessions.length, reason === "sibling" ? 2 : 1);
     assert.equal(f.order.includes("close"), false);
   });
