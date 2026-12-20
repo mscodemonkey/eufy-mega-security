@@ -1323,6 +1323,32 @@ test("a timed-out snapshot leaves a viewer that shares its start running", async
   }
 });
 
+test("a fresh image cannot cancel the deadline while provider admission is pending", async context => {
+  const state = new GatewayState();
+  state.registerCamera(camera);
+  const startup = Promise.withResolvers<void>();
+  const manager = new LiveStreamManager(state, {} as never, {
+    startStream: () => startup.promise,
+    async stopStream() {},
+  }, 5);
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const capture = manager.captureSnapshot(camera.serial, 5);
+    let failure: unknown;
+    void capture.catch(error => { failure = error; });
+    state.updateSnapshot(camera.serial, {
+      capturedAt: new Date().toISOString(), contentType: "image/jpeg", source: "live", revision: 1,
+    });
+    context.mock.timers.tick(5);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(String(failure), /Timed out/);
+    assert.equal(state.listenerCount("event"), 0);
+  } finally {
+    startup.resolve();
+    await manager.close();
+  }
+});
+
 test("cancels a pending snapshot promptly when the gateway closes", async () => {
   const state = new GatewayState();
   state.registerCamera(camera);
