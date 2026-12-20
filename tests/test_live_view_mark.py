@@ -24,7 +24,7 @@ def _load() -> tuple[dict, type]:
     """Load the real helpers and stream hook without a Home Assistant runtime."""
     tree = ast.parse(SOURCE.read_text())
     helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-               and node.name in {"_view_of", "_with_view", "_new_view", "_view_for", "_carries_audio"}]
+               and node.name in {"_view_of", "_with_view", "_renew_view_url", "_new_view", "_view_for", "_carries_audio"}]
     camera = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "EufyGatewayCamera")
     hooks = [node for node in camera.body if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
              and node.name in {"async_create_stream", "_async_refresh_stream_source", "_async_hold_view",
@@ -122,6 +122,21 @@ class LiveViewMarkTest(unittest.IsolatedAsyncioTestCase):
         self.stream.outputs.return_value = {"hls": object()}
         await self.camera.async_create_stream()
         self.camera._async_stream_url.assert_not_awaited()
+        self.stream.update_source.assert_not_called()
+
+    async def test_reopening_an_unavailable_hls_worker_keeps_its_pending_handover(self) -> None:
+        """A new dashboard request leaves the existing same-source handover usable."""
+        self.camera.camera = {"stream": {"state": "streaming"}}
+        self.camera.stream = self.stream
+        self.stream.available = False
+        self.stream.outputs.return_value = {"hls": object()}
+        self.stream.source = self.namespace["_with_view"](URL, "active-view", "ticket")
+        renewed = URL.replace("a.b%2Bc", "new")
+        self.camera._async_stream_url.return_value = renewed
+        await self.camera.async_create_stream()
+        self.assertEqual(parse_qs(urlsplit(self.stream.source).query), {
+            "access_token": ["new"], "view": ["active-view"], "handover": ["ticket"],
+        })
         self.stream.update_source.assert_not_called()
 
     async def test_renewal_keeps_the_same_mark_so_a_retry_cannot_take_the_call(self) -> None:

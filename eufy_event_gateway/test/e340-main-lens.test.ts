@@ -10,11 +10,14 @@ import { decode } from "jpeg-js";
 import { e340MainLensArguments, e340MainLensSnapshot, isE340StackedJpeg } from "../src/stream/e340-main-lens.js";
 
 /** Produce a labelled synthetic stack using a bounded single-thread encoder. */
-function image(height: number, format: "mjpeg" | "h264"): Buffer {
+function image(height: number, format: "mjpeg" | "h264" | "hevc"): Buffer {
+  const encoding = format === "mjpeg" ? ["-c:v", "mjpeg"] : format === "h264" ? ["-c:v", "libx264"]
+    : ["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast",
+      "-x265-params", "pools=1:frame-threads=1:log-level=error"];
   return execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
     `color=red:size=1600x${height},drawbox=x=0:y=${height / 2}:w=iw:h=${height / 2}:color=blue:t=fill`,
-    "-frames:v", "1", "-threads", "1", "-c:v", format === "mjpeg" ? "mjpeg" : "libx264",
-    "-f", format === "mjpeg" ? "image2pipe" : "h264", "pipe:1"], { maxBuffer: 8 * 1024 * 1024 });
+    "-frames:v", "1", "-threads", "1", ...encoding,
+    "-f", format === "mjpeg" ? "image2pipe" : format, "pipe:1"], { maxBuffer: 8 * 1024 * 1024 });
 }
 
 test("exact retained E340 geometry yields the main picture and rejects other stills", async () => {
@@ -41,4 +44,12 @@ test("live crop decodes as main-only H264 and rejects a different video layout",
   const refused = spawnSync("ffmpeg", e340MainLensArguments("h264"), { input: image(1100, "h264"), maxBuffer: 8 * 1024 * 1024 });
   assert.notEqual(refused.status, 0);
   assert.equal(refused.stdout.length, 0);
+});
+
+test("the compatible main lens converts ten-bit HEVC to eight-bit H264", () => {
+  const result = spawnSync("ffmpeg", e340MainLensArguments("h265"), { input: image(2200, "hevc"), maxBuffer: 8 * 1024 * 1024 });
+  assert.equal(result.status, 0, result.stderr.toString());
+  const probe = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-f", "h264", "-show_entries",
+    "stream=width,height,pix_fmt", "-of", "json", "pipe:0"], { input: result.stdout }).toString());
+  assert.deepEqual(probe.streams, [{ width: 1600, height: 1100, pix_fmt: "yuv420p" }]);
 });

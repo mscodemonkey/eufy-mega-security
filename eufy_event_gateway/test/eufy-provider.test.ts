@@ -1233,6 +1233,27 @@ test("admits T8142-Z inventory through a ready HomeBase 2", () => {
   assert.equal(summaries[0]?.streamSupported, true);
 });
 
+test("reports only the RTC field presence of each unbound S4 inventory group", () => {
+  const s4 = { device_model: "T8172", device_type: 89, category: "eufy_security", device_channel: 0 };
+  const devices = parseMegaInventory({ devices: [
+    { ...s4, device_sn: "first", parent_sn: "first", webrtc_sdk_version: "private-value",
+      signaling_servers: ["private-endpoint"] },
+    { ...s4, device_sn: "second", parent_sn: "second", signaling_servers: null },
+    { ...s4, device_sn: "third", parent_sn: "third", signaling_servers: [] },
+    { ...s4, device_sn: "attached", parent_sn: "station", webrtc_sdk_version: "private-value" },
+    { ...s4, device_sn: "other", parent_sn: "other", device_type: 88, signaling_servers: [] },
+  ] });
+  assert.equal(devices[3]?.unboundS4RtcMetadata, undefined);
+  assert.equal(devices[4]?.unboundS4RtcMetadata, undefined);
+  const groups = inventoryLogSummaries(devices, new Set())
+    .filter(group => group.unboundS4RtcMetadata !== undefined);
+  assert.deepEqual(groups.map(group => [group.count, group.streamRoute, group.streamSupported, group.unboundS4RtcMetadata]), [
+    [1, "direct", false, { sdkVersionPresent: true, signalingServersPresent: true }],
+    [2, "direct", false, { sdkVersionPresent: false, signalingServersPresent: true }],
+  ]);
+  assert.doesNotMatch(JSON.stringify(devices), /private-value|private-endpoint/);
+});
+
 test("admits T8220 inventory through a ready HomeBase 2", () => {
   const devices = parseMegaInventory({ devices: [
     {

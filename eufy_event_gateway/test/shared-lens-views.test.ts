@@ -228,3 +228,15 @@ test("a single enabled crop clears startup without a sibling and retires its sou
   assert.equal(viewer.destroyed, true);
   assert.deepEqual(reasons, ["clients_closed"]);
 });
+
+test("converter exit reports the crop failure without returning its stderr", () => {
+  const child = processFixture(), details: unknown[][] = [];
+  const view = new SharedLensViews(() => new VideoParameterSetCache(), () => child, () => {},
+    (...detail) => details.push(detail), () => true);
+  view.add("fixed", new Viewer());
+  view.input.writeHead(200, { "Content-Type": "video/h264" });
+  child.stderr!.emit("data", Buffer.from("private-canary Invalid too big or non positive size for width"));
+  child.emit("close", 1);
+  assert.deepEqual(details, [["converter_ended", "unexpected_layout"]]);
+  assert.equal(view.input.destroyed, true);
+});

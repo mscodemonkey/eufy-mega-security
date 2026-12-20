@@ -757,9 +757,9 @@ export class LiveStreamManager extends EventEmitter {
     const fresh = !view;
     if (!view) {
       const owned = new SharedLensViews(() => new VideoParameterSetCache(), spawnE340MainLensConverter,
-        terminateMediaProcess, reason => {
+        terminateMediaProcess, (reason, converterFailure) => {
           if (this.#mainLensViews.get(serial) === owned) this.#mainLensViews.delete(serial);
-          this.emit("shared-lens-closed", { model: "T8214", reason });
+          this.emit("shared-lens-closed", { model: "T8214", reason, converterFailure });
         }, admitted, 30_000, this.nowMilliseconds, ["fixed"]);
       view = owned; this.#mainLensViews.set(serial, owned);
     }
@@ -1047,12 +1047,11 @@ export class LiveStreamManager extends EventEmitter {
     this.#cancelStop(session);
     session.leases += 1;
     this.#updateState(serial, session);
-    const nextSnapshot = this.#waitForSnapshot(serial, previousRevision, timeoutMilliseconds);
+    const nextSnapshot = this.#waitForSnapshot(serial, previousRevision, timeoutMilliseconds,
+      () => this.#ensureStarted(serial, session));
 
-    // Enforce the frame deadline even when the shared provider start is pending.
     try {
-      const [snapshot] = await Promise.all([nextSnapshot.promise, this.#ensureStarted(serial, session)]);
-      return snapshot;
+      return await nextSnapshot.promise;
     } finally {
       nextSnapshot.cancel();
       session.leases -= 1;
@@ -1636,13 +1635,22 @@ export class LiveStreamManager extends EventEmitter {
     start?.reject(error);
   }
 
+  /** Keep one deadline for a fresh image and any provider admission it depends on. */
   #waitForSnapshot(
     serial: string,
     previousRevision: number,
     timeoutMilliseconds: number,
+    startSource?: () => Promise<void>,
   ): { promise: Promise<SnapshotInfo>; cancel: () => void } {
     let cleanup = () => undefined;
     const promise = new Promise<SnapshotInfo>((resolve, reject) => {
+      let ready = startSource === undefined;
+      let snapshot: SnapshotInfo | undefined;
+      const complete = (): void => {
+        if (!ready || !snapshot) return;
+        cleanup();
+        resolve(snapshot);
+      };
       const listener = (event: GatewayEvent) => {
         if (
           event.type === "snapshot-updated" &&
@@ -1650,8 +1658,8 @@ export class LiveStreamManager extends EventEmitter {
           event.snapshot.source === "live" &&
           event.snapshot.revision > previousRevision
         ) {
-          cleanup();
-          resolve(event.snapshot);
+          snapshot ??= event.snapshot;
+          complete();
         }
       };
       const timeout = setTimeout(() => {
@@ -1669,6 +1677,15 @@ export class LiveStreamManager extends EventEmitter {
       };
       this.state.on("event", listener);
       this.once("closed", closed);
+      if (startSource) {
+        void startSource().then(() => {
+          ready = true;
+          complete();
+        }, error => {
+          cleanup();
+          reject(error);
+        });
+      }
     });
     return { promise, cancel: cleanup };
   }

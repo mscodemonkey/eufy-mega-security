@@ -152,8 +152,9 @@ streams.on("warning", (error: unknown) => {
   const detail = error instanceof Error ? error.message : "Unknown media pipeline warning";
   logger.warn("media_pipeline_warning", `Camera media pipeline reported a recoverable warning: ${detail}`);
 });
-streams.on("shared-lens-closed", (detail: { model: string; reason: string }) => {
-  logger.info("shared_lens_view_closed", `model=${detail.model} reason=${detail.reason}`);
+streams.on("shared-lens-closed", (detail: { model: string; reason: string; converterFailure?: string }) => {
+  logger.info("shared_lens_view_closed", `model=${detail.model} reason=${detail.reason}`
+    + (detail.converterFailure ? ` converter_failure=${detail.converterFailure}` : ""));
 });
 streams.on("native-lens-closed", (detail: { model: string; lens: string; reason: string }) => {
   logger.info("native_lens_view_closed", `model=${detail.model} lens=${detail.lens} reason=${detail.reason}`);

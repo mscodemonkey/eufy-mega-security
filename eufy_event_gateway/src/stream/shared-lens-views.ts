@@ -18,6 +18,9 @@ export type SharedLens = "fixed" | "movable";
 export type SharedLensCloseReason = "clients_closed" | "source_ended" | "input_backlog" | "admission_changed"
   | "converter_ended" | "converter_error" | "startup_timeout";
 
+/** Allowlisted converter failure evidence for support logs. */
+export type SharedLensConverterFailure = "unexpected_layout" | "input_decode" | "output_encode" | "other";
+
 /** Manager-supplied decoder-start cache, independent for each encoded branch. */
 export interface LensOutputCache {
 
@@ -168,7 +171,7 @@ export class SharedLensViews {
     cache: () => LensOutputCache,
     private readonly createProcess: SharedLensConverterFactory,
     private readonly stopProcess: (child: ChildProcess) => void,
-    private readonly onClose: (reason: SharedLensCloseReason) => void,
+    private readonly onClose: (reason: SharedLensCloseReason, failure?: SharedLensConverterFailure) => void,
     private readonly admitted: () => boolean,
     startupMilliseconds = 30_000,
     private readonly nowMilliseconds: () => number = () => performance.now(),
@@ -208,10 +211,10 @@ export class SharedLensViews {
   }
 
   /** Idempotently retire both outputs and the one source viewer, preserving unrelated consumers. */
-  close(reason: SharedLensCloseReason = "clients_closed"): void {
+  close(reason: SharedLensCloseReason = "clients_closed", failure?: SharedLensConverterFailure): void {
     if (this.#closed) return;
     this.#closed = true; clearTimeout(this.#deadline);
-    this.onClose(reason); this.input.destroy();
+    this.onClose(reason, failure); this.input.destroy();
     const child = this.#process; this.#process = null;
     if (child) this.stopProcess(child);
     for (const lens of ["fixed", "movable"] as const) {
@@ -230,8 +233,21 @@ export class SharedLensViews {
     const fixed = child.stdout, movable = child.stdio[3];
     if (!child.stdin || !fixed || !(movable instanceof Readable)) { this.close("converter_error"); return; }
     child.stdin.on("error", () => this.close("converter_error"));
-    child.stderr?.resume();
-    child.once("error", () => this.close("converter_error")); child.once("close", () => this.close("converter_ended"));
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.subarray(0, Math.max(0, 2048 - stderr.length)).toString("utf8");
+    });
+    child.once("error", () => this.close("converter_error"));
+    child.once("close", (code: number | null) => {
+      let failure: SharedLensConverterFailure | undefined;
+      if (code !== 0) {
+        if (/Invalid too big or non positive size for width/i.test(stderr)) failure = "unexpected_layout";
+        else if (/Error while decoding|could not find codec parameters|Invalid data found when processing input/i.test(stderr)) failure = "input_decode";
+        else if (/Error while opening encoder|Error initializing output stream|Error initializing the encoder/i.test(stderr)) failure = "output_encode";
+        else failure = "other";
+      }
+      this.close("converter_ended", failure);
+    });
     fixed.on("data", (chunk: Buffer) => this.#output("fixed", chunk));
     movable.on("data", (chunk: Buffer) => this.#output("movable", chunk));
   }

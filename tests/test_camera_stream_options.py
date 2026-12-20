@@ -7,6 +7,7 @@ its execution, and the camera entity consumes the checked option at runtime.
 from __future__ import annotations
 
 import ast
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -176,8 +177,10 @@ class CameraStreamRefreshTest(unittest.IsolatedAsyncioTestCase):
         method = next(node for node in ast.walk(tree)
                       if isinstance(node, ast.AsyncFunctionDef)
                       and node.name == "_async_refresh_stream_source")
-        helpers = [node for node in tree.body if getattr(node, "name", None) in {"_view_of", "_with_view"}]
+        helpers = [node for node in tree.body
+                   if getattr(node, "name", None) in {"_view_of", "_with_view", "_renew_view_url"}]
         namespace = {"GatewayClientError": RuntimeError, "_LOGGER": Mock(), "LIVE_VIEW_QUERY": "view",
+                     "asyncio": asyncio, "STREAM_URL_RENEWAL_TIMEOUT": 0.02,
                      "parse_qsl": parse_qsl, "urlencode": urlencode, "urlsplit": urlsplit, "urlunsplit": urlunsplit}
         exec(compile(ast.Module(body=[*helpers, method], type_ignores=[]), str(CAMERA_SOURCE), "exec"), namespace)
         stream = SimpleNamespace(source="old", outputs=Mock(return_value={"hls": object()}),
@@ -281,6 +284,22 @@ class CameraStreamRefreshTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await refresh(camera, None)
         self.assertFalse(camera._stream_source_refreshing)
+
+    async def test_stalled_renewal_releases_the_stream_for_a_later_request(self):
+        """Give up an unresponsive renewal without disturbing the existing source."""
+        refresh, camera, stream, client = self._fixture()
+
+        async def stalled(_serial):
+            await asyncio.Event().wait()
+
+        client.stream_url.side_effect = stalled
+        await refresh(camera, None)
+        self.assertEqual(stream.source, "old")
+        self.assertFalse(camera._stream_source_refreshing)
+        client.stream_url.side_effect = None
+        await refresh(camera, None)
+        self.assertEqual(stream.source, "renewed")
+        stream.update_source.assert_not_called()
 
 
 class CameraStreamUrlActionTest(unittest.IsolatedAsyncioTestCase):

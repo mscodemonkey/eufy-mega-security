@@ -713,6 +713,9 @@ export interface InventoryLogSummary {
   readonly peerPpcsReady: boolean;
   readonly peerDskReady: boolean;
   readonly streamSupported: boolean;
+
+  /** Content-free S4 evidence for a specific inventory group, with no effect on admission. */
+  readonly unboundS4RtcMetadata?: MegaInventoryDevice["unboundS4RtcMetadata"];
 }
 
 /** Selects the peer that owns a camera's PPCS connection and DSK key. */
@@ -5279,8 +5282,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       const route = ppcsStreamRoute(device, this.#devices);
       const peer = route?.peer;
       const actualPeerKey = route?.homeBaseAttached && peer?.model === "T8010" ? peer.serial : null;
-      if (actualPeerKey !== peerKey || peerKey && (requested?.channel !== device.channel
-        || requested?.adminUserId !== device.adminUserId)) throw new Error("Camera motion route changed before dispatch");
+      if (actualPeerKey !== peerKey) throw new Error("Camera motion route changed before dispatch");
       if (this.#recordingPeerReserved(serial)) throw new Error("Wait for recording retrieval before changing motion detection");
       this.#assertNoModelTrial(serial);
       const soloCam = (device.deviceType === 88 && device.model === "T8171" && route?.homeBaseAttached === false)
@@ -5288,6 +5290,18 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (!route || !peer?.p2pDid || !peer.p2pConnection || device.channel === null || !device.adminUserId) {
         throw new Error("Camera motion detection control is unavailable for this camera");
       }
+      const assertDispatchBinding = (): void => {
+        current();
+        const latest = this.#devices.get(serial);
+        const latestPeer = latest && ppcsStreamRoute(latest, this.#devices)?.peer;
+        if (!requested || !latest || inventoryBindingChanged(requested, latest)
+          || !requestedRoute || !latestPeer || requestedRoute.peer.serial !== latestPeer.serial
+          || inventoryBindingChanged(requestedRoute.peer, latestPeer)
+          || requestedRoute.peer.p2pDid !== latestPeer.p2pDid) {
+          throw new Error("Camera motion route changed before dispatch");
+        }
+      };
+      assertDispatchBinding();
       if (device.model === "T8171" && !soloCam && !supportsAttachedT8171MotionDetection(
         device, route, isPpcsRouteReady(device, this.#devices, new Set(this.#dskKeys.keys())),
       )) throw new Error("Attached T8171 motion control requires a known HomeBase 3 motion setting");
@@ -5322,16 +5336,22 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         };
         const removeCleanup = scope.onAbort(retire);
         let acknowledgementTimedOut = false;
+        let dispatchBindingVerified = true;
         try {
           connections++; enterPhase("connect");
           await scope.wait(() => session.start());
           current();
           enterPhase("write");
-          await scope.wait(() => session.writeMotionDetection(enabled, scope.dispatched, "fresh-inventory"));
+          await scope.wait(() => {
+            dispatchBindingVerified = false;
+            assertDispatchBinding();
+            dispatchBindingVerified = true;
+            return session.writeMotionDetection(enabled, scope.dispatched, "fresh-inventory");
+          });
         } catch (error) {
           current();
           if (error instanceof CameraControlAcknowledgementTimeoutError) acknowledgementTimedOut = true;
-          else if (!soloCam) { failurePhase = phase; throw error; }
+          else if (!soloCam || !dispatchBindingVerified) { failurePhase = phase; throw error; }
         } finally {
           if (scope.signal.aborted) failurePhase = phase;
           enterPhase("retire");
@@ -6347,6 +6367,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           `peer_ppcs_ready=${summary.peerPpcsReady}`,
           `peer_dsk_ready=${summary.peerDskReady}`,
           `stream_supported=${summary.streamSupported}`,
+          ...(summary.unboundS4RtcMetadata ? [
+            `webrtc_sdk_version_present=${summary.unboundS4RtcMetadata.sdkVersionPresent}`,
+            `signaling_servers_present=${summary.unboundS4RtcMetadata.signalingServersPresent}`,
+          ] : []),
         ].join(" "),
       );
     }
@@ -9065,6 +9089,7 @@ export function inventoryLogSummaries(
       peerPpcsReady: Boolean(peer?.p2pDid && peer.p2pConnection),
       peerDskReady: Boolean(peer && dskStationSerials.has(peer.serial)),
       streamSupported: isPpcsStreamSupported(device, bySerial, dskStationSerials),
+      ...(device.unboundS4RtcMetadata ? { unboundS4RtcMetadata: device.unboundS4RtcMetadata } : {}),
     };
     const key = JSON.stringify(values);
     const existing = groups.get(key);

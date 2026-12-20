@@ -68,6 +68,9 @@ export interface MegaInventoryDevice {
 
   /** Content-free reason for withholding the mode, separate from reported device state. */
   readonly s340LiveModeEvidence?: S340LiveModeEvidence;
+
+  /** Field presence on an unbound S4 row. No field contents are retained. */
+  readonly unboundS4RtcMetadata?: { readonly sdkVersionPresent: boolean; readonly signalingServersPresent: boolean };
 }
 
 /** Allowlisted, validated current values retained from one Mega inventory row. */
@@ -248,6 +251,11 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
       channel,
       p2pDid: safeValue(value.p2p_did, 128),
       p2pConnection: safeValue(value.app_conn, 512) ?? safeValue(value.p2p_conn, 512),
+      ...(model === "T8172" && deviceType === 89 && (!parentSerial || parentSerial === serial)
+        ? { unboundS4RtcMetadata: {
+          sdkVersionPresent: Object.hasOwn(value, "webrtc_sdk_version"),
+          signalingServersPresent: Object.hasOwn(value, "signaling_servers"),
+        } } : {}),
       localAddress: freshestLanAddress(value),
       cipherId: integer(value.cipher_id),
       adminUserId: isRecord(value.member) ? safeValue(value.member.admin_user_id, 128) : null,
