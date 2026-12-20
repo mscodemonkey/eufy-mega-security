@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.302
+
+- Add an optional, default-off recovery for T8171 cameras on HomeBase 3 whose video stalls before the first decodable picture. The gateway can retire and replace its own connection once on the owning account.
+- Keep a pending live-view handover when Home Assistant renews the signed link for the same camera stream.
+- Enforce the fresh snapshot deadline while the camera is still connecting, without stopping an overlapping live viewer.
+
 ## 0.1.301
 
 - Fix NVR Layout camera viewers reusing an expired URL when they reopen at the same time. Both wait for the current renewal.
