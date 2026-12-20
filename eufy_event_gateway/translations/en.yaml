@@ -19,7 +19,7 @@ configuration:
     description: "Off by default. For T8210 through HomeBase 3 only, check the exact notification-owned history record for a late familiar name. Skips active views and recordings. Does not ring again or change camera settings."
   experimental_homebase_event_images:
     name: Experimental HomeBase picture recovery
-    description: Try the matching recording thumbnail when a cloud event picture is missing. Limited to T8113-Z cameras on HomeBase 3. The recovered thumbnail may have lower resolution. Leaves the last good picture in place if no exact match is available. Off by default.
+    description: Try the matching recording thumbnail when a cloud event picture is missing. Limited to qualified T8113-Z and T8214 cameras on HomeBase 3 with gateway API authentication. T8214 thumbnail recovery remains unconfirmed. The recovered thumbnail may have lower resolution. Leaves the last good picture in place if no exact match is available. Off by default.
   experimental_event_image_request:
     name: Retired event picture request test (ignored)
     description: Retired after comparison with the current Eufy app. Existing settings are accepted, but this option has no effect. Pictures use authenticated requests.
