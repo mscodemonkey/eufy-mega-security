@@ -10,7 +10,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from unittest.mock import AsyncMock, Mock
 
 
@@ -176,9 +176,10 @@ class CameraStreamRefreshTest(unittest.IsolatedAsyncioTestCase):
         method = next(node for node in ast.walk(tree)
                       if isinstance(node, ast.AsyncFunctionDef)
                       and node.name == "_async_refresh_stream_source")
-        namespace = {"GatewayClientError": RuntimeError, "_LOGGER": Mock(),
-                     "_with_view": lambda url, _view: url, "_view_of": lambda _url: None}
-        exec(compile(ast.Module(body=[method], type_ignores=[]), str(CAMERA_SOURCE), "exec"), namespace)
+        helpers = [node for node in tree.body if getattr(node, "name", None) in {"_view_of", "_with_view"}]
+        namespace = {"GatewayClientError": RuntimeError, "_LOGGER": Mock(), "LIVE_VIEW_QUERY": "view",
+                     "parse_qsl": parse_qsl, "urlencode": urlencode, "urlsplit": urlsplit, "urlunsplit": urlunsplit}
+        exec(compile(ast.Module(body=[*helpers, method], type_ignores=[]), str(CAMERA_SOURCE), "exec"), namespace)
         stream = SimpleNamespace(source="old", outputs=Mock(return_value={"hls": object()}),
                                  dynamic_stream_settings=SimpleNamespace(preload_stream=False),
                                  update_source=Mock())
@@ -228,6 +229,21 @@ class CameraStreamRefreshTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stream.source, "renewed")
                 stream.update_source.assert_not_called()
                 client.stream_url.assert_awaited_once_with("demo")
+
+    async def test_renewal_keeps_the_planned_handover_only_on_its_original_endpoint(self):
+        """Refreshing credentials preserves the ticket for its exact gateway view."""
+        for endpoint, ticket in [
+            ("http://gateway/api/cameras/cam/live.h264", "&handover=ticket"),
+            ("http://gateway/api/cameras/cam/live-native.annexb", ""),
+            ("http://other/api/cameras/cam/live.h264", ""),
+        ]:
+            with self.subTest(endpoint=endpoint):
+                refresh, camera, stream, client = self._fixture()
+                stream.source = "http://gateway/api/cameras/cam/live.h264?access_token=old&view=fixture&handover=ticket"
+                client.stream_url.return_value = endpoint + "?access_token=new"
+                await refresh(camera, None)
+                self.assertEqual(stream.source, endpoint + "?access_token=new&view=fixture" + ticket)
+                stream.update_source.assert_not_called()
 
     async def test_late_renewal_cannot_overwrite_retired_stream(self):
         """Discard replies after replacement, removal, idle transition or teardown."""

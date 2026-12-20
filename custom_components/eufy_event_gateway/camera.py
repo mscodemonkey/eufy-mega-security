@@ -688,7 +688,12 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
             if self.hass is not None and self.stream is stream and (
                 stream.outputs() or stream.dynamic_stream_settings.preload_stream
             ):
-                stream.source = _with_view(source, _view_of(stream.source))
+                previous = urlsplit(stream.source)
+                renewed = urlsplit(source)
+                ticket = (dict(parse_qsl(previous.query)).get("handover")
+                          if (previous.scheme, previous.netloc, previous.path)
+                          == (renewed.scheme, renewed.netloc, renewed.path) else None)
+                stream.source = _with_view(source, _view_of(stream.source), ticket)
         except GatewayClientError:
             _LOGGER.debug("Stream URL renewal failed, keeping the previous URL")
         finally:
