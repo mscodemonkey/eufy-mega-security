@@ -73,3 +73,18 @@ Hardware behaviour is unconfirmed. Enable the option only to test this specific
 intermittent startup problem, then use an ordinary live view. If it still fails,
 retain the complete `camera_stream_closed` line. Turn the option off to return
 to normal startup behaviour. Live audio remains separate.
+
+
+### T8171 startup recovery (experimental)
+
+The `experimental_t8171_startup_recovery` option is off by default. It applies
+to exact T8171/type 88 cameras through HomeBase 3 (T8030/type 18) on the
+owning account with gateway API authentication. The gateway can replace its
+own startup connection once if video arrives and stalls before a decodable
+picture. It waits for the first connection to close, keeps the original
+startup deadline and skips the trial while another local view or recording
+uses the station.
+
+Turn the option off to restore ordinary startup behaviour. The trial requires
+confirmation on an affected start. Live video pauses after playback begins
+are tracked separately.

@@ -203,6 +203,9 @@ export interface EufyProviderConfig {
   /** Default-off, authenticated single replacement for silent HB2 battery-camera starts. */
   readonly experimentalHb2StartupRecovery?: boolean;
 
+  /** Permit one owned replacement for the T8171 missing-bootstrap startup trial. */
+  readonly experimentalT8171StartupRecovery?: boolean;
+
   /** Default-off C31 microphone input through its existing media session. */
   readonly experimentalC31LiveTalkback?: boolean;
 
@@ -540,6 +543,23 @@ export function supportsExperimentalHb2StartupRecovery(
     && route.peer.model === "T8010" && route.peer.deviceType === 0
     && ((device.model === "T8210" && device.deviceType === 7)
       || (device.model === "T8140-Z" && device.deviceType === 14))
+    && Number.isSafeInteger(device.channel) && device.channel! >= 0 && device.channel! <= 31
+    && Boolean(device.adminUserId) && device.adminUserId === route.peer.adminUserId;
+}
+
+/**
+ * Admit the stalled-bootstrap trial only on the reported T8171 HomeBase 3 route.
+ * The caller verifies the owner session and checks that the station is idle.
+ */
+export function supportsExperimentalT8171StartupRecovery(
+  device: Pick<MegaInventoryDevice, "model" | "deviceType" | "channel" | "adminUserId">,
+  route: Pick<PpcsStreamRoute, "homeBaseAttached" | "peer"> | null,
+  enabled: boolean,
+  authenticatedOwner: boolean,
+): boolean {
+  return enabled && authenticatedOwner && route?.homeBaseAttached === true
+    && device.model === "T8171" && device.deviceType === 88
+    && route.peer.model === "T8030" && route.peer.deviceType === 18
     && Number.isSafeInteger(device.channel) && device.channel! >= 0 && device.channel! <= 31
     && Boolean(device.adminUserId) && device.adminUserId === route.peer.adminUserId;
 }
@@ -3954,8 +3974,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     } finally { try { await release?.(); } finally { this.#nvrLiveJobs.delete(station.serial); } }
   }
 
-  /** Decline early HB2 replacement while another local media owner uses the station. */
-  #hb2StartupPeerIdle(serial: string, stationSerial: string): boolean {
+  /** Decline early replacement while another local media owner uses the station. */
+  #startupPeerIdle(serial: string, stationSerial: string): boolean {
     if (this.#recordingPeerReserved(serial)) return false;
     for (const map of [this.#ppcsStreams, this.#streamStarts]) {
       for (const other of map.keys()) {
@@ -3995,16 +4015,27 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       const recoverHb2Silence = supportsExperimentalHb2StartupRecovery(device, route,
         this.config.experimentalHb2StartupRecovery === true, this.config.apiAuthenticationConfigured === true
           && this.#client.isAuthenticated)
-        && this.#hb2StartupPeerIdle(serial, peer.serial);
-      const recoverOwnedPeer = recoverHb2Silence || route.homeBaseAttached && peer.model === "T8010"
+        && this.#startupPeerIdle(serial, peer.serial);
+      const recoverT8171 = supportsExperimentalT8171StartupRecovery(device, route,
+        this.config.experimentalT8171StartupRecovery === true, this.config.apiAuthenticationConfigured === true
+          && Boolean(device.adminUserId && this.#client.isAuthenticatedUser(device.adminUserId)))
+        && this.#startupPeerIdle(serial, peer.serial) && !this.#stationOperations.has(peer.serial);
+      const startupTrial = recoverHb2Silence || recoverT8171;
+      const recoverOwnedPeer = startupTrial || route.homeBaseAttached && peer.model === "T8010"
         && device.model === "T8113-Z" && device.deviceType === 8 && device.channel === 0;
       let startupDeadline: number | undefined;
       let maximumDeadline: number | undefined;
       let replacements = 0;
       for (;;) {
         current();
-        if (recoverHb2Silence && !this.#client.isAuthenticated) throw new Error("Camera startup session authentication ended");
-        if (recoverHb2Silence && !this.#hb2StartupPeerIdle(serial, peer.serial)) throw new Error("Wait for this HomeBase's other media owner");
+        if (startupTrial && (!this.#client.isAuthenticated
+          || recoverT8171 && !this.#client.isAuthenticatedUser(device.adminUserId!))) {
+          throw new Error("Camera startup session authentication ended");
+        }
+        if (startupTrial && (!this.#startupPeerIdle(serial, peer.serial)
+          || recoverT8171 && this.#stationOperations.has(peer.serial))) {
+          throw new Error("Wait for this HomeBase's other media owner");
+        }
         if (startupDeadline !== undefined && performance.now() >= startupDeadline) throw new Error("Camera startup deadline expired");
         if (recoverOwnedPeer) {
           const fresh = this.#devices.get(serial);
@@ -4012,7 +4043,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           if (!fresh || fresh.model !== device.model || fresh.deviceType !== device.deviceType
             || fresh.channel !== device.channel || fresh.adminUserId !== device.adminUserId
             || !freshRoute?.homeBaseAttached || freshRoute.peer.serial !== peer.serial
-            || freshRoute.peer.model !== peer.model || freshRoute.peer.adminUserId !== peer.adminUserId
+            || freshRoute.peer.model !== peer.model || freshRoute.peer.deviceType !== peer.deviceType
+            || freshRoute.peer.adminUserId !== peer.adminUserId
             || freshRoute.peer.p2pDid !== peer.p2pDid || freshRoute.peer.p2pConnection !== peer.p2pConnection) {
             throw new Error("Camera startup route changed before peer recovery");
           }
@@ -4054,13 +4086,22 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           if (recoverOwnedPeer) {
             startupDeadline ??= performance.now() + 20_000;
             maximumDeadline ??= performance.now() + this.config.maxStreamSeconds * 1000;
+
+            // One failed T8171 start emitted its non-decodable prefix through 8.5 seconds.
+            // Leave room to observe the ensuing stall and still retry within the original budget.
+            const observationMilliseconds = recoverT8171 ? 12_000 : 6_000;
             const observed = await observeOwnedStartup(stream.output, stream.stats,
-              Math.min(6000, Math.max(0, startupDeadline - performance.now())), signal);
+              Math.min(observationMilliseconds, Math.max(0, startupDeadline - performance.now())), signal);
             current();
             const replacementAllowed = recoverHb2Silence
-              ? observed === "silent" && stream.stats.audioFrames === 0 && this.#hb2StartupPeerIdle(serial, peer.serial)
-              : observed === "silent" || observed === "unacknowledged" || observed === "stalled";
-            if (replacementAllowed && replacements < (recoverHb2Silence ? 1 : 2) && startupDeadline - performance.now() > 500) {
+              ? observed === "silent" && stream.stats.audioFrames === 0 && this.#startupPeerIdle(serial, peer.serial)
+              : recoverT8171
+                ? observed === "stalled" && this.#client.isAuthenticatedUser(device.adminUserId!)
+                  && this.#startupPeerIdle(serial, peer.serial)
+                  && !this.#stationOperations.has(peer.serial)
+                  && !hasDecoderReadyKeyframe(stream.stats.videoCodec, stream.stats.videoNalTypes)
+                : observed === "silent" || observed === "unacknowledged" || observed === "stalled";
+            if (replacementAllowed && replacements < (startupTrial ? 1 : 2) && startupDeadline - performance.now() > 500) {
               logger.info("camera_stream_peer_recovery", `model=${device.model} topology=attached attempt=${replacements + 1} reason=${observed === "silent" ? "acknowledged_no_response" : observed === "unacknowledged" ? "unacknowledged_start" : "startup_media_stall"}`);
               stream.close("replaced");
               await stream.waitUntilClosed();

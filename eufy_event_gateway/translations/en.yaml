@@ -1,4 +1,7 @@
 configuration:
+  experimental_t8171_startup_recovery:
+    name: T8171 startup recovery (experimental)
+    description: Try one fresh live connection for a T8171 through HomeBase 3 when video starts arriving, then stops before the first picture. Requires the owner account and gateway API authentication. Off by default. Hardware behaviour is unconfirmed.
   experimental_hb2_startup_recovery:
     name: Early HB2 camera startup recovery (experimental)
     description: Try one early recovery when a T8140-Z or T8210 camera through HomeBase 2 acknowledges a start but sends no video or audio. Skips other local views and recordings. Off by default. Hardware behaviour is unconfirmed.

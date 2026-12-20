@@ -1266,24 +1266,61 @@ test("starts a live viewer after the provider closes a timed-out snapshot", asyn
   await manager.close();
 });
 
-test("reports a frame timeout without an unhandled rejection during slow stream startup", async () => {
+test("a snapshot deadline releases its lease while the provider start is pending", async context => {
   const state = new GatewayState();
   state.registerCamera(camera);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let stops = 0;
   const manager = new LiveStreamManager(
     state,
     {} as never,
-    {
-      async startStream() {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      },
-      async stopStream() {},
-    },
+    { startStream: () => pending, async stopStream() { stops += 1; } },
     5,
   );
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const failed = assert.rejects(manager.captureSnapshot(camera.serial, 5), /Timed out waiting for a fresh camera frame/);
+    context.mock.timers.tick(5);
+    await failed;
+    assert.equal(state.listenerCount("event"), 0);
+    context.mock.timers.tick(5);
+    assert.equal(stops, 1);
+  } finally {
+    release();
+    await manager.close();
+  }
+});
 
-  await assert.rejects(manager.captureSnapshot(camera.serial, 5), /Timed out waiting for a fresh camera frame/);
-  assert.equal(state.listenerCount("event"), 0);
-  await manager.close();
+test("a timed-out snapshot leaves a viewer that shares its start running", async context => {
+  const state = new GatewayState();
+  state.registerCamera(camera);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let stops = 0;
+  const manager = new LiveStreamManager(
+    state,
+    {} as never,
+    { startStream: () => pending, async stopStream() { stops += 1; } },
+    5,
+  );
+  const response = new PassThrough() as unknown as ServerResponse;
+  response.writeHead = (() => response) as ServerResponse["writeHead"];
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const failed = assert.rejects(manager.captureSnapshot(camera.serial, 5), /Timed out/);
+    const view = manager.addClient(camera.serial, response);
+    context.mock.timers.tick(5);
+    await failed;
+    context.mock.timers.tick(5);
+    assert.equal(stops, 0);
+    release();
+    await view;
+    assert.equal(state.getCamera(camera.serial).stream.state, "starting");
+  } finally {
+    release();
+    await manager.close();
+  }
 });
 
 test("cancels a pending snapshot promptly when the gateway closes", async () => {

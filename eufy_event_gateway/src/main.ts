@@ -98,6 +98,7 @@ if (config.provider === "simulated") {
     homeBaseLocalAddresses: config.homeBaseLocalAddresses ?? [],
     experimentalModelControls: config.experimentalModelControls,
     experimentalHb2StartupRecovery: config.experimentalHb2StartupRecovery,
+    experimentalT8171StartupRecovery: config.experimentalT8171StartupRecovery,
     experimentalE30Locks: config.experimentalE30Locks,
     experimentalNvrLive: config.experimentalNvrLive,
     experimentalT8420Live: config.experimentalT8420Live,
