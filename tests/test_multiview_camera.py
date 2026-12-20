@@ -235,12 +235,11 @@ class MultiViewCameraTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cached.source, "signed-grid")
                 coordinator.client.multiview_stream_url.assert_awaited_once_with("nvr", doorbell=True)
 
-    async def test_reopen_preserves_active_recording_preload_and_existing_refresh(self):
-        """Renewal cannot replace a live consumer's source or start a second credential request."""
-        cases = (({"hls": object()}, True, False, False), ({"recorder": object()}, False, False, False),
-                 ({}, False, True, False), ({}, False, False, True))
-        for outputs, available, preload, refreshing in cases:
-            with self.subTest(preload=preload, refreshing=refreshing, outputs=list(outputs)):
+    async def test_reopen_preserves_active_recording_and_preload(self):
+        """Renewal cannot replace a live consumer's source."""
+        cases = (({"hls": object()}, True, False), ({"recorder": object()}, False, False), ({}, False, True))
+        for outputs, available, preload in cases:
+            with self.subTest(preload=preload, outputs=list(outputs)):
                 env = namespace()
                 coordinator = self.coordinator()
                 entity = env["EufyGatewayMultiViewCamera"](coordinator, "nvr")
@@ -248,10 +247,40 @@ class MultiViewCameraTests(unittest.IsolatedAsyncioTestCase):
                 cached = SimpleNamespace(source="kept-grid", outputs=lambda: outputs, available=available,
                                          dynamic_stream_settings=SimpleNamespace(preload_stream=preload))
                 entity.stream = cached
-                entity._stream_source_refreshing = refreshing
                 self.assertIs(await entity.async_create_stream(), cached)
                 self.assertEqual(cached.source, "kept-grid")
                 coordinator.client.multiview_stream_url.assert_not_awaited()
+
+    async def test_two_viewers_reopening_share_the_fresh_source(self):
+        """A second viewer waits for the first request instead of starting an expired URL."""
+        env = namespace()
+        coordinator = self.coordinator()
+        request_started = asyncio.Event()
+        response = asyncio.get_running_loop().create_future()
+
+        async def load(*args, **kwargs):
+            """Delay credential renewal until both viewers have attempted to reopen."""
+            request_started.set()
+            return await response
+
+        coordinator.client.multiview_stream_url.side_effect = load
+        entity = env["EufyGatewayMultiViewCamera"](coordinator, "nvr")
+        entity.hass = object()
+        cached = SimpleNamespace(source="expired-grid", outputs=dict, available=False,
+                                 dynamic_stream_settings=SimpleNamespace(preload_stream=False))
+        entity.stream = cached
+        first = asyncio.create_task(entity.async_create_stream())
+        await asyncio.wait_for(request_started.wait(), timeout=1)
+        second = asyncio.create_task(entity.async_create_stream())
+        try:
+            await asyncio.sleep(0)
+            self.assertFalse(second.done())
+        finally:
+            response.set_result("fresh-grid")
+            streams = await asyncio.gather(first, second)
+        self.assertEqual(streams, [cached, cached])
+        self.assertEqual(cached.source, "fresh-grid")
+        coordinator.client.multiview_stream_url.assert_awaited_once_with("nvr")
 
     async def test_reopen_failure_preserves_source_and_releases_the_refresh_guard(self):
         """A refused or timed-out renewal keeps the cached source and allows a later attempt."""
@@ -267,7 +296,7 @@ class MultiViewCameraTests(unittest.IsolatedAsyncioTestCase):
                 entity.stream = cached
                 self.assertIs(await entity.async_create_stream(), cached)
                 self.assertEqual(cached.source, "kept-grid")
-                self.assertFalse(entity._stream_source_refreshing)
+                self.assertFalse(entity._source_renewal_lock.locked())
 
 
     async def test_reopen_timeout_cancels_only_its_pending_renewal(self):
@@ -290,7 +319,7 @@ class MultiViewCameraTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await entity.async_create_stream(), cached)
         self.assertTrue(pending.cancelled())
         self.assertEqual(cached.source, "kept-grid")
-        self.assertFalse(entity._stream_source_refreshing)
+        self.assertFalse(entity._source_renewal_lock.locked())
 
     async def test_late_reopen_renewal_cannot_replace_a_new_streams_source(self):
         """A replaced HA stream keeps its own credentials when the old request completes."""
@@ -315,7 +344,7 @@ class MultiViewCameraTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await task, cached)
         self.assertEqual(cached.source, "old-grid")
         self.assertEqual(replacement.source, "replacement-grid")
-        self.assertFalse(entity._stream_source_refreshing)
+        self.assertFalse(entity._source_renewal_lock.locked())
 
 
 class MultiViewClientTests(unittest.IsolatedAsyncioTestCase):
