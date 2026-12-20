@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.303
+
+- Keep E340 main-lens playback in eight-bit H.264 compatibility format, including when the input has ten-bit video. Report an allowlisted reason if the crop process exits.
+- Cancel a pending motion-detection change if the camera's route changes before the command is sent.
+- Report whether two relevant fields are present on standalone-looking S4 inventory rows without logging their contents or changing the stream route.
+- Keep a pending handover when Home Assistant reopens an unavailable stream, and time out a stalled link renewal so later reconnects can proceed.
+- Keep the capture deadline armed when the first image arrives before the live source confirms startup.
+
 ## 0.1.302
 
 - Add an optional, default-off recovery for T8171 cameras on HomeBase 3 whose video stalls before the first decodable picture. The gateway can retire and replace its own connection once on the owning account.
