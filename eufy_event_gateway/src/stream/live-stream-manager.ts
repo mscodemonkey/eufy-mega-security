@@ -1049,12 +1049,10 @@ export class LiveStreamManager extends EventEmitter {
     this.#updateState(serial, session);
     const nextSnapshot = this.#waitForSnapshot(serial, previousRevision, timeoutMilliseconds);
 
-    // PPCS startup can outlast the frame timer. Handle an early timeout now,
-    // while still propagating it when startup settles and capture awaits it.
-    void nextSnapshot.promise.catch(() => undefined);
+    // Enforce the frame deadline even when the shared provider start is pending.
     try {
-      await this.#ensureStarted(serial, session);
-      return await nextSnapshot.promise;
+      const [snapshot] = await Promise.all([nextSnapshot.promise, this.#ensureStarted(serial, session)]);
+      return snapshot;
     } finally {
       nextSnapshot.cancel();
       session.leases -= 1;
