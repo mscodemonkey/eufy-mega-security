@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.301
+
+- Fix NVR Layout camera viewers reusing an expired URL when they reopen at the same time. Both wait for the current renewal.
+- Clarify that the Supervisor HomeBase picture-recovery option includes the authenticated E340 trial as well as qualified T8113-Z cameras.
+
 ## 0.1.300
 
 - Fix the E340 main-lens camera returning an error for retained stills. Its crop now has a separate fallback cache and shows a waiting image before the first usable crop.
