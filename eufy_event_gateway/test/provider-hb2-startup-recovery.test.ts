@@ -1,5 +1,5 @@
 /**
- * Qualifies the provider's default-off HB2 no-frame recovery with synthetic peers.
+ * Qualifies the provider's default-off HomeBase startup recovery with synthetic peers.
  * Fixtures own cloud responses, clocks and transport teardown. No real camera,
  * account or audio setting is read or changed by these ownership regressions.
  */
@@ -10,7 +10,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { MegaClient } from "../src/mega/client.js";
 import { MegaPushReceiver } from "../src/mega/push.js";
-import { EufyProvider, supportsExperimentalHb2StartupRecovery } from "../src/provider/eufy-provider.js";
+import { EufyProvider, supportsExperimentalHb2StartupRecovery, supportsExperimentalT8171StartupRecovery } from "../src/provider/eufy-provider.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
 import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
 import { HomeBasePpcsSession } from "../src/stream/homebase-ppcs.js";
@@ -28,10 +28,11 @@ async function fixture(context: TestContext, enabled = true, model = "T8140-Z") 
   context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
   context.mock.getter(MegaClient.prototype, "isAuthenticated", () => true);
   context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (owner: string) => owner === "owner");
-  const rows = [{ device_sn: "base", device_model: "T8010", device_type: 0, category: "eufy_security",
+  const hb3 = model === "T8171";
+  const rows = [{ device_sn: "base", device_model: hb3 ? "T8030" : "T8010", device_type: hb3 ? 18 : 0, category: "eufy_security",
     member: { admin_user_id: "owner" }, p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic" },
   ...["camera", "sibling"].map((serial, channel) => ({ device_sn: serial, device_model: model,
-    device_type: model === "T8210" ? 7 : 14, category: "eufy_security", parent_sn: "base",
+    device_type: hb3 ? 88 : model === "T8210" ? 7 : 14, category: "eufy_security", parent_sn: "base",
     device_channel: channel + 1, member: { admin_user_id: "owner" } }))];
   context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: rows }));
   context.mock.method(MegaClient.prototype, "dskKeys", async () => ({ base: { key: "synthetic", expiresAt: null } }));
@@ -40,14 +41,14 @@ async function fixture(context: TestContext, enabled = true, model = "T8140-Z") 
   context.mock.method(HomeBasePpcsSession.prototype, "readState", async () => ({ childParams: [] }));
   context.mock.method(FirstPartyPpcsSession.prototype, "readCameraInfo", async () => []);
   const sessions: FirstPartyPpcsSession[] = [], order: string[] = [], published: unknown[][] = [];
-  const control = { video: false, audio: false, reply: false, teardown: Promise.resolve(), release: () => {} };
+  const control = { video: false, bootstrap: true, audio: false, reply: false, teardown: Promise.resolve(), release: () => {} };
   context.mock.method(FirstPartyPpcsSession.prototype, "start", async function(this: FirstPartyPpcsSession) {
     sessions.push(this); order.push("start");
     Object.defineProperty(this, "stats", { value: { ...this.stats, camId: 1, mediaStartAcknowledged: 1, mediaStartAttempts: 1, gatewayInfoAcknowledged: 1,
       videoFrames: control.video ? 12 : 0, videoOutputFrames: control.video ? 12 : 0,
       audioFrames: control.audio ? 1 : 0, videoCodec: "h264" } });
     this.stats.commands.push(1100, ...(control.reply ? [1350] : []));
-    this.stats.videoNalTypes.push(7, 8, 5);
+    this.stats.videoNalTypes.push(...(control.bootstrap ? [7, 8, 5] : [1, 6]));
   });
   context.mock.method(FirstPartyPpcsSession.prototype, "close", function(this: FirstPartyPpcsSession) {
     order.push("close"); this.stats.closeReason = "replaced"; this.output.end();
@@ -56,7 +57,8 @@ async function fixture(context: TestContext, enabled = true, model = "T8140-Z") 
   const events = new Proxy({}, { get: (_target, key) => key === "streamStarted"
     ? (...args: unknown[]) => { published.push(args); } : () => {} }) as ProviderEvents;
   const provider = new EufyProvider({ username: "synthetic", password: "synthetic", country: "AU", persistentDirectory: directory,
-    maxStreamSeconds: 120, experimentalHb2StartupRecovery: enabled, apiAuthenticationConfigured: true });
+    maxStreamSeconds: 120, experimentalHb2StartupRecovery: enabled && !hb3,
+    experimentalT8171StartupRecovery: enabled && hb3, apiAuthenticationConfigured: true });
   await provider.start(events); await flush(); sessions.length = 0; order.length = 0;
   context.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1800000000000 });
   context.mock.method(performance, "now", () => Date.now());
@@ -178,3 +180,59 @@ test("audio arriving during observation prevents replacement", async context => 
   context.mock.timers.tick(1); await start;
   assert.equal(f.sessions.length, 1); assert.equal(f.order.includes("close"), false);
 });
+
+test("T8171 bootstrap recovery admits only an opted-in owned T8171 on HomeBase 3", () => {
+  const peer = { model: "T8030", deviceType: 18, adminUserId: "owner" };
+  const route = { homeBaseAttached: true, peer } as Parameters<typeof supportsExperimentalT8171StartupRecovery>[1];
+  const child = { model: "T8171", deviceType: 88, channel: 4, adminUserId: "owner" };
+  assert.equal(supportsExperimentalT8171StartupRecovery(child, route, true, true), true);
+  for (const change of [{ model: "T8172" }, { deviceType: 89 }, { channel: null }, { adminUserId: "guest" }]) {
+    assert.equal(supportsExperimentalT8171StartupRecovery({ ...child, ...change }, route, true, true), false);
+  }
+  assert.equal(supportsExperimentalT8171StartupRecovery(child, { homeBaseAttached: false, peer } as typeof route, true, true), false);
+  assert.equal(supportsExperimentalT8171StartupRecovery(child, { ...route!, peer: { ...route!.peer, deviceType: 27 } }, true, true), false);
+  assert.equal(supportsExperimentalT8171StartupRecovery(child, route, true, false), false);
+  assert.equal(supportsExperimentalT8171StartupRecovery(child, route, false, true), false);
+});
+
+test("T8171 replaces one stalled undecodable source only after it has closed", async context => {
+  const f = await fixture(context, true, "T8171");
+  f.control.video = true; f.control.bootstrap = false;
+  let release!: () => void;
+  f.control.teardown = new Promise<void>(resolve => { release = resolve; f.control.release = resolve; });
+  const start = f.provider.startStream("camera"); await flush();
+  context.mock.timers.tick(7999); await flush();
+  assert.deepEqual(f.order, ["start"]);
+  context.mock.timers.tick(1); await flush();
+  assert.deepEqual(f.order, ["start", "close", "wait"]);
+  assert.equal(f.published.length, 0);
+  f.control.bootstrap = true; release(); await start;
+  assert.equal(f.sessions.length, 2);
+  assert.equal(f.published[0]?.[1], f.sessions[1]!.output);
+});
+
+test("T8171 does not retry a second stalled startup", async context => {
+  const f = await fixture(context, true, "T8171");
+  f.control.video = true; f.control.bootstrap = false;
+  const start = f.provider.startStream("camera"); await flush();
+  context.mock.timers.tick(8000); await flush();
+  context.mock.timers.tick(8000); await start;
+  assert.equal(f.sessions.length, 2);
+});
+
+for (const reason of ["disabled", "guest", "silent", "decoder-ready", "sibling"] as const) {
+  test(`T8171 keeps its original source when ${reason}`, async context => {
+    const f = await fixture(context, reason !== "disabled", "T8171");
+    if (reason === "guest") context.mock.method(MegaClient.prototype, "isAuthenticatedUser", () => false);
+    if (reason === "sibling") {
+      f.control.video = true;
+      await f.provider.startStream("sibling");
+    }
+    f.control.video = reason !== "silent";
+    f.control.bootstrap = reason === "decoder-ready";
+    const start = f.provider.startStream("camera"); await flush();
+    context.mock.timers.tick(8000); await start;
+    assert.equal(f.sessions.length, reason === "sibling" ? 2 : 1);
+    assert.equal(f.order.includes("close"), false);
+  });
+}
