@@ -69,6 +69,34 @@ class ImageCacheTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await restarted.async_image("test", "snapshot-fixed", waiting), fixed)
             self.assertEqual(await restarted.async_image("test", "snapshot-movable", waiting), placeholder)
 
+    async def test_main_lens_keeps_its_own_picture_and_waiting_image(self) -> None:
+        """The E340 crop must never borrow a combined image, even after restart."""
+        placeholder = (ROOT / "waiting-image.jpg").read_bytes()
+        combined = b"\xff\xd8combined\xff\xd9"
+        cropped = b"\xff\xd8main\xff\xd9"
+        with tempfile.TemporaryDirectory() as directory:
+            cache = MODULE.CameraImageCache(Path(directory), asyncio.to_thread)
+
+            async def full() -> bytes:
+                """Supply the whole camera picture under each ordinary image key."""
+                return combined
+
+            async def main() -> bytes:
+                """Supply the independent crop returned by the gateway."""
+                return cropped
+
+            async def waiting() -> bytes:
+                """Model the gateway response before it has a retained crop."""
+                return placeholder
+
+            await cache.async_image("e340", "snapshot", full)
+            await cache.async_image("e340", "event-image", full)
+            self.assertEqual(await cache.async_image("e340", "snapshot-main", waiting), placeholder)
+            self.assertEqual(await cache.async_image("e340", "snapshot-main", main), cropped)
+            restarted = MODULE.CameraImageCache(Path(directory), asyncio.to_thread)
+            self.assertEqual(await restarted.async_image("e340", "snapshot-main", waiting), cropped)
+            self.assertEqual(await restarted.async_image("e340", "snapshot", waiting), combined)
+
     async def test_empty_failed_and_truncated_responses_never_return_nothing(self) -> None:
         """Supply a labelled picture even before the first successful capture."""
         with tempfile.TemporaryDirectory() as directory:

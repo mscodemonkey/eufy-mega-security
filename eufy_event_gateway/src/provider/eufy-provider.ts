@@ -56,7 +56,7 @@ import { setTimeout as cancellableDelay } from "node:timers/promises";
 import { createHmac, randomBytes } from "node:crypto";
 import type { EventImageCapture, EventImageContext, EventImageReferences } from "../diagnostics/event-image-capture.js";
 import { validateRecordingDate, type CameraStoredRecord, type StoredRecordingSummary } from "../stream/stored-recordings.js";
-import { EventPictureResponseError, type EventPictureSummary } from "../stream/homebase-event-picture.js";
+import { EventPictureResponseError, EventPictureUnavailableError, type EventPictureSummary } from "../stream/homebase-event-picture.js";
 import { MediaHttpError } from "../mega/media-request-diagnostic.js";
 import { pushRecordingReferenceDiagnostic, recordingPathDate } from "../mega/push-recording-reference.js";
 import { EventNameHistoryError, eventHistoryCursor, eventHistoryId, nextEventHistoryDate, type EventNameHistorySummary, type EventNameRecoveryOutcome } from "../stream/homebase-event-names.js";
@@ -8411,15 +8411,17 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       || !reference || !recordingPathDate(reference.storagePath) || age < -5_000 || age > 300_000
       || !this.#pictureOwnerCurrent(owner) || this.#panControlOperations.has(event.cameraSerial)
       || this.#recordingPeerReserved(event.cameraSerial) || (this.#pictureRecoveryCooldowns.get(owner.parent.serial) ?? 0) > performance.now()) {
-      throw new EventNameHistoryError("unavailable");
+      throw new EventPictureUnavailableError("provider_preflight");
     }
     const now = performance.now();
     for (const [peer, until] of this.#pictureRecoveryCooldowns) if (until <= now) this.#pictureRecoveryCooldowns.delete(peer);
     this.#pictureRecoveryCooldowns.set(owner.parent.serial, now + 10_000);
     if (this.#pictureRecoveryCooldowns.size > 100) this.#pictureRecoveryCooldowns.delete(this.#pictureRecoveryCooldowns.keys().next().value!);
     let bytes: Buffer | undefined;
+    let readerStarted = false;
     try {
       bytes = await this.#recordingOperation(event.cameraSerial, owner.controller.signal, async session => {
+        readerStarted = true;
         const data = await session.recoverEventPicture(reference, owner.controller.signal);
         bytes = data;
         if (!this.#pictureOwnerCurrent(owner)) throw new EventNameHistoryError("cancelled");
@@ -8427,7 +8429,14 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       }, "event_picture");
       if (!this.#pictureOwnerCurrent(owner)) throw new EventNameHistoryError("cancelled");
       return bytes;
-    } catch (error) { bytes?.fill(0); throw error; }
+    } catch (error) {
+      bytes?.fill(0);
+      if (!readerStarted && (!owner.controller.signal.aborted && this.#pictureOwnerCurrent(owner))
+        && (!(error instanceof EventNameHistoryError) || error.code === "unavailable")) {
+        throw new EventPictureUnavailableError("session_setup");
+      }
+      throw error;
+    }
   }
 
   #queuePushSnapshot(events: ProviderEvents, event: MegaPushEvent): void {
@@ -8451,7 +8460,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       const recoveryUnavailable = (error: unknown): void => {
         const codes = ["unavailable", "invalid_request", "invalid_response", "cancelled", "timeout", "busy"];
         const result = error instanceof EventNameHistoryError && codes.includes(error.code) ? error.code : "unknown";
-        logger.info("push_snapshot_recovery_unavailable", `The matching recording thumbnail could not be recovered reason=${!event.eventId ? "visit_identity_unavailable" : !event.recording ? "notification_reference_unavailable" : "matching_thumbnail_unavailable"}${!event.recording ? pushRecordingReferenceDiagnostic(event.recordingReferenceProblem, event.recordingReferenceShape) : ""} recovery_result=${result} recovery_stage=${error instanceof EventPictureResponseError ? error.pictureStage : "unknown"}`);
+        logger.info("push_snapshot_recovery_unavailable", `The matching recording thumbnail could not be recovered reason=${!event.eventId ? "visit_identity_unavailable" : !event.recording ? "notification_reference_unavailable" : "matching_thumbnail_unavailable"}${!event.recording ? pushRecordingReferenceDiagnostic(event.recordingReferenceProblem, event.recordingReferenceShape) : ""} recovery_result=${result} recovery_stage=${error instanceof EventPictureResponseError || error instanceof EventPictureUnavailableError ? error.pictureStage : "unknown"}`);
       };
       const recover = async (): Promise<{ data: Buffer }> => {
         if (!event.recording) {

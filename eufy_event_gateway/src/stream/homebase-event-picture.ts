@@ -28,6 +28,18 @@ export class EventPictureResponseError extends EventNameHistoryError {
   }
 }
 
+/**
+ * Distinguish an unavailable read from rejected data using fixed stage names.
+ * The operation retains only the stage, never the inputs or a transport error.
+ */
+export class EventPictureUnavailableError extends EventNameHistoryError {
+
+  /** @param pictureStage The stage that could not provide this operation's thumbnail. */
+  constructor(readonly pictureStage: "provider_preflight" | "session_setup" | "history_request" | "record_not_on_page") {
+    super("unavailable");
+  }
+}
+
 /** Aggregate evidence for one image, excluding its bytes, path and recording ID. */
 export interface EventPictureSummary {
   readonly scope: "one_history_thumbnail";
@@ -191,7 +203,7 @@ export class EventPictureReader {
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) { abort(); return; }
       try { this.transport.query(transaction, date, startId); }
-      catch { finish(new EventNameHistoryError("unavailable")); }
+      catch { finish(new EventPictureUnavailableError("history_request")); }
     });
   }
 
@@ -226,7 +238,7 @@ export class EventPictureReader {
           if (row.start_time.slice(0, 10) === pending.date) owned.push(row);
         }
         const row = pending.recordId === undefined ? owned[0] : owned.find(v => eventHistoryId(v.record_id) === pending.recordId);
-        if (!row) throw new EventNameHistoryError("unavailable");
+        if (!row) throw new EventPictureUnavailableError("record_not_on_page");
         if (pending.expectedPath !== undefined && row.storage_path !== pending.expectedPath) throw new EventNameHistoryError("invalid_response");
         const path = row.thumb_path;
         if (typeof path !== "string" || path.length > 1024 || !/^\/[A-Za-z0-9._/-]+$/.test(path)

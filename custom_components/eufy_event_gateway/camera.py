@@ -1040,7 +1040,7 @@ class EufyGatewayMultiViewCamera(EufyStationEntity, Camera):
         Camera.__init__(self)
         self._attr_unique_id = f"{serial}_multiview_camera"
         self._h264_compatibility = h264_compatibility
-        self._stream_source_refreshing = False
+        self._source_renewal_lock = asyncio.Lock()
         self._placeholder: bytes | None = None
 
         # Raw video carries no timestamps HA can use, so it times frames on arrival.
@@ -1081,19 +1081,11 @@ class EufyGatewayMultiViewCamera(EufyStationEntity, Camera):
         """
         cached = self.stream
         stream = await super().async_create_stream()
-        if (stream is None or stream is not cached or self._stream_source_refreshing
+        if (stream is None or stream is not cached
                 or stream.dynamic_stream_settings.preload_stream or "recorder" in stream.outputs()
                 or stream.outputs() and stream.available):
             return stream
-        self._stream_source_refreshing = True
-        try:
-            source = await asyncio.wait_for(self._async_multiview_url(), timeout=STREAM_URL_RENEWAL_TIMEOUT)
-            if self.hass is not None and self.stream is stream:
-                stream.source = source
-        except (GatewayClientError, asyncio.TimeoutError):
-            _LOGGER.debug("Multi-view URL renewal failed, keeping the previous URL")
-        finally:
-            self._stream_source_refreshing = False
+        await self._async_renew_multiview_source(stream)
         return stream
 
     async def _async_doorbell_changed(self) -> None:
@@ -1158,19 +1150,24 @@ class EufyGatewayMultiViewCamera(EufyStationEntity, Camera):
         """Store a fresh URL for HA's next reconnect, without restarting a running view."""
         del now
         stream = self.stream
-        if self.hass is None or stream is None or self._stream_source_refreshing:
+        if stream is None or self._source_renewal_lock.locked():
             return
         if not stream.outputs() and not stream.dynamic_stream_settings.preload_stream:
             return
-        self._stream_source_refreshing = True
-        try:
-            source = await self._async_multiview_url()
-            if self.hass is not None and self.stream is stream:
-                stream.source = source
-        except GatewayClientError:
-            _LOGGER.debug("Multi-view URL renewal failed, keeping the previous URL")
-        finally:
-            self._stream_source_refreshing = False
+        await self._async_renew_multiview_source(stream)
+
+    async def _async_renew_multiview_source(self, stream: Stream) -> None:
+        """Share a credential renewal before an idle view can reuse its old URL."""
+        previous = stream.source
+        async with self._source_renewal_lock:
+            if self.hass is None or self.stream is not stream or stream.source != previous:
+                return
+            try:
+                source = await asyncio.wait_for(self._async_multiview_url(), timeout=STREAM_URL_RENEWAL_TIMEOUT)
+                if self.hass is not None and self.stream is stream and stream.source == previous:
+                    stream.source = source
+            except (GatewayClientError, asyncio.TimeoutError):
+                _LOGGER.debug("Multi-view URL renewal failed, keeping the previous URL")
 
 
 def _layout_choice(value: Any) -> dict[str, Any] | None:

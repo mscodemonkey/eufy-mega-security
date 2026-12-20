@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { createCipheriv } from "node:crypto";
 import test from "node:test";
 import { encode } from "jpeg-js";
-import { EventPictureReader, decodeEventPictureReply, decodeLegacyEventPictureReply, eventPictureReceiveKey, projectEventPictureSummary } from "../src/stream/homebase-event-picture.js";
+import { EventPictureReader, EventPictureUnavailableError, decodeEventPictureReply, decodeLegacyEventPictureReply, eventPictureReceiveKey, projectEventPictureSummary } from "../src/stream/homebase-event-picture.js";
 import { supportsEventPictureHistory, type MegaInventoryDevice } from "../src/provider/eufy-provider.js";
 
 const serial = "invented-child", station = "InventedParent01", date = "2026-11-02", file = "/recordings/camera0/fixture.jpg";
@@ -63,7 +63,10 @@ test("an exact history record leads to one file read and only decoded image coun
 test("sibling records, a different day and an absent requested record cannot supply the picture", async () => {
   for (const change of [{ device_sn: "sibling" }, { start_time: "2026-11-01 09:20:00" }, { record_id: 124 }]) {
     const f = fixture(), result = f.reader.read(date, "0", "123");
-    f.page([{ ...f.row, ...change }]); await assert.rejects(result, /unavailable/); assert.equal(f.imageCalls(), 0);
+    f.page([{ ...f.row, ...change }]);
+    await assert.rejects(result, error => error instanceof EventPictureUnavailableError
+      && error.code === "unavailable" && error.pictureStage === "record_not_on_page");
+    assert.equal(f.imageCalls(), 0);
   }
 });
 

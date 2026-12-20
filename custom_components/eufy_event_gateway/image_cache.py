@@ -21,6 +21,7 @@ from .client import GatewayClientError
 
 
 _LOGGER = logging.getLogger(__name__)
+_LENS_SNAPSHOTS = ("snapshot-fixed", "snapshot-movable", "snapshot-main")
 
 
 class CameraImageCache:
@@ -41,7 +42,7 @@ class CameraImageCache:
 
     async def async_image(self, serial: str, kind: str, fetch: Callable[[], Awaitable[bytes | None]]) -> bytes:
         """Return a current image, a last-good image, or the explicit waiting picture."""
-        if kind not in ("snapshot", "event-image", "snapshot-fixed", "snapshot-movable"):
+        if kind not in ("snapshot", "event-image", *_LENS_SNAPSHOTS):
             raise ValueError("Unsupported image kind")
         key = (serial, kind)
         async with self._locks.setdefault(key, asyncio.Lock()):
@@ -62,7 +63,7 @@ class CameraImageCache:
                 return data
             if previous:
                 return previous
-            if kind in ("snapshot-fixed", "snapshot-movable"):
+            if kind in _LENS_SNAPSHOTS:
                 return self._placeholder
             alternate = "snapshot" if kind == "event-image" else "event-image"
             retained = await self._load((serial, alternate))
