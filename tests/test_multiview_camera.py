@@ -53,7 +53,7 @@ class Camera:
 def namespace():
     """Compile the real multi-view class and the platform's discovery."""
     tree = ast.parse((ROOT / "camera.py").read_text())
-    names = {"EufyGatewayMultiViewCamera", "async_setup_entry", "_live_talkback_camera", "_shared_lens_profile"}
+    names = {"EufyGatewayMultiViewCamera", "async_setup_entry", "_live_talkback_camera", "_shared_lens_profile", "_async_renew_nvr_view_source"}
     def features(value=0):
         """Stand in for HA's flag type: no features is 0, streaming is 2."""
         return value

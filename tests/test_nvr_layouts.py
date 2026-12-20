@@ -106,7 +106,7 @@ def entry(unique_id, platform="fixture", domain="camera"):
 def namespace(registry):
     """Compile the real Layout camera, its restore check and the platform's discovery."""
     tree = ast.parse((ROOT / "camera.py").read_text())
-    names = {"EufyGatewayLayoutCamera", "_layout_choice", "async_setup_entry", "_live_talkback_camera", "_shared_lens_profile"}
+    names = {"EufyGatewayLayoutCamera", "_layout_choice", "async_setup_entry", "_live_talkback_camera", "_shared_lens_profile", "_async_renew_nvr_view_source"}
 
     def features(value=0):
         return value
@@ -295,6 +295,35 @@ class LayoutCameraTests(unittest.IsolatedAsyncioTestCase):
         self.client.nvr_layout.side_effect = GatewayError("The NVR has no free call for the layout", status=409)
         self.assertIs(await camera.async_create_stream(), stream)
         self.assertEqual(stream.source, "old", "a refusal keeps the previous URL; the gateway refuses the open itself")
+
+    async def test_overlapping_layout_opens_wait_for_the_fresh_url(self):
+        """Both viewers receive fresh credentials from one retained layout request."""
+        camera = self.entity()
+        await camera.async_set_nvr_layout(["camera.cam1"])
+        stream = await camera.async_create_stream()
+        stream.source = "expired"
+        started = asyncio.Event()
+        response = asyncio.get_running_loop().create_future()
+
+        async def renew(*args):
+            """Hold the credential request until the other viewer attempts to open."""
+            started.set()
+            return await response
+
+        self.client.nvr_layout.reset_mock()
+        self.client.nvr_layout.side_effect = renew
+        first = asyncio.create_task(camera.async_create_stream())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        second = asyncio.create_task(camera.async_create_stream())
+        try:
+            await asyncio.sleep(0)
+            self.assertFalse(second.done())
+        finally:
+            response.set_result({**answer(), "url": "fresh"})
+            streams = await asyncio.gather(first, second)
+        self.assertEqual(streams, [stream, stream])
+        self.assertEqual(stream.source, "fresh")
+        self.client.nvr_layout.assert_awaited_once()
 
     async def test_choosing_no_cameras_stops_the_picture_and_asks_the_gateway_nothing(self):
         camera = self.entity()
