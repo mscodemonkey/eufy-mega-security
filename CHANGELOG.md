@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.300
+
+- Fix the E340 main-lens camera returning an error for retained stills. Its crop now has a separate fallback cache and shows a waiting image before the first usable crop.
+- Fix overlapping Home Assistant requests for an idle NVR multi-view returning its expired stream URL while a replacement is still being fetched.
+- Distinguish unavailable HomeBase event-picture recovery stages in the existing log, including when no matching recording is on the history page. Thumbnail recovery on the affected E340 remains unconfirmed.
+
 ## 0.1.299
 
 - Add fullscreen digital zoom to the live view card, with pinch, pan, mouse wheel and keyboard controls. Thanks to Erin A. (@easilo) for the contribution.
