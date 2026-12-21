@@ -10,7 +10,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { MegaClient } from "../src/mega/client.js";
 import { MegaPushReceiver } from "../src/mega/push.js";
-import { EufyProvider, supportsExperimentalHb2StartupRecovery, supportsExperimentalT8171StartupRecovery } from "../src/provider/eufy-provider.js";
+import { EufyProvider, supportsExperimentalHb2StartupRecovery, supportsExperimentalT8171StartupRecovery, supportsExperimentalT8210Hb3StartupRecovery } from "../src/provider/eufy-provider.js";
 import type { CameraIdentity } from "../src/domain/types.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
 import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
@@ -23,18 +23,19 @@ async function flush(): Promise<void> {
 }
 
 /** Own one provider, two child routes and independently controllable teardown. */
-async function fixture(context: TestContext, enabled = true, model = "T8140-Z", talkback = false) {
+async function fixture(context: TestContext, enabled = true, model = "T8140-Z", talkback = false, useHb3 = false) {
   const directory = await mkdtemp(join(tmpdir(), "hb2-startup-"));
   context.mock.method(globalThis, "fetch", async () => { throw Error("Network forbidden"); });
   context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
   context.mock.getter(MegaClient.prototype, "isAuthenticated", () => true);
   context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (owner: string) => owner === "owner");
-  const hb3 = model === "T8171";
+  const t8210Hb3 = model === "T8210" && useHb3;
+  const hb3 = model === "T8171" || t8210Hb3;
   const rows = [{ device_sn: "base", device_model: hb3 ? "T8030" : "T8010", device_type: hb3 ? 18 : 0, category: "eufy_security",
     member: { admin_user_id: "owner" }, p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic" },
   ...["camera", "sibling"].map((serial, channel) => ({ device_sn: serial, device_model: model,
-    device_type: hb3 ? 88 : model === "T8210" ? 7 : 14, category: "eufy_security", parent_sn: "base",
-    device_channel: channel + 1, member: { admin_user_id: "owner" },
+    device_type: model === "T8171" ? 88 : model === "T8210" ? 7 : 14, category: "eufy_security", parent_sn: "base",
+    device_channel: channel + (t8210Hb3 ? 4 : 1), member: { admin_user_id: "owner" },
     ...(talkback ? { params: [{ param_type: 1241, param_value: "1" }] } : {}) }))];
   context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: rows }));
   context.mock.method(MegaClient.prototype, "dskKeys", async () => ({ base: { key: "synthetic", expiresAt: null } }));
@@ -43,13 +44,13 @@ async function fixture(context: TestContext, enabled = true, model = "T8140-Z", 
   context.mock.method(HomeBasePpcsSession.prototype, "readState", async () => ({ childParams: [] }));
   context.mock.method(FirstPartyPpcsSession.prototype, "readCameraInfo", async () => []);
   const sessions: FirstPartyPpcsSession[] = [], order: string[] = [], published: unknown[][] = [];
-  const control = { video: false, bootstrap: true, audio: false, reply: false, teardown: Promise.resolve(), release: () => {} };
+  const control = { result: null as number | null, video: false, bootstrap: true, audio: false, reply: false, teardown: Promise.resolve(), release: () => {} };
   context.mock.method(FirstPartyPpcsSession.prototype, "start", async function(this: FirstPartyPpcsSession) {
     sessions.push(this); order.push("start");
-    Object.defineProperty(this, "stats", { value: { ...this.stats, camId: 1, mediaStartAcknowledged: 1, mediaStartAttempts: 1, gatewayInfoAcknowledged: 1,
+    Object.defineProperty(this, "stats", { value: { ...this.stats, camId: 1, mediaStartAcknowledged: 1, mediaStartResult: control.result, mediaStartAttempts: 1, gatewayInfoAcknowledged: 1,
       videoFrames: control.video ? 12 : 0, videoOutputFrames: control.video ? 12 : 0,
       audioFrames: control.audio ? 1 : 0, videoCodec: "h264" } });
-    this.stats.commands.push(1100, ...(control.reply ? [1350] : []));
+    this.stats.commands.push(1100, ...(control.reply || control.result !== null ? [1032, 1350, 1351, 1139] : []));
     this.stats.videoNalTypes.push(...(control.bootstrap ? [7, 8, 5] : [1, 6]));
   });
   context.mock.method(FirstPartyPpcsSession.prototype, "close", function(this: FirstPartyPpcsSession) {
@@ -62,7 +63,8 @@ async function fixture(context: TestContext, enabled = true, model = "T8140-Z", 
       ? (...args: unknown[]) => { published.push(args); } : Reflect.get(target, key) ?? (() => {}) }) as unknown as ProviderEvents;
   const provider = new EufyProvider({ username: "synthetic", password: "synthetic", country: "AU", persistentDirectory: directory,
     maxStreamSeconds: 120, experimentalHb2StartupRecovery: enabled && !hb3,
-    experimentalT8171StartupRecovery: enabled && hb3, experimentalHb2LiveTalkback: talkback,
+    experimentalT8171StartupRecovery: enabled && model === "T8171",
+    experimentalT8210Hb3StartupRecovery: enabled && t8210Hb3, experimentalHb2LiveTalkback: talkback,
     apiAuthenticationConfigured: true });
   await provider.start(events); await flush(); sessions.length = 0; order.length = 0;
   context.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1800000000000 });
@@ -271,6 +273,55 @@ for (const reason of ["disabled", "guest", "silent", "decoder-ready", "sibling"]
     f.control.bootstrap = reason === "decoder-ready";
     const start = f.provider.startStream("camera"); await flush();
     context.mock.timers.tick(12000); await start;
+    assert.equal(f.sessions.length, reason === "sibling" ? 2 : 1);
+    assert.equal(f.order.includes("close"), false);
+  });
+}
+
+
+test("T8210 HomeBase 3 recovery requires the exact timeout-result and stop route", () => {
+  const peer = { model: "T8030", deviceType: 18, adminUserId: "owner" };
+  const route = { homeBaseAttached: true, peer } as Parameters<typeof supportsExperimentalT8210Hb3StartupRecovery>[1];
+  const child = { model: "T8210", deviceType: 7, channel: 4, adminUserId: "owner" };
+  assert.equal(supportsExperimentalT8210Hb3StartupRecovery(child, route, true, true), true);
+  for (const change of [{ channel: 3 }, { model: "T8210X" }, { deviceType: 8 }, { adminUserId: "guest" }]) {
+    assert.equal(supportsExperimentalT8210Hb3StartupRecovery({ ...child, ...change }, route, true, true), false);
+  }
+  assert.equal(supportsExperimentalT8210Hb3StartupRecovery(child, route, false, true), false);
+  assert.equal(supportsExperimentalT8210Hb3StartupRecovery(child, route, true, false), false);
+});
+
+test("T8210 retries a reported wait timeout once after the old connection closes", async context => {
+  const f = await fixture(context, true, "T8210", false, true);
+  f.control.result = -108;
+  let release!: () => void;
+  f.control.teardown = new Promise<void>(resolve => { release = resolve; f.control.release = resolve; });
+  const start = f.provider.startStream("camera");
+  await flush();
+  context.mock.timers.tick(6000);
+  await flush();
+  assert.deepEqual(f.order, ["start", "close", "wait"]);
+  assert.equal(f.published.length, 0);
+  release();
+  await flush();
+  context.mock.timers.tick(6000);
+  await start;
+  assert.equal(f.sessions.length, 2);
+  assert.equal(f.published[0]?.[1], f.sessions[1]!.output);
+});
+
+for (const reason of ["unknown reply", "declined", "audio", "video", "guest", "sibling"] as const) {
+  test(`T8210 does not replace a connection with ${reason}`, async context => {
+    const f = await fixture(context, true, "T8210", false, true);
+    if (reason === "guest") context.mock.method(MegaClient.prototype, "isAuthenticatedUser", () => false);
+    f.control.result = reason === "unknown reply" ? -204 : reason === "declined" ? -117 : -108;
+    f.control.video = reason === "video";
+    f.control.audio = reason === "audio";
+    const start = f.provider.startStream("camera");
+    await flush();
+    if (reason === "sibling") await f.provider.startStream("sibling");
+    context.mock.timers.tick(6000);
+    await start;
     assert.equal(f.sessions.length, reason === "sibling" ? 2 : 1);
     assert.equal(f.order.includes("close"), false);
   });

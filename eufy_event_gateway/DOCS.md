@@ -88,3 +88,16 @@ uses the station.
 Turn the option off to restore ordinary startup behaviour. The trial requires
 confirmation on an affected start. Live video pauses after playback begins
 are tracked separately.
+
+
+### T8210 HomeBase 3 startup recovery (experimental)
+
+The `experimental_t8210_hb3_startup_recovery` option is off by default. It
+applies to the T8210 on channel 4 of a T8030 HomeBase 3 on the owning account
+with gateway API authentication. If the station reports a wait timeout before
+any audio or video, the gateway can close its own connection and try once more
+within the original startup deadline. It skips the retry if another local
+view or recording uses the station.
+
+Turn the option off to restore ordinary startup behaviour. Recovery on a
+physical camera still needs confirmation.

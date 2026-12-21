@@ -45,6 +45,9 @@ export interface GatewayConfig {
   /** Default-off single recovery of a stalled T8171 start without a decodable frame. */
   readonly experimentalT8171StartupRecovery: boolean;
 
+  /** Default-off single recovery for the reported T8210 on HomeBase 3 wait timeout. */
+  readonly experimentalT8210Hb3StartupRecovery: boolean;
+
   /** Default-off E30 MQTT state and controls, requiring bearer authentication. */
   readonly experimentalE30Locks: boolean;
 
@@ -119,6 +122,9 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Gatewa
   if (experimentalHb2StartupRecovery && !apiToken) throw new Error("Experimental HB2 startup recovery requires EUFY_GATEWAY_API_TOKEN");
   const experimentalT8171StartupRecovery = captureBoolean(environment.EUFY_GATEWAY_EXPERIMENTAL_T8171_STARTUP_RECOVERY, "EUFY_GATEWAY_EXPERIMENTAL_T8171_STARTUP_RECOVERY");
   if (experimentalT8171StartupRecovery && !apiToken) throw new Error("Experimental T8171 startup recovery requires EUFY_GATEWAY_API_TOKEN");
+  const t8210RecoveryVariable = "EUFY_GATEWAY_EXPERIMENTAL_T8210_HB3_STARTUP_RECOVERY";
+  const experimentalT8210Hb3StartupRecovery = captureBoolean(environment[t8210RecoveryVariable], t8210RecoveryVariable);
+  if (experimentalT8210Hb3StartupRecovery && !apiToken) throw new Error("Experimental T8210 HomeBase 3 startup recovery requires EUFY_GATEWAY_API_TOKEN");
   const experimentalE30Locks = captureBoolean(environment.EUFY_GATEWAY_EXPERIMENTAL_E30_LOCKS, "EUFY_GATEWAY_EXPERIMENTAL_E30_LOCKS");
   if (experimentalE30Locks && !apiToken) throw new Error("Experimental E30 locks require EUFY_GATEWAY_API_TOKEN");
   const experimentalDoorbellRtc = captureBoolean(environment.EUFY_GATEWAY_EXPERIMENTAL_DOORBELL_RTC, "EUFY_GATEWAY_EXPERIMENTAL_DOORBELL_RTC");
@@ -178,6 +184,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Gatewa
     experimentalModelControls,
     experimentalHb2StartupRecovery,
     experimentalT8171StartupRecovery,
+    experimentalT8210Hb3StartupRecovery,
     experimentalE30Locks,
     experimentalNvrLive,
     experimentalT8420Live,

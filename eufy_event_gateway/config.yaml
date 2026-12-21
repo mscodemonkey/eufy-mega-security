@@ -49,6 +49,7 @@ options:
   experimental_s340_smooth_live: false
   experimental_hb2_startup_recovery: false
   experimental_t8171_startup_recovery: false
+  experimental_t8210_hb3_startup_recovery: false
 schema:
   username: str
   password: password
@@ -79,3 +80,4 @@ schema:
   experimental_s340_smooth_live: bool?
   experimental_hb2_startup_recovery: bool?
   experimental_t8171_startup_recovery: bool?
+  experimental_t8210_hb3_startup_recovery: bool?
