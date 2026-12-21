@@ -272,6 +272,9 @@ export interface CameraState {
   readonly motionDetectionEnabled: boolean | null;
   readonly motionDetectionControlSupported: boolean;
   readonly guardMode: number | null;
+
+  /** The standalone mode sensor uses reported inventory without opening a control session. */
+  readonly guardModeReadOnlySupported?: boolean;
   readonly guardModeControlSupported: boolean;
   readonly guardModeRefreshSupported: boolean;
   readonly nightVisionMode: number | null;
@@ -714,6 +717,9 @@ export interface CameraIdentity {
   readonly motionDetectionEnabled?: boolean | null;
   readonly motionDetectionControlSupported?: boolean;
   readonly guardMode?: number | null;
+
+  /** Advertise a passive mode sensor independently of guard-mode controls. */
+  readonly guardModeReadOnlySupported?: boolean;
   readonly guardModeControlSupported?: boolean;
   readonly guardModeRefreshSupported?: boolean;
   readonly nightVisionMode?: number | null;

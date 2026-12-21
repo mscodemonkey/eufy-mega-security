@@ -2182,7 +2182,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       serial: device.serial, name: device.name, model: device.model, deviceType: device.deviceType, stationSerial: device.parentSerial,
       catalogueStatus: profile ? "ready_to_test" : "recognised", firmware: device.firmware, hardwareVersion: device.hardwareVersion ?? null, firmwareSubVersion: device.firmwareSubVersion ?? null,
       firmwareUpdateAvailable: device.firmwareUpdateAvailable ?? null, rssi: device.reads.rssi ?? null, audioSettings: null, reportedSettings: profile ? { streamingQualityTier: values.quality, imageFlipped: null, statusLedEnabled: null, soundDetectionEnabled: null } : null,
-      enabled: null, motionDetectionEnabled: null, guardMode: null, nightVisionMode: values.night,
+      enabled: null, motionDetectionEnabled: null, guardMode: null, guardModeReadOnlySupported: false, nightVisionMode: values.night,
       nvrPanControlSupported: !!profile && (profile.movementView === null || view === profile.movementView || view === profile.stackedView),
       directionalPanControlSupported: false,
       nvrOpticalZoomControlSupported: !!profile?.opticalZoom && (profile.movementView === null || view === profile.movementView || view === profile.stackedView),
@@ -7193,6 +7193,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         && device.adminUserId !== null
         && isPpcsRouteReady(device, this.#devices, dskPeerSerials),
       guardMode: device.reads.guardMode ?? null,
+      guardModeReadOnlySupported: this.config.experimentalModelControls === true
+        && device.model === "T81A0" && device.deviceType === 10005 && device.category === "eufy_security"
+        && route?.homeBaseAttached === false && route.peer.serial === device.serial
+        && (device.channel === null || device.channel === 0),
       guardModeControlSupported: device.reads.guardMode !== undefined
         && supportsStandaloneGuardMode(device)
         && route?.homeBaseAttached === false

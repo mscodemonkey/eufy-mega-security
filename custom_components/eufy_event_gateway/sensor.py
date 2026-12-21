@@ -49,6 +49,7 @@ async def async_setup_entry(
     known_camera_signal: set[str] = set()
     known_backup_batteries: set[str] = set()
     known_mode_stations: set[str] = set()
+    known_mode_cameras: set[str] = set()
     known_storage_stations: set[str] = set()
     known_sensors: set[str] = set()
     known_locks: set[str] = set()
@@ -95,6 +96,18 @@ async def async_setup_entry(
             )
             if entity_id is not None:
                 registry.async_remove(entity_id)
+
+        mode_camera_serials = {
+            serial
+            for serial, camera in coordinator.cameras.items()
+            if camera.get("guardModeReadOnlySupported") is True
+        } - known_mode_cameras
+        if mode_camera_serials:
+            known_mode_cameras.update(mode_camera_serials)
+            async_add_entities([
+                EufyCameraGuardModeSensor(coordinator, serial)
+                for serial in sorted(mode_camera_serials)
+            ])
 
         serials = set(coordinator.cameras) - known_cameras
         if serials:
@@ -391,6 +404,36 @@ class EufySensorSignalStrength(EufySecuritySensorEntity, SensorEntity):
         """Return the latest validated raw dBm value."""
         value = self.sensor.get("rssi")
         return value if isinstance(value, (int, float)) else None
+
+
+class EufyCameraGuardModeSensor(EufyGatewayEntity, SensorEntity):
+    """Show the standalone camera's own selected mode from account inventory.
+
+    The coordinator supplies fresh reported values. Unknown modes remain
+    unknown, and the entity never asks the camera to refresh or change modes.
+    """
+
+    _attr_translation_key = "eufy_guard_mode_sensor"
+    _attr_icon = "mdi:shield-home"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = [GUARD_MODES[0], GUARD_MODES[1], GUARD_MODES[63]]
+
+    def __init__(self, coordinator: EufyGatewayCoordinator, serial: str) -> None:
+        """Bind the passive sensor to the camera's device entry."""
+        EufyGatewayEntity.__init__(self, coordinator, serial)
+        SensorEntity.__init__(self)
+        self._attr_unique_id = f"{serial}_camera_guard_mode_read_only"
+
+    @property
+    def available(self) -> bool:
+        """Retire the live value when the gateway withdraws support."""
+        return super().available and self.camera.get("guardModeReadOnlySupported") is True
+
+    @property
+    def native_value(self) -> str | None:
+        """Return a reported Home, Away or Disarmed mode."""
+        mode = self.camera.get("guardMode")
+        return GUARD_MODES[mode] if type(mode) is int and mode in (0, 1, 63) else None
 
 
 class EufyGuardModeSensor(EufyStationEntity, SensorEntity):

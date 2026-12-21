@@ -620,6 +620,7 @@ export class GatewayState extends EventEmitter {
       motionDetectionEnabled: camera.identity.motionDetectionEnabled ?? null,
       motionDetectionControlSupported: camera.identity.motionDetectionControlSupported ?? false,
       guardMode: camera.identity.guardMode ?? null,
+      ...(camera.identity.guardModeReadOnlySupported === true ? { guardModeReadOnlySupported: true } : {}),
       guardModeControlSupported: camera.identity.guardModeControlSupported ?? false,
       guardModeRefreshSupported: camera.identity.guardModeRefreshSupported ?? false,
       nightVisionMode: camera.identity.nightVisionMode ?? null,
