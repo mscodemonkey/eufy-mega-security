@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.315
+
+- Keep both Home Assistant viewers on one replacement stream when they reopen the same idle NVR camera. (#433)
+
 ## 0.1.314
 
 - Keep a cancelled camera connection closed if its socket or a discovery reply arrives late. (#878)
