@@ -1476,6 +1476,7 @@ export class LiveStreamManager extends EventEmitter {
     session.hlsClients.clear();
     session.pendingClients.clear();
     this.#updateState(serial, session);
+    this.emit("source-ended", serial);
   }
 
   /** Stop every source and release FFmpeg processes during shutdown. */
@@ -1635,7 +1636,7 @@ export class LiveStreamManager extends EventEmitter {
     start?.reject(error);
   }
 
-  /** Keep one deadline for a fresh image and any provider admission it depends on. */
+  /** Wait for provider admission and a fresh image, or retire the wait when its source ends. */
   #waitForSnapshot(
     serial: string,
     previousRevision: number,
@@ -1646,10 +1647,12 @@ export class LiveStreamManager extends EventEmitter {
     const promise = new Promise<SnapshotInfo>((resolve, reject) => {
       let ready = startSource === undefined;
       let snapshot: SnapshotInfo | undefined;
+      let sourceEnded = false;
       const complete = (): void => {
-        if (!ready || !snapshot) return;
+        if (!ready || (!snapshot && !sourceEnded)) return;
         cleanup();
-        resolve(snapshot);
+        if (snapshot) resolve(snapshot);
+        else reject(new Error("Camera video ended before a fresh snapshot arrived"));
       };
       const listener = (event: GatewayEvent) => {
         if (
@@ -1670,13 +1673,20 @@ export class LiveStreamManager extends EventEmitter {
         cleanup();
         reject(new Error("Gateway closed while waiting for a fresh camera frame"));
       };
+      const ended = (endedSerial: string): void => {
+        if (endedSerial !== serial) return;
+        sourceEnded = true;
+        complete();
+      };
       cleanup = () => {
         clearTimeout(timeout);
         this.state.off("event", listener);
         this.off("closed", closed);
+        this.off("source-ended", ended);
       };
       this.state.on("event", listener);
       this.once("closed", closed);
+      this.on("source-ended", ended);
       if (startSource) {
         void startSource().then(() => {
           ready = true;
@@ -1791,6 +1801,7 @@ export class LiveStreamManager extends EventEmitter {
     session.hlsClients.clear();
     session.pendingClients.clear();
     this.#updateState(serial, session, error?.message ?? null);
+    this.emit("source-ended", serial);
   }
 
   #startClient(session: Session, response: VideoViewerResponse, codec: VideoCodec, bootstrap: Buffer, randomAccessQueued = false): void {
