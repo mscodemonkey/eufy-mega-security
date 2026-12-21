@@ -1,4 +1,7 @@
 configuration:
+  experimental_t8210_hb3_startup_recovery:
+    name: T8210 HomeBase 3 startup recovery (experimental)
+    description: Retry once when HomeBase 3 reports a wait timeout for a T8210 on the supported channel. Skips active station use. Requires the owner account and gateway API authentication. Off by default. Hardware behaviour is unconfirmed.
   experimental_t8171_startup_recovery:
     name: T8171 startup recovery (experimental)
     description: Try one fresh live connection for a T8171 through HomeBase 3 when video starts arriving, then stops before the first picture. Requires the owner account and gateway API authentication. Off by default. Hardware behaviour is unconfirmed.

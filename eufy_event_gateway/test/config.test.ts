@@ -189,3 +189,11 @@ test("T8171 startup recovery is off by default and requires a protected gateway"
   assert.equal(loadConfig({ EUFY_GATEWAY_EXPERIMENTAL_T8171_STARTUP_RECOVERY: "true",
     EUFY_GATEWAY_API_TOKEN: "x".repeat(32) }).experimentalT8171StartupRecovery, true);
 });
+
+
+test("T8210 HomeBase 3 startup recovery requires opt-in and API authentication", () => {
+  assert.equal(loadConfig({}).experimentalT8210Hb3StartupRecovery, false);
+  const option = { EUFY_GATEWAY_EXPERIMENTAL_T8210_HB3_STARTUP_RECOVERY: "true" };
+  assert.throws(() => loadConfig(option), /requires EUFY_GATEWAY_API_TOKEN/);
+  assert.equal(loadConfig({ ...option, EUFY_GATEWAY_API_TOKEN: "x".repeat(32) }).experimentalT8210Hb3StartupRecovery, true);
+});

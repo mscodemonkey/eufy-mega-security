@@ -3911,7 +3911,7 @@ export class FirstPartyPpcsSession {
     if (usesT8210DirectMediaStop(this.#options.channel, this.#options)
       && this.#options.purpose !== "control" && this.#options.purpose !== "passive"
       && this.stats.mediaStartAttempts === 1 && this.stats.mediaStopAttempts === 0
-      && this.stats.videoFrames === 0 && command === 1350 && frameChannel === this.#options.channel
+      && this.stats.videoFrames === 0 && type === 0 && command === 1350 && frameChannel === this.#options.channel
       && signCode === 0 && header[14] === 1 && header[15] === 0 && payload.length === 132
       && payload.subarray(4).every(value => value === 0)) {
       const result = payload.readInt32LE(0);

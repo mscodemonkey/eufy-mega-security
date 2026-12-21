@@ -99,6 +99,7 @@ if (config.provider === "simulated") {
     experimentalModelControls: config.experimentalModelControls,
     experimentalHb2StartupRecovery: config.experimentalHb2StartupRecovery,
     experimentalT8171StartupRecovery: config.experimentalT8171StartupRecovery,
+    experimentalT8210Hb3StartupRecovery: config.experimentalT8210Hb3StartupRecovery,
     experimentalE30Locks: config.experimentalE30Locks,
     experimentalNvrLive: config.experimentalNvrLive,
     experimentalT8420Live: config.experimentalT8420Live,
