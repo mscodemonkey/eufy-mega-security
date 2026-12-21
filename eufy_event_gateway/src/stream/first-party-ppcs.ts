@@ -2115,6 +2115,7 @@ export class FirstPartyPpcsSession {
    * while every session gets a maximum-duration timer and heartbeat loop.
    */
   async start(): Promise<void> {
+    if (this.#closed) throw new Error("PPCS camera lookup cancelled");
 
     // Bind an ephemeral UDP port, then try LAN and cloud lookup addresses. A
     // successful CAM_ID response means the peer is reachable, not that video
@@ -2145,6 +2146,7 @@ export class FirstPartyPpcsSession {
       observeRawSocket(this.#socket, "ppcs", "udp");
       this.#socket.on("message", (message, info) => onMessage(message, info, this.#socket));
       this.#socket.bind(0, async () => {
+        if (this.#closed) return;
         try {
           this.#socket.setRecvBufferSize(PPCS_RECEIVE_BUFFER_BYTES);
         } catch {
@@ -2174,6 +2176,9 @@ export class FirstPartyPpcsSession {
         this.#lookupTimer.unref?.();
       });
     });
+
+    // Lookup can resolve just before the owning viewer closes this session.
+    if (this.#closed) throw new Error("PPCS camera lookup cancelled");
     const maximumLifetime = (this.#options.maxSeconds ?? 30) * 1_000;
     this.#sessionDeadline = Date.now() + maximumLifetime;
     this.#liveDeadline = performance.now() + maximumLifetime;
