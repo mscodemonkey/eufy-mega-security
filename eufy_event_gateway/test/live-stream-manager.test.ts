@@ -1193,6 +1193,47 @@ test("a floodlight source cannot publish its first still under a rebound station
   }
 });
 
+test("a failed JPEG extractor can restart on the same live camera source", async () => {
+  const state = new GatewayState();
+  state.registerCamera(camera);
+  const source = new PassThrough();
+  const children: ChildProcessWithoutNullStreams[] = [];
+  const picture = Buffer.from([0xff, 0xd8, 0x01, 0xff, 0xd9]);
+  const manager = new LiveStreamManager(state, {
+    async write() {
+      return { capturedAt: new Date().toISOString(), contentType: "image/jpeg", source: "live", revision: 1 };
+    },
+  } as never, { async startStream() {}, async stopStream() {} }, 5, undefined, undefined, () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      exitCode: null, signalCode: null, kill: () => true,
+    }) as unknown as ChildProcessWithoutNullStreams;
+    children.push(child);
+    return child;
+  });
+  const bootstrap = Buffer.concat([annexBNal(0x67, 0x42, 0, 0x1f), annexBNal(0x68, 0xce),
+    annexBNal(0x65, 0xaa), annexBNal(0x41, 0xbb)]);
+  try {
+    manager.attachSource(camera.serial, source, () => "h264");
+    source.write(bootstrap);
+    assert.equal(children.length, 1);
+    children[0]!.emit("close", 1, null);
+    source.write(annexBNal(0x41, 0xcc));
+    assert.equal(children.length, 1);
+    source.write(bootstrap);
+    assert.equal(children.length, 2);
+    const updated = once(state, "event");
+    children[0]!.stdout.emit("data", picture);
+    assert.equal(state.getCamera(camera.serial).snapshot, null);
+    children[1]!.stdout.emit("data", picture);
+    await updated;
+    assert.equal(state.getCamera(camera.serial).snapshot?.revision, 1);
+    assert.equal(state.getCamera(camera.serial).stream.state, "streaming");
+  } finally {
+    await manager.close();
+  }
+});
+
 test("holds an on-demand stream until a fresh snapshot arrives", async () => {
   const state = new GatewayState();
   state.registerCamera(camera);
