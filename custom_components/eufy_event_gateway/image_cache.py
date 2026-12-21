@@ -40,27 +40,36 @@ class CameraImageCache:
         self._placeholder: bytes | None = None
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
 
-    async def async_image(self, serial: str, kind: str, fetch: Callable[[], Awaitable[bytes | None]]) -> bytes:
-        """Return a current image, a last-good image, or the explicit waiting picture."""
+    async def async_image(
+        self,
+        serial: str,
+        kind: str,
+        fetch: Callable[[], Awaitable[bytes | None]],
+        *,
+        allow_fallback: bool = True,
+    ) -> bytes:
+        """Read the gateway image and use local last-good bytes only when permitted."""
         if kind not in ("snapshot", "event-image", *_LENS_SNAPSHOTS):
             raise ValueError("Unsupported image kind")
         key = (serial, kind)
         async with self._locks.setdefault(key, asyncio.Lock()):
             if self._placeholder is None:
                 self._placeholder = await self._executor(Path(__file__).with_name("waiting-image.jpg").read_bytes)
-            previous = await self._load(key)
+            previous = await self._load(key) if allow_fallback else None
             try:
                 data = await asyncio.wait_for(fetch(), timeout=3)
             except (GatewayClientError, TimeoutError):
                 data = b""
             if usable_image(data) and data != self._placeholder:
-                if data != previous:
+                if allow_fallback and data != previous:
                     self._images[key] = data
                     try:
                         await self._executor(self._write, key, data)
                     except OSError:
                         _LOGGER.warning("Could not persist a camera fallback image")
                 return data
+            if not allow_fallback:
+                return self._placeholder
             if previous:
                 return previous
             if kind in _LENS_SNAPSHOTS:
@@ -96,6 +105,18 @@ class CameraImageCache:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+
+
+def allow_retained_fallback(camera: dict[str, Any], serial: str) -> bool:
+    """Use the gateway as the image authority for the attached T8420X."""
+    station = camera.get("stationSerial")
+    return not (
+        camera.get("model") == "T8420X"
+        and camera.get("deviceType") == 3
+        and isinstance(station, str)
+        and bool(station)
+        and station != serial
+    )
 
 
 def usable_image(data: bytes | None) -> bool:

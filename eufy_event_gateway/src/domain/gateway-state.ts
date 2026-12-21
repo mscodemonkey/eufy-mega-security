@@ -64,6 +64,20 @@ interface MutableCameraState {
   streamLastError: string | null;
 }
 
+/** Identify the attached floodlight whose cached live frames need a station binding. */
+export function guardedSnapshotStation(camera: Pick<CameraIdentity, "model" | "deviceType" | "serial" | "stationSerial">): string | null {
+  return camera.model === "T8420X" && camera.deviceType === 3
+    && camera.stationSerial && camera.stationSerial !== camera.serial ? camera.stationSerial : null;
+}
+
+/** Withhold legacy live stills while allowing same-camera event pictures. */
+export function visibleSnapshot(
+  camera: Pick<CameraIdentity, "model" | "deviceType" | "serial" | "stationSerial">, info: SnapshotInfo,
+): boolean {
+  const station = guardedSnapshotStation(camera);
+  return !station || info.source === "event" || info.liveStationSerial === station;
+}
+
 /**
  * In-memory source of truth for camera state and lifecycle events.
  *
@@ -652,7 +666,7 @@ export class GatewayState extends EventEmitter {
       doorbellPressed: camera.doorbellPressed,
       battery: camera.identity.battery ?? null,
       lastDetection: camera.lastDetection,
-      snapshot: camera.snapshot,
+      snapshot: camera.snapshot && visibleSnapshot(camera.identity, camera.snapshot) ? camera.snapshot : null,
       eventImage: camera.eventImage,
       stream: {
         state: camera.streamState,

@@ -50,6 +50,37 @@ class ImageCacheTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await restarted.async_image("synthetic", "snapshot", waiting), good)
             self.assertEqual(await restarted.async_image("synthetic", "event-image", waiting), good)
 
+    async def test_attached_t8420x_waiting_image_cannot_reveal_a_durable_fallback(self) -> None:
+        """Keep previously cached files private when the gateway withholds the still."""
+        camera = {"model": "T8420X", "deviceType": 3, "stationSerial": "station"}
+        self.assertFalse(MODULE.allow_retained_fallback(camera, "flood"))
+        self.assertTrue(MODULE.allow_retained_fallback(camera, "station"))
+        self.assertTrue(MODULE.allow_retained_fallback({**camera, "model": "T8425"}, "flood"))
+        placeholder = (ROOT / "waiting-image.jpg").read_bytes()
+        old = b"\xff\xd8old\xff\xd9"
+        current = b"\xff\xd8new\xff\xd9"
+        with tempfile.TemporaryDirectory() as directory:
+            cache = MODULE.CameraImageCache(Path(directory), asyncio.to_thread)
+
+            async def old_image() -> bytes:
+                """Seed the legacy cache as an older integration would."""
+                return old
+
+            async def waiting() -> bytes:
+                """Return the gateway's reply while no verified source is ready."""
+                return placeholder
+
+            async def trusted() -> bytes:
+                """Return a picture the gateway has approved for this camera."""
+                return current
+
+            await cache.async_image("flood", "snapshot", old_image)
+            restarted = MODULE.CameraImageCache(Path(directory), asyncio.to_thread)
+            for kind in ("snapshot", "event-image"):
+                self.assertEqual(await restarted.async_image("flood", kind, waiting, allow_fallback=False), placeholder)
+                self.assertEqual(await restarted.async_image("flood", kind, trusted, allow_fallback=False), current)
+            self.assertEqual(await restarted.async_image("flood", "snapshot", waiting), old)
+
     async def test_shared_panes_never_borrow_each_other_or_whole_camera_images(self) -> None:
         """Durable fallbacks remain in the exact pane cache after a process restart."""
         placeholder = (ROOT / "waiting-image.jpg").read_bytes()
