@@ -101,7 +101,10 @@ export function cameraDetectionKinds(
   if (eventProfile?.reason === "matched") return [...CAMERA_EVENT_PROFILES[eventProfile.profile]];
   if (device.category !== "eufy_security") return undefined;
   const model = device.model.toUpperCase();
-  if (isT8442Camera(device)) return ["motion", "person", "pet", "vehicle"];
+  if (isT8442Camera(device)) {
+    if (homeBaseAttached === true) return ["motion", "person", "pet", "vehicle", "sound"];
+    return ["motion", "person", "pet", "vehicle"];
+  }
   if (model === "T81A0" && device.deviceType === 10005 && homeBaseAttached === true) {
     return ["motion", "person", "stranger", "pet", "vehicle", "dog", "crying", "sound"];
   }

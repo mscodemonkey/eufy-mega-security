@@ -69,10 +69,13 @@ capabilities:
       connections:
         T8030:
           status: declared
-          notes: Reporter-confirmed vehicle pushes and pictures on v0.1.263. HA vehicle entity projection is implemented but still needs confirmation.
+          notes: Reporter-confirmed vehicle pushes, pictures and Home Assistant binary sensor.
         direct:
           status: declared
     sound:
       connections:
+        T8030:
+          status: declared
+          notes: Passive HomeBase 3 sound notifications appear in Home Assistant if the camera reports them. Physical E210 sound delivery is unconfirmed in issue 1067.
         direct:
           status: declared
