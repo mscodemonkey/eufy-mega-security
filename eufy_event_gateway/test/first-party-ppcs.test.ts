@@ -929,6 +929,14 @@ test("HEVC readiness waits for the first slice even when its header crosses chun
   assert.equal(normalizer.decoderReady, true);
 });
 
+test("recognizes the first slice of an HEVC clean random-access picture", () => {
+  const normalizer = new PpcsVideoStreamNormalizer();
+  normalizer.push(Buffer.from("000000014001000001420100000144010000012a0140", "hex"));
+  assert.equal(normalizer.decoderReady, false);
+  normalizer.push(Buffer.from("000000012a0180", "hex"));
+  assert.equal(normalizer.decoderReady, true);
+});
+
 test("converts a length-prefixed NAL split across PPCS video frames", () => {
   const normalizer = new PpcsVideoStreamNormalizer();
   const first = Buffer.from([0, 0, 0, 0xfc, 0x21, 0xe6, 0x03, 0x04]);
@@ -950,6 +958,27 @@ test("retains a split length prefix until the next PPCS video frame", () => {
     normalizer.push(Buffer.from([0, 3, 0x65, 0x88, 0x84])),
     Buffer.from([0, 0, 0, 1, 0x65, 0x88, 0x84]),
   );
+});
+
+test("waits for the first NAL header after a complete length prefix", () => {
+  const normalizer = new PpcsVideoStreamNormalizer();
+  assert.deepEqual(normalizer.push(Buffer.from("00000003", "hex")), Buffer.alloc(0));
+  assert.equal(normalizer.framing, "unknown");
+  assert.deepEqual(normalizer.push(Buffer.from("658884", "hex")), Buffer.from("00000001658884", "hex"));
+  assert.equal(normalizer.framing, "length-prefixed");
+});
+
+test("recognizes length-prefixed HEVC when the first VPS header is split", () => {
+  const input = Buffer.from("0000000340010c00000003420101000000034401c000000003260180", "hex");
+  const expected = Buffer.from("0000000140010c00000001420101000000014401c000000001260180", "hex");
+  for (const split of [4, 5, input.length]) {
+    const normalizer = new PpcsVideoStreamNormalizer();
+    const first = normalizer.push(input.subarray(0, split));
+    if (split < input.length) assert.deepEqual(first, Buffer.alloc(0));
+    assert.deepEqual(Buffer.concat([first, normalizer.push(input.subarray(split))]), expected);
+    assert.equal(normalizer.framing, "length-prefixed");
+    assert.equal(normalizer.decoderReady, true);
+  }
 });
 
 test("H264 setup remains H264 when a delta slice resembles a HEVC VPS", () => {

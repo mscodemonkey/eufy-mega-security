@@ -146,7 +146,7 @@ export function attachedMediaStallRecoveryAction(
   return now - lastReassertAt >= ATTACHED_MEDIA_STALL_MILLISECONDS ? "close" : "wait";
 }
 
-/** Return whether cumulative codec evidence includes configuration and an IDR. */
+/** Return whether the stream has parameter sets and a viewer-supported random-access NAL. */
 export function hasDecoderReadyKeyframe(
   codec: "h264" | "h265" | "unknown",
   nalTypes: readonly number[],
@@ -156,7 +156,7 @@ export function hasDecoderReadyKeyframe(
     return nalTypes.includes(32)
       && nalTypes.includes(33)
       && nalTypes.includes(34)
-      && (nalTypes.includes(19) || nalTypes.includes(20));
+      && nalTypes.some((type) => type >= 19 && type <= 21);
   }
   return false;
 }
@@ -1282,7 +1282,7 @@ export class PpcsVideoStreamNormalizer {
   // begun would reinterpret bytes already handed to the downstream decoder.
   #mode: "unknown" | "annexb" | "length-prefixed" = "unknown";
 
-  // At most the incomplete four-byte length prefix from the previous push.
+  // Keep up to the initial length field and one header byte until framing is known.
   #prefix = Buffer.alloc(0);
 
   // Length-prefixed NAL bodies can span several PPCS frames. Once a prefix is
@@ -1370,12 +1370,24 @@ export class PpcsVideoStreamNormalizer {
       }
       const length = data.readUInt32BE(0);
       const nalHeader = data[4];
+      const plausibleLength = length > 0 && length <= MAX_NAL_UNIT_BYTES;
+
+      // A HEVC VPS, and a TRAIL_N slice when the frame declares HEVC, both
+      // have a zero H.264 NAL type. Use the second header byte to qualify them.
+      const needsHevcHeader = length >= 2
+        && (nalHeader === 0x40 || nalHeader === 0 && this.#declaredCodec === "h265");
+      const temporalHeader = data[5];
+      if (plausibleLength && (nalHeader === undefined || needsHevcHeader && temporalHeader === undefined)) {
+        this.#prefix = Buffer.from(data);
+        return Buffer.alloc(0);
+      }
+      const singleLayerHevc = needsHevcHeader && temporalHeader !== undefined
+        && temporalHeader >= 1 && temporalHeader <= 7;
       if (
-        length === 0
-        || length > MAX_NAL_UNIT_BYTES
+        !plausibleLength
         || nalHeader === undefined
         || (nalHeader & 0x80) !== 0
-        || (nalHeader & 0x1f) === 0
+        || (nalHeader & 0x1f) === 0 && !singleLayerHevc
       ) {
         this.#mode = "annexb";
         return this.#recordNalTypes(data);
@@ -1457,7 +1469,7 @@ export class PpcsVideoStreamNormalizer {
         this.#hasH264PictureStart = true;
       }
       const h265Type = (headerByte >> 1) & 0x3f;
-      if ((h265Type === 19 || h265Type === 20) && ((data[payloadOffset + 2] ?? 0) & 0x80) !== 0) {
+      if (h265Type >= 19 && h265Type <= 21 && ((data[payloadOffset + 2] ?? 0) & 0x80) !== 0) {
         this.#hasH265PictureStart = true;
       }
       offset = payloadOffset + 1;
