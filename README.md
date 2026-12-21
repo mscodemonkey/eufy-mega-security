@@ -777,6 +777,8 @@ The exact standalone T8426/type 87 has an opt-in [Manual floodlight light entity
 
 The exact standalone T8425/type 47 and T8426/type 87 have an opt-in [brightness number](docs/T8425_CONTROLS.md). It requires the current owner account and a readable value, sends once and confirms independently. Physical brightness behaviour is unconfirmed. The same exact standalone models also have an opt-in motion-detection switch and five-step sensitivity number, with current-owner, fresh-baseline, single-write and independent-readback checks. Physical detection and sensitivity behaviour remain unconfirmed. Pan/tilt remains separate work.
 
+The Floodlight Cam E340 (T8425/type 47) paired with HomeBase 3 has opt-in manual light buttons for the owning account. The trial requires gateway API authentication and an idle, ready HomeBase connection. Physical on/off behaviour remains unconfirmed. See [#997](https://github.com/mscodemonkey/eufy-mega-security/issues/997).
+
 The app option `experimental_model_controls` is off by default. When enabled,
 open `/diagnostics`, enter your gateway token, select one camera and expand
 **Experimental model controls**. Choose **Check available controls**, select

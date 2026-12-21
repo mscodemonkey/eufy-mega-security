@@ -169,6 +169,13 @@ export function isS340ManualLightTrialRoute(route: ModelControlRoute): boolean {
     && route.channel !== null && Number.isInteger(route.channel) && route.channel >= 0 && route.channel <= 31;
 }
 
+/** Limit the E340 floodlight trial to its reported child channel on HomeBase 3. */
+function isE340FloodlightTrialRoute(route: ModelControlRoute): boolean {
+  return route.model === "T8425" && route.deviceType === 47 && route.homeBaseAttached
+    && route.peerModel === "T8030" && route.peerDeviceType === 18 && !route.selfPeer
+    && route.channel !== null && Number.isInteger(route.channel) && route.channel >= 0 && route.channel <= 31;
+}
+
 /** Identify only the L40's self-owned channel-zero timed-light route. */
 export function isL40ManualLightTrialRoute(route: ModelControlRoute): boolean {
   return route.model === "T8123" && route.deviceType === 61 && !route.homeBaseAttached
@@ -179,7 +186,8 @@ export function isL40ManualLightTrialRoute(route: ModelControlRoute): boolean {
 export function modelControlTrialActions(route: ModelControlRoute): readonly ModelControlTrial["action"][] {
   if (isL40ManualLightTrialRoute(route)) return ["manualLight"];
   if (route.homeBaseAttached) {
-    if (isE330ManualLightTrialRoute(route) || isS340ManualLightTrialRoute(route)) return ["manualLight"];
+    if (isE330ManualLightTrialRoute(route) || isS340ManualLightTrialRoute(route)
+      || isE340FloodlightTrialRoute(route)) return ["manualLight"];
     if (route.model === "T81A0" && route.deviceType === 10005 && route.peerModel === "T8030"
       && route.peerDeviceType === 18 && !route.selfPeer && route.channel !== null
       && Number.isInteger(route.channel) && route.channel >= 0 && route.channel <= 254) return ["manualLight"];
@@ -219,6 +227,8 @@ export function modelControlTrialCommand(
         open: request.enabled ? 1 : 0, type: 2, time: 60 } }) };
     if (isL40ManualLightTrialRoute(route)) return { command: 1700,
       value: JSON.stringify({ commandType: 1400, data: { type: 2, time: 60, value: request.enabled ? 1 : 0 } }) };
+    if (isE340FloodlightTrialRoute(route)) return { command: 1700,
+      value: JSON.stringify({ commandType: 1400, data: { time: 0, type: 2, value: Number(request.enabled) } }) };
     return { command: 1400, value: request.enabled };
   }
   if (request.action === "aiTracking") {
