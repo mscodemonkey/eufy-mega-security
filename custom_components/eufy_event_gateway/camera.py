@@ -775,6 +775,7 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
             ("solarConnected24h", "reported_solar_connected_24h"),
             ("antiTheftDetectionEnabled", "reported_anti_theft_detection_enabled"),
             ("spotlightEnabled", "reported_spotlight_enabled"),
+            ("manualFloodlightEnabled", "reported_manual_floodlight_enabled"),
         ):
             if isinstance(reported.get(field), bool):
                 attributes[attribute] = reported[field]

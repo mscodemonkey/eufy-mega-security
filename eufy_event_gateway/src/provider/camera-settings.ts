@@ -130,9 +130,13 @@ export function readCameraSetting(
   model: string, type: number | null, standalone: boolean, setting: CameraSettingChange["setting"],
 ): number | boolean | undefined {
   const profile = nativeProfile(model, type, standalone, setting);
-  if (!profile) return undefined;
-  if (profile.form === "attached-quality") return readS340LiveQuality(params)?.quality;
-  const rows = params.filter(row => row.param_type === profile.readParam);
+  if (profile?.form === "attached-quality") return readS340LiveQuality(params)?.quality;
+
+  // The T8426 parser reads the same override in inventory when attached.
+  // It uses a different write path, which has no attached control profile.
+  const readParam = profile?.readParam ?? (setting === "manualFloodlight" && model === "T8426" && type === 87 ? 1400 : undefined);
+  if (readParam === undefined) return undefined;
+  const rows = params.filter(row => row.param_type === readParam);
   if (rows.length !== 1) return undefined;
   const raw = rows[0]!.param_value;
   const value = typeof raw === "string" && /^(0|[1-9][0-9]*)$/.test(raw) ? Number(raw) : raw;
@@ -143,7 +147,7 @@ export function readCameraSetting(
   if (setting === "streamingQuality") return value >= 0 && value <= 3 ? value : undefined;
   if (setting === "homebaseChime" || setting === "manualFloodlight" || setting === "motionDetection") return value === 0 || value === 1 ? value === 1 : undefined;
   if (setting === "lightBrightness") return value >= 1 && value <= 100 ? value : undefined;
-  const index = profile.ladder!.indexOf(value);
+  const index = profile?.ladder?.indexOf(value) ?? -1;
   return index >= 0 ? index + 1 : undefined;
 }
 

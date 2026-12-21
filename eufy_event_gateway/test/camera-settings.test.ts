@@ -318,3 +318,18 @@ test("absolute light confirmation writes once even if the cloud baseline already
   assert.equal(reads, 2);
   assert.equal(writes, 1);
 });
+
+test("attached T8426 exposes only a supplied manual override value", () => {
+  const r = route("T8426", 87, true);
+  assert.equal(cameraSettingProfile(r, "manualFloodlight"), null);
+  for (const [value, expected] of [[0, false], ["1", true]] as const) {
+    const reported = [{ param_type: 1400, param_value: value }];
+    assert.equal(readCameraSetting(reported, "T8426", 87, false, "manualFloodlight"), expected);
+    assert.equal(safeInventoryReads(reported, 87, "T8426", false).manualFloodlightEnabled, expected);
+    assert.equal(safeInventoryReads([...reported, ...reported], 87, "T8426", false).manualFloodlightEnabled, undefined);
+  }
+  for (const param_value of ["", true, " 1", 2, null]) {
+    assert.equal(safeInventoryReads([{ param_type: 1400, param_value }], 87, "T8426", false).manualFloodlightEnabled, undefined);
+  }
+  assert.equal(safeInventoryReads([], 87, "T8426", false).manualFloodlightEnabled, undefined);
+});
