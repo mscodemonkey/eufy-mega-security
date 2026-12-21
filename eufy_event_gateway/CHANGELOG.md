@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.313
+
+- Keep an acknowledged HomeBase camera start alive until its first decodable picture or the existing deadline. (#1039)
+- Preserve manual-address discovery for live camera connections when broadcast fails. (#1069)
+- Keep a retained still's bytes paired with their matching revision and station metadata. (#1045)
+- Restart a failed snapshot converter once at the next keyframe without interrupting live video. (#1027)
+- Save only the JPEG from the requested fresh capture when saving a snapshot in Home Assistant. (#1027)
+
 ## 0.1.312
 
 - Document the reporter-confirmed T8203 guest-account doorbell press. (#1024)
