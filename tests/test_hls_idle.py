@@ -48,6 +48,7 @@ class HlsIdleTest(unittest.IsolatedAsyncioTestCase):
         self.camera._native_video = False
         self.camera._fast_native_hls = False
         self.camera._hls_idle_stream = None
+        self.camera._stream_open_lock = asyncio.Lock()
         self.camera._stream_source_refreshing = False
         self.camera.camera = {"stream": {"state": "streaming"}}
         self.original = Mock(return_value=SimpleNamespace(idle_timer=Mock()))
@@ -454,6 +455,47 @@ class HlsIdleTest(unittest.IsolatedAsyncioTestCase):
         self.camera.camera = {"hlsIdleHandoverSupported": True, "stream": {"state": "idle"}}
         self.stream.stop = AsyncMock()
         await self.camera.async_create_stream()
+        self.stream.stop.assert_awaited_once()
+
+    async def test_concurrent_reopens_keep_the_same_replacement_stream(self) -> None:
+        """A queued request must keep the replacement installed by the first viewer."""
+        self.camera.camera = {"hlsIdleHandoverSupported": True, "stream": {"state": "idle"}}
+        stop_started = asyncio.Event()
+        finish_stop = asyncio.Event()
+        replacement_created = asyncio.Event()
+        replacements = []
+
+        async def stop_old_stream():
+            """Keep a duplicate stop pending until the first replacement exists."""
+            if stop_started.is_set():
+                await replacement_created.wait()
+            else:
+                stop_started.set()
+                await finish_stop.wait()
+
+        async def create_stream():
+            """Use HA's cached stream, creating one only when the cache is empty."""
+            if self.camera.stream is None:
+                self.camera.stream = SimpleNamespace(
+                    source="fresh", add_provider=Mock(), outputs=Mock(return_value={}),
+                    available=True, dynamic_stream_settings=SimpleNamespace(preload_stream=False),
+                )
+                replacements.append(self.camera.stream)
+                replacement_created.set()
+            return self.camera.stream
+
+        self.stream.stop = AsyncMock(side_effect=stop_old_stream)
+        self.base.async_create_stream.side_effect = create_stream
+        first = asyncio.create_task(self.camera.async_create_stream())
+        await asyncio.wait_for(stop_started.wait(), 1)
+        second = asyncio.create_task(self.camera.async_create_stream())
+        await asyncio.sleep(0)
+        finish_stop.set()
+        first_stream, second_stream = await asyncio.wait_for(asyncio.gather(first, second), 1)
+
+        self.assertIs(second_stream, first_stream)
+        self.assertIs(self.camera.stream, first_stream)
+        self.assertEqual(len(replacements), 1)
         self.stream.stop.assert_awaited_once()
 
     async def test_nvr_preload_recording_and_native_panes_keep_their_owner(self) -> None:

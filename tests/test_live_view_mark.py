@@ -50,6 +50,7 @@ class LiveViewMarkTest(unittest.IsolatedAsyncioTestCase):
         self.camera._native_video = False
         self.camera._fast_native_hls = False
         self.camera._hls_idle_stream = None
+        self.camera._stream_open_lock = asyncio.Lock()
         self.camera._stream_source_refreshing = False
         self.camera.camera = {"stream": {"state": "streaming"}, "hlsIdleHandoverSupported": True}
         self.camera.hass = object()

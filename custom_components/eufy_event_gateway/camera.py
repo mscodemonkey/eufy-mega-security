@@ -356,6 +356,7 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
         self._planned_hls_handover = planned_hls_handover
         self._hls_idle_stream: Stream | None = None
         self._hls_activity: HlsViewActivity | None = None
+        self._stream_open_lock = asyncio.Lock()
         self._stream_source_refreshing = False
         self._cloud_metadata_busy = False
 
@@ -450,19 +451,20 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
         """
         cached = self.stream
 
-        # A person is coming back to a camera whose NVR call moved away. Home
-        # Assistant keeps that stream for a while, but it can only retry a view
-        # that has had its turn and holds old video. Its worker also stops for good
-        # if the source changes during a retry wait, so start a new stream instead.
-        # A native pane has its own call, which the main camera's stream state does not describe.
-        if (cached is not None and not cached.dynamic_stream_settings.preload_stream
-                and "recorder" not in cached.outputs() and not getattr(self, "_own_nvr_call", False)
-                and (self.camera.get("hlsIdleHandoverSupported") is True
-                     and self.camera.get("stream", {}).get("state") in {"idle", "stopping", "error"}
-                     or getattr(getattr(self, "_hls_activity", None), "expiring", False))):
-            await cached.stop()
-            self.stream = cached = None
-        stream = await super().async_create_stream()
+        # Retire a lost shared call before HA creates its replacement. A request
+        # queued during retirement can only retire the stream it originally saw.
+        async with self._stream_open_lock:
+            if (cached is not None and self.stream is cached
+                    and not cached.dynamic_stream_settings.preload_stream
+                    and "recorder" not in cached.outputs() and not getattr(self, "_own_nvr_call", False)
+                    and (self.camera.get("hlsIdleHandoverSupported") is True
+                         and self.camera.get("stream", {}).get("state") in {"idle", "stopping", "error"}
+                         or getattr(getattr(self, "_hls_activity", None), "expiring", False))):
+                await cached.stop()
+                if self.stream is cached:
+                    self.stream = None
+            cached = self.stream
+            stream = await super().async_create_stream()
         if stream is None:
             return stream
         preload = stream.dynamic_stream_settings.preload_stream

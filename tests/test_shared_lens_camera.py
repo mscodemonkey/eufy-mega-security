@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import __future__
 import ast
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -147,7 +148,8 @@ class SharedLensCameraTests(unittest.IsolatedAsyncioTestCase):
                 self.stream_options = {}
 
         env = namespace()
-        env.update({"EufyGatewayEntity": Entity, "Camera": Camera, "CONF_USE_WALLCLOCK_AS_TIMESTAMPS": "wallclock"})
+        env.update({"EufyGatewayEntity": Entity, "Camera": Camera, "asyncio": asyncio,
+                    "CONF_USE_WALLCLOCK_AS_TIMESTAMPS": "wallclock"})
         exec(compile(ast.Module(body=[source], type_ignores=[]), str(ROOT / "camera.py"), "exec",
                      flags=__future__.annotations.compiler_flag, dont_inherit=True), env)
         pane = env["EufyGatewaySharedLensCamera"]
