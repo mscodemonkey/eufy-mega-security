@@ -82,8 +82,14 @@ test("HomeBase close cancels a pending lookup before a late bind callback", asyn
   assert.equal(sends, 0);
 });
 
-for (const failure of ["missing", "throw"] as const) test(`HomeBase close finishes after ${failure} send completion`, async context => {
+for (const [mode, title] of [
+  ["missing", "HomeBase close finishes without a send completion"],
+  ["throw", "HomeBase close finishes when the final send throws"],
+  ["during-connect", "HomeBase connect rejects a close after the handshake reply"],
+] as const) test(title, async context => {
   context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const session = new HomeBasePpcsSession({ serial: "SYNTHETIC1234567", p2pDid: "TEST-12345678-TEST",
+    accountId: "synthetic-owner", userName: "Synthetic" });
   let socket!: Socket;
   let closes = 0;
   let sends = 0;
@@ -101,17 +107,19 @@ for (const failure of ["missing", "throw"] as const) test(`HomeBase close finish
     } else if (packet.length >= 24 && packet.readUInt16LE(12) === 1100) {
       const reply = Buffer.alloc(24); reply.set([0xf1, 0xd0, 0, 20, 0xd1, 0, 0, 0]);
       reply.write("XZYH", 8); reply.writeUInt16LE(1100, 12);
-      queueMicrotask(() => socket.emit("message", reply, { address: "127.0.0.1", port: 12345 }));
-    } else if (failure === "throw" && packet.subarray(0, 2).equals(Buffer.from([0xf1, 0xf0]))) {
+      queueMicrotask(() => {
+        socket.emit("message", reply, { address: "127.0.0.1", port: 12345 });
+        if (mode === "during-connect") session.close();
+      });
+    } else if (mode === "throw" && packet.subarray(0, 2).equals(Buffer.from([0xf1, 0xf0]))) {
       throw new Error("synthetic send failure");
     }
   });
-  const session = new HomeBasePpcsSession({ serial: "SYNTHETIC1234567", p2pDid: "TEST-12345678-TEST",
-    accountId: "synthetic-owner", userName: "Synthetic" });
-  await session.connect();
+  if (mode === "during-connect") await assert.rejects(session.connect(), /closed/);
+  else await session.connect();
   session.close(); session.close();
   const count = sends;
-  if (failure === "missing") {
+  if (mode !== "throw") {
     context.mock.timers.tick(499);
     assert.equal(closes, 0);
     context.mock.timers.tick(1);

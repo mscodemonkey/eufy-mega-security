@@ -284,6 +284,7 @@ export class HomeBasePpcsSession {
     const gatewayInfoPromise = this.#waitForGatewayInfo();
     this.#sendCommand(CMD_GATEWAY_INFO, voidPayload(STATION_CHANNEL));
     await gatewayInfoPromise;
+    if (this.#closed) throw new Error("HomeBase session is closed");
     this.#heartbeat = setInterval(() => {
       if (this.#remote) this.#send(HOMEBASE_PPCS_REQUEST_HEADERS.ping, Buffer.alloc(0), this.#remote);
     }, 5_000);
