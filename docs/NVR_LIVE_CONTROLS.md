@@ -408,6 +408,48 @@ size, which isn't known before it arrives, so `width` and `height` are null and
 the one cell is the whole picture. The map names cameras by entity, never by
 serial.
 
+### Optional Layout dashboard card
+
+Enable the NVR's **Layout** camera and **Layout** select, plus **In layout**
+for any cameras you want to choose from the dashboard. Add a Manual card and
+paste this configuration. Replace the example camera and select IDs with
+yours, including the Layout camera ID in the Markdown template.
+
+```yaml
+type: vertical-stack
+cards:
+  - type: picture-entity
+    entity: camera.nvr_layout
+    camera_view: auto
+    fit_mode: contain
+    show_state: false
+    tap_action:
+      action: more-info
+  - type: entities
+    show_header_toggle: false
+    entities:
+      - entity: select.nvr_layout
+        name: Layout
+      - entity: select.front_in_layout
+        name: Front camera
+      - entity: select.side_in_layout
+        name: Side camera
+  - type: markdown
+    content: |
+      {% for cell in state_attr('camera.nvr_layout', 'cells') or [] %}
+        {% set name = state_attr(cell.entity_id, 'friendly_name') if cell.entity_id else none %}
+      - Row {{ cell.row + 1 }}, column {{ cell.column + 1 }} · {{ name or cell.entity_id or 'Camera unavailable' }}{% if cell.lens %} ({{ cell.lens }}){% endif %}
+      {% else %}
+      Select a camera above to fill the layout.
+      {% endfor %}
+```
+
+Tap the picture to open live view. The card reads the current cell map through
+Home Assistant and shares the NVR's Layout choice with its other viewers.
+It uses the built-in [Picture entity](https://www.home-assistant.io/dashboards/picture-entity/)
+and [Vertical stack](https://www.home-assistant.io/dashboards/vertical-stack/)
+cards.
+
 **Changing it.** A new choice replaces the picture for every viewer, so the last
 choice wins: Home Assistant drops the running stream, the next view opens the
 new picture, and the map changes with it. Two dashboards asking for different
