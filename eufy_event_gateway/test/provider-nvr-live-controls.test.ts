@@ -177,6 +177,25 @@ test("104 streams with only the video flag but offers no NVR controls", async co
 });
 
 
+for (const [model, type] of [["T8E00", 301], ["T8416", 104]] as const) {
+  test(`${model} reports exact NVR camera power without enabling a switch`, async context => {
+    const value = await fixture(context, model, type);
+    const camera = () => value.state.getCamera("synthetic-camera");
+    assert.equal(camera().reportedSettings?.cameraEnabled, null);
+    for (const [raw, expected] of [["0", true], ["1", false], ["2", null]] as const) {
+      value.raw.devices[1]!.params = [{ param_type: 6250, param_value: raw }];
+      await value.refresh();
+      assert.equal(camera().reportedSettings?.cameraEnabled, expected);
+      assert.equal(camera().enableControlSupported, false);
+    }
+    value.raw.devices[1]!.params = [{ param_type: 6250, param_value: "0" }, { param_type: 6250, param_value: "0" }];
+    await value.refresh();
+    assert.equal(camera().reportedSettings?.cameraEnabled, null);
+    await assert.rejects(async () => value.provider.setCameraEnabled("synthetic-camera", false));
+    assert.deepEqual(value.writes, []);
+  });
+}
+
 test("native cache expires to unknown and refresh restores it", async context => {
   const value = await fixture(context);
   context.mock.timers.enable({ apis: ["setTimeout"] });

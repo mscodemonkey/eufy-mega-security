@@ -79,6 +79,9 @@ export interface CameraAudioSettings {
 /** Inventory configuration only, not live image orientation, lamp output or sound events. */
 export interface CameraReportedSettings {
 
+  /** NVR inventory's enabled setting, independently of stream availability and any control. */
+  readonly cameraEnabled?: boolean | null;
+
   /** T8426 manual override setting, distinct from motion-driven illumination or physical lamp output. */
   readonly manualFloodlightEnabled?: boolean | null;
 
