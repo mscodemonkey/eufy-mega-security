@@ -135,7 +135,8 @@ async def async_setup_entry(
             for serial in sorted(mode_station_serials):
                 if coordinator.stations[serial].get("guardModeControlSupported") is not True:
                     entities.append(EufyGuardModeSensor(coordinator, serial))
-                entities.append(EufyEffectiveModeSensor(coordinator, serial))
+                if coordinator.stations[serial].get("effectiveModeReadSupported") is not False:
+                    entities.append(EufyEffectiveModeSensor(coordinator, serial))
             async_add_entities(entities)
 
         storage_station_serials = {

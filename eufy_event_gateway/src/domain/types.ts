@@ -438,6 +438,9 @@ export interface HomeBaseState {
 
   /** Whether this station has an established read-only state source. */
   readonly stateReadSupported: boolean;
+
+  /** False when only the station's configured guard mode is available from inventory. */
+  readonly effectiveModeReadSupported?: boolean;
   readonly homeBaseSirenControlSupported: boolean;
   readonly connected: boolean;
   readonly guardMode: number | null;

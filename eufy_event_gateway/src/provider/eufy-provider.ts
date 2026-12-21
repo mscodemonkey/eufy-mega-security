@@ -6375,6 +6375,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         logger.info("guard_mode_metadata_observed", `model=${safeLogModel(device.model)} structure=${device.guardModeMetadataStructure}`);
       }
     }
+    this.#publishS1InventoryModes(events, devices);
     const diagnostics = inventoryDiagnostics(devices);
     const summaries = inventoryLogSummaries(devices, new Set(this.#dskKeys.keys()));
     logger.info(
@@ -6488,6 +6489,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    */
   async #handleInventoryRefreshFailure(events: ProviderEvents, failedGeneration: number, error: unknown): Promise<void> {
     if (failedGeneration !== this.#startupGeneration) return;
+    this.#publishS1InventoryModes(events, []);
     if (!this.#client.isSessionInvalidError(error)) {
       logger.warn("inventory_refresh_unavailable", `Mega read refresh unavailable: ${safeError(error)}`);
       return;
@@ -6564,6 +6566,42 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return refresh;
   }
 
+  /**
+   * Publish only the exact S1's configured mode from this inventory response.
+   * A missing or ambiguous row clears a prior reading. Station commands and
+   * effective-mode observations have independent admission and are never enabled here.
+   */
+  #publishS1InventoryModes(events: ProviderEvents, devices: readonly MegaInventoryDevice[]): void {
+    if (!this.config.experimentalModelControls) return;
+    const candidates = new Map<string, MegaInventoryDevice | null>();
+    for (const device of devices) {
+      if (candidates.has(device.serial)) candidates.set(device.serial, null);
+      else candidates.set(device.serial, device);
+    }
+
+    const updated = new Set<string>();
+    for (const device of candidates.values()) {
+      if (!device || device.model !== "T9000" || device.deviceType !== 27 || device.category !== "eufy_security"
+        || device.parentSerial && device.parentSerial !== device.serial || !validGuardMode(device.reads.guardMode ?? null)) continue;
+      const station: HomeBaseState = {
+        ...initialHomeBaseState(device, false), stateReadSupported: true, effectiveModeReadSupported: false, alarmVolume: null,
+      };
+      this.#stations.set(device.serial, station);
+      events.station(station);
+      updated.add(device.serial);
+    }
+    for (const [serial, station] of this.#stations) {
+      if (station.model !== "T9000" || updated.has(serial)) continue;
+      const device = candidates.get(serial);
+      const rebound = device && (device.model !== "T9000" || device.deviceType !== 27 || device.category !== "eufy_security");
+      if (rebound) this.#stations.delete(serial);
+      if (station.guardMode === null) continue;
+      const cleared = { ...station, guardMode: null, guardModeNames: {} };
+      if (!rebound) this.#stations.set(serial, cleared);
+      events.station(cleared);
+    }
+  }
+
   /** Reconcile current rows and publish discovery when newly found peers are ready. */
   async #runInventoryRefresh(
     events: ProviderEvents, generation: number, includeChargingDays: boolean,
@@ -6591,6 +6629,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     this.#observeE21Inventory(refreshed, generation, sequence);
     this.#nvrObserveOwners(inventory);
     this.#observeLockInventory(inventory.devices);
+    this.#publishS1InventoryModes(events, refreshed);
     if (refreshed.length === 0) {
       observe(refreshed);
       this.#syncNvrModeObserver();
