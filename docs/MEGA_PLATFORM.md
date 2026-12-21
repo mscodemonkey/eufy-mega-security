@@ -283,7 +283,8 @@ It writes raw media only to the configured local output directory. Do not attach
 
 The authenticated gateway route
 `GET /api/cameras/{serial}/cloud-history?start={seconds}&end={seconds}`
-reads cloud record metadata through the existing account session. Optional
+reads cloud record metadata through the existing account session. A gateway API
+token must be configured and supplied as a Bearer token. Optional
 `timezone_offset` is a displacement in seconds, `cursor` is the server record
 cursor, and `count` defaults to 100 with a maximum of 1000. The interval must
 be positive and no longer than 31 days. The provider checks that the camera
@@ -292,10 +293,11 @@ belongs to the admitted inventory before sending a request.
 The response contains `records` with `id`, `startTime`, `endTime`, `ownerId`
 and `hasCloudMedia`, plus `mediaPlaybackAvailable: false`. Keys, ciphertext,
 private media locations and record titles are omitted. Responses use
-`Cache-Control: no-store`. Calendar availability, URL renewal, recording
-v1/v5/v8 decryption, remuxing and Home Assistant media browsing are still
-unimplemented. This route does not access local HomeBase storage, delete
-recordings, change subscriptions or manufacture live detections.
+`Cache-Control: no-store`. This route does not download or play video. The
+separate [cloud recording trial](CLOUD_RECORDING_TRIAL.md) describes supported
+preview formats and the availability of calendar hints. History does not access
+local HomeBase storage, delete recordings, change subscriptions or emit live
+detections.
 
 The general cloud history endpoint's encrypted responses require the observed
 response HMAC before decoding. Native Mega services and bootstrap exchanges do

@@ -73,11 +73,9 @@ history service consumes this offset, remains unconfirmed. For ordinary
 one-hour DST changes, calendar hints can differ by an hour. Records are selected
 by overlap, so a record ending exactly at midnight also appears in the next day.
 
-The history route is present in gateway v0.1.168. Earlier releases were not
-checked for this guide. Calendar needs a build containing PR #427. It requires
-`experimental_cloud_recordings` and a gateway API token. The history provider
-and route do not require the experimental flag. On a gateway configured without
-an API token, history is unauthenticated.
+Both actions require a gateway API token configured in the gateway and in the
+Home Assistant connection. The calendar also requires
+`experimental_cloud_recordings`.
 
 Each action makes a live vendor-cloud request. Do not poll or target many
 cameras at once. A camera entity allows one metadata request at a time. The

@@ -483,7 +483,9 @@ export class GatewayServer {
       const segments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
       const calendarRoute = request.method === "GET" && segments[0] === "api" && segments[1] === "cameras"
         && segments[3] === "cloud-calendar" && segments.length === 4;
-      if (calendarRoute) response.setHeader("cache-control", "no-store");
+      const cloudHistoryRoute = request.method === "GET" && segments[0] === "api" && segments[1] === "cameras"
+        && segments[3] === "cloud-history" && segments.length === 4;
+      if (calendarRoute || cloudHistoryRoute) response.setHeader("cache-control", "no-store");
 
       const generalTrial = request.method === "POST" && segments.length === 4 && segments[0] === "api"
         && segments[1] === "cameras" && segments[3] === "general-rtc-trial";
@@ -905,8 +907,8 @@ export class GatewayServer {
         }
         return;
       }
-      if (request.method === "GET" && segments[0] === "api" && segments[1] === "cameras" &&
-        segments[3] === "cloud-history" && segments.length === 4) {
+      if (cloudHistoryRoute) {
+        if (!this.config.apiToken) return json(response, 409, { error: "Cloud history requires a gateway API token" });
         if (!this.provider.cloudHistory) return json(response, 501, { error: "Cloud history is unavailable" });
         const start = url.searchParams.get("start");
         const end = url.searchParams.get("end");
@@ -917,7 +919,6 @@ export class GatewayServer {
           cursor: Number(url.searchParams.get("cursor") ?? 0), count: Number(url.searchParams.get("count") ?? 100),
         };
         validateCloudHistoryQuery(query);
-        response.setHeader("cache-control", "no-store");
         const records = await this.provider.cloudHistory(segments[2]!, query);
         return json(response, 200, { records, mediaPlaybackAvailable: false });
       }
