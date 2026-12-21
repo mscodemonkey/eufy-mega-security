@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.316
+
+- Keep the first-picture deadline active when the camera sends only the continuation of a keyframe. (#1039)
+- Document confirmed T8502 and T8520 lock state and battery readings, including the observed T8502 update delay. (#1026)
+
 ## 0.1.315
 
 - Keep both Home Assistant viewers on one replacement stream when they reopen the same idle NVR camera. (#433)
