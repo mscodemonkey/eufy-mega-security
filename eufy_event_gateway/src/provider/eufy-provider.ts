@@ -6310,6 +6310,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     for (const device of devices) {
       const normalNvr = this.#normalNvrIdentity(device);
       if (normalNvr) events.camera(normalNvr);
+      else if (this.#t8203PressTrialAdmitted(device)) events.camera(this.#t8203PressIdentity(device));
       else if (isE50(device)) {
         events.camera(this.#e50Identity(device));
         const summary = this.#e50MotionBaselineSummary(device);
@@ -6678,6 +6679,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     for (const device of devices) {
       const normalNvr = this.#normalNvrIdentity(device);
       if (normalNvr) events.camera(normalNvr);
+      else if (this.#t8203PressTrialAdmitted(device)) events.camera(this.#t8203PressIdentity(device));
       else if (isE50(device)) events.camera(this.#e50Identity(device));
       else if (isSupportedMegaCamera(device)) {
         const eventProfile = resolveCameraEventProfile(device, ppcsStreamRoute(device, this.#devices)?.homeBaseAttached);
@@ -6988,6 +6990,24 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       streamSupported: false,
       startupSnapshotSupported: false,
       doorbellSupported: false,
+    };
+  }
+
+  /** Permit press notifications on the owner's exact standalone wired doorbell. */
+  #t8203PressTrialAdmitted(device: MegaInventoryDevice): boolean {
+    return this.config.experimentalModelControls === true && this.config.apiAuthenticationConfigured === true
+      && device.model === "T8203" && device.deviceType === 93 && device.category === "eufy_security"
+      && (!device.parentSerial || device.parentSerial === device.serial)
+      && (device.channel === null || device.channel === 0)
+      && !!device.adminUserId && this.#client.isAuthenticatedUser(device.adminUserId);
+  }
+
+  /** Publish only the device identity and passive doorbell event capability. */
+  #t8203PressIdentity(device: MegaInventoryDevice): CameraIdentity {
+    return {
+      serial: device.serial, model: device.model, deviceType: device.deviceType, name: device.name,
+      stationSerial: device.serial, firmware: device.firmware, doorbellSupported: true, streamSupported: false,
+      startupSnapshotSupported: false, supportedDetections: [],
     };
   }
 
@@ -7959,6 +7979,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
     const device = this.#devices.get(event.cameraSerial);
     const e50 = device !== undefined && isE50(device);
+    const t8203 = device?.model === "T8203" && device.deviceType === 93;
+    const t8203PressAccepted = t8203 && this.#t8203PressTrialAdmitted(device)
+      && event.stationSerial === device.serial && doorbellPushKind(event) === "press";
     const e50PersonAccepted = e50 && isE50PersonPush(event)
       && event.stationSerial === (device.parentSerial || device.serial)
       && stationIdentity?.category === "eufy_security";
@@ -7988,6 +8011,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         station !== undefined,
         e50PersonAccepted,
         radarMotion,
+        t8203PressAccepted,
       ) + ` visit_ref=${this.#visitLogReference(event)}`,
     );
     if (this.#locks?.acceptPushHint(event)) return;
@@ -7999,6 +8023,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
     if (device && isT8442Camera(device) && event.stationSerial !== (device.parentSerial || device.serial)) return;
     if (!device) return;
+    if (t8203) {
+      if (t8203PressAccepted
+        && this.#pushDeduplicator.observe(device.serial, event.eventId, event.eventType, false).handleState) {
+        events.doorbell(device.serial, true, null);
+      }
+      return;
+    }
     const doorbellPush = doorbellPushKind(event, device);
     const ringCarriesDetection = doorbellPush === "press" && doorbellPushKind(event) === "detection";
     const delivery = this.#pushDeduplicator.observe(
@@ -9315,6 +9346,7 @@ function isT8213HomeBase3RadarMotion(
  * @param stationManaged Whether the station has a supported local control entity.
  * @param e50PersonAccepted Whether the exact E50 alert matched its current station.
  * @param radarMotion Whether the T8213 alert matched its inventoried HomeBase 3 route.
+ * @param t8203PressAccepted Whether the passive T8203 press matched its standalone owner and route.
  */
 export function safePushLogSummary(
   event: Pick<MegaPushEvent, "eventType" | "messageType" | "notificationStyle" | "pictureUrl" | "alarmType">
@@ -9324,10 +9356,11 @@ export function safePushLogSummary(
   stationManaged: boolean,
   e50PersonAccepted = false,
   radarMotion = false,
+  t8203PressAccepted = false,
 ): string {
   const deviceKnown = device !== null;
   const e50 = device !== null && isE50(device);
-  const cameraAccepted = e50 || (device !== null && isSupportedMegaCamera(device));
+  const cameraAccepted = t8203PressAccepted || e50 || (device !== null && isSupportedMegaCamera(device));
   let handling = "unhandled";
   if (stationManaged && event.eventType === 9) handling = "station_guard";
   else if (stationManaged && event.eventType === 10 && event.alarmType !== null) handling = "station_alarm";
@@ -9341,6 +9374,7 @@ export function safePushLogSummary(
     && (device.deviceType === 10 || device.deviceType === 127)
     && event.eventType === 14
   ) handling = "sensor_motion";
+  else if (t8203PressAccepted) handling = "doorbell_press";
   else if (
     cameraAccepted
     && device !== null
