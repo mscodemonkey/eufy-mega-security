@@ -1969,9 +1969,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return ppcsSourceDiagnostic(stream.stats, attempt);
   }
 
+  /** Admit the exact standalone doorbell rows that use the call service. */
   #doorbellRtcBinding(device: MegaInventoryDevice | undefined): boolean {
     return this.config.experimentalDoorbellRtc === true && this.#client.isAuthenticated
-      && !!device && device.model === "T8224" && device.deviceType === 96
+      && !!device && (device.model === "T8224" && device.deviceType === 96
+        || device.model === "T8223" && device.deviceType === 95)
       && device.category === "eufy_security" && device.parentSerial === device.serial && !device.p2pConnection
       && !!device.adminUserId && device.channel !== null && Number.isInteger(device.channel)
       && device.channel >= 0 && device.channel <= 254;

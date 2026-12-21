@@ -1,22 +1,21 @@
 # Experimental standalone doorbell video test
 
-This default-off test requests one private ten-second clip from an exact standalone
-Video Doorbell C30, T8224/type 96. Discovery and events remain separate. The
-same default-off option now enables normal Home Assistant live view for this
-exact route after the diagnostic produced reporter-confirmed H.264 playback.
-One reporter confirmed normal-view startup and reopening on v0.1.191, then
-confirmed that Capture snapshot saved a current JPEG. Sustained playback and
-physical camera sleep remain unconfirmed. It does not enable camera controls or audio.
+The default-off option enables Home Assistant live view and a private
+ten-second diagnostic clip for standalone Video Doorbell C30 (T8224/type 96)
+and C31 (T8223/type 95) when inventory points to the doorbell itself and
+reports no direct PPCS connection.
 
-An independent T8223 owner-account result provides the connection lead.
-Dedicated guest accounts still need physical confirmation. No Web Portal
-PIN, account switch or encryption-setting change is required for this trial.
+One C30 reporter confirmed live view, reopening and a fresh snapshot. The C31
+reporter captured real H.264 video and fresh snapshots on a dedicated guest
+account using a local patch. Most of their starts failed before video arrived.
+The released C31 trial still needs that setup's retest. Camera controls,
+audio, and push event pictures are separate features.
 
 1. Update both the app and integration to a release containing this test.
 2. Enable **Experimental standalone doorbell video test** in the app options.
    The gateway must have an API token configured.
 3. Open **Diagnostics**, enter the API token, load devices and select the
-   standalone T8224. Stop other viewers.
+   standalone C30 or C31. Stop other viewers.
 4. Expand the standalone doorbell test, confirm private-video consent and choose
    **Try doorbell video once**. Use **Cancel doorbell test** to stop early.
 5. Check whether the clip plays and shows the selected doorbell. If it fails,
