@@ -122,6 +122,13 @@ class StationModeSensorTest(unittest.TestCase):
                 self.sensor.station.pop("guardModeNames")
                 self.assertEqual(self.sensor.native_value, "custom_1")
 
+    def test_s1_configured_mode_uses_native_labels_and_clears(self) -> None:
+        """Treat missing S1 inventory as unknown, including after a known mode."""
+        self.sensor.station = {"model": "T9000", "guardMode": 2}
+        self.assertEqual(self.sensor.native_value, "schedule")
+        self.sensor.station["guardMode"] = None
+        self.assertIsNone(self.sensor.native_value)
+
     def test_nvr_other_policies_and_unknown_values(self) -> None:
         """Reject malformed state and HomeBase-only policy values."""
         for value, expected in ((0, "away"), (1, "home"), (2, "schedule"),
