@@ -43,21 +43,32 @@ export function validQuickResponseId(value: unknown): value is number {
     && [1, 2, 3, 100, 101, 102].includes(value);
 }
 
-/** Parse a complete custom list; malformed replies fail rather than hiding saved audio. */
+/** Parse authenticated replies containing custom rows alone or stored and built-in rows together.
+ * The published built-in labels stay stable across doorbell locales. Storage paths are never returned.
+ */
 export function parseQuickResponseList(payload: Record<string, unknown>): readonly DoorbellQuickResponse[] {
-  if (!Array.isArray(payload.voice_list) || payload.voice_list.length > 3) throw new QuickResponseListError("invalid_list");
+  if (!Array.isArray(payload.voice_list) || payload.voice_list.length > 6) throw new QuickResponseListError("invalid_list");
   const result: DoorbellQuickResponse[] = [
     { id: 1, name: "Excuse me, can I help you", custom: false },
     { id: 2, name: "Please leave it at the door", custom: false },
     { id: 3, name: "We will be right there", custom: false },
   ];
+  const seen = new Set<number>();
   for (const value of payload.voice_list) {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new QuickResponseListError("invalid_list");
     const row = value as Record<string, unknown>;
-    if (!validQuickResponseId(row.voice_id) || row.voice_id < 100 || result.some(item => item.id === row.voice_id)
-      || typeof row.voice_name !== "string" || !row.voice_name.trim() || row.voice_name.length > 80
+    const id = row.voice_id;
+    if (!validQuickResponseId(id) || seen.has(id)) throw new QuickResponseListError("invalid_list");
+    seen.add(id);
+    if (id < 100) {
+      if (typeof row.voice_path !== "string" || !row.voice_path.startsWith("/system/snd/")) {
+        throw new QuickResponseListError("invalid_list");
+      }
+      continue;
+    }
+    if (typeof row.voice_name !== "string" || !row.voice_name.trim() || row.voice_name.length > 80
       || /[\u0000-\u001f\u007f]/u.test(row.voice_name)) throw new QuickResponseListError("invalid_list");
-    result.push({ id: row.voice_id, name: row.voice_name, custom: true });
+    result.push({ id, name: row.voice_name, custom: true });
   }
   return result;
 }
