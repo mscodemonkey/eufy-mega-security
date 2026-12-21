@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.306
+
+- The gateway now gives a clearer, privacy-safe reason when an owner-account event picture request fails. (#1023)
+- The standalone S120 can show its reported guard mode in an experimental read-only Home Assistant sensor. (#1014)
+- The Floodlight Cam E340 can try manual light on/off through HomeBase 3 using experimental buttons on the owning account. (#997)
+- The experimental standalone doorbell video option now includes the exact T8223 C31. Reliable startup and event pictures still need investigation. (#971)
+- Corrected Configuration help for experimental features and Eufy sign-in. The option keys are unchanged. (#967)
+
 ## 0.1.305
 
 - The T8420X floodlight view now stops when any device in the HomeBase 3 inventory claims the same channel, including models the gateway does not support. (#1045)
