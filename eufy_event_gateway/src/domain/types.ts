@@ -66,6 +66,9 @@ export interface SnapshotInfo {
   readonly contentType: string;
   readonly source: "event" | "live";
   readonly revision: number;
+
+  /** Station bound to a live frame captured after the attached floodlight's channel check. */
+  readonly liveStationSerial?: string;
 }
 
 /** Cloud-reported audio configuration, not proof of physical recording or talkback. */

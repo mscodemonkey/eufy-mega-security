@@ -17,6 +17,7 @@ from homeassistant.util import dt as dt_util
 
 from . import EufyGatewayConfigEntry
 from .coordinator import EufyGatewayCoordinator
+from .image_cache import allow_retained_fallback
 from .entity import EufyGatewayEntity
 
 
@@ -93,4 +94,5 @@ class EufyGatewayRetainedImage(EufyGatewayEntity, ImageEntity):
         return await self.coordinator.image_cache.async_image(
             self.serial, "event-image",
             lambda: self.coordinator.client.event_image(self.serial),
+            allow_fallback=allow_retained_fallback(self.camera, self.serial),
         )

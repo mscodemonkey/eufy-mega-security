@@ -45,7 +45,7 @@ import type { EventImageCapture } from "./diagnostics/event-image-capture.js";
 import { safeCameraModel } from "./domain/safe-camera-model.js";
 
 import type { GatewayConfig } from "./config.js";
-import { GatewayState } from "./domain/gateway-state.js";
+import { GatewayState, visibleSnapshot } from "./domain/gateway-state.js";
 import type { GatewayEvent, SmartLockState } from "./domain/types.js";
 import { createLogger, observeLogEvents } from "./logging.js";
 import { S100SirenTrialError, type S100SirenFailureStage } from "./provider/s100-siren-trial.js";
@@ -1953,7 +1953,9 @@ export class GatewayServer {
 
   async #snapshot(serial: string, response: ServerResponse): Promise<void> {
     if (!this.state.hasCamera(serial)) return json(response, 404, { error: "Camera not found" });
-    const snapshot = await this.snapshots.read(serial) ?? await this.snapshots.readEvent(serial);
+    const retained = await this.snapshots.read(serial);
+    const snapshot = retained && visibleSnapshot(this.state.getCamera(serial), retained.info)
+      ? retained : await this.snapshots.readEvent(serial);
     if (!snapshot) return this.#waitingImage(response);
     response.writeHead(200, {
       "Content-Type": snapshot.info.contentType,
@@ -1968,7 +1970,7 @@ export class GatewayServer {
   async #eventImage(serial: string, response: ServerResponse): Promise<void> {
     if (!this.state.hasCamera(serial)) return json(response, 404, { error: "Camera not found" });
     const eventImage = await this.snapshots.readEvent(serial) ?? await this.snapshots.read(serial);
-    if (!eventImage) return this.#waitingImage(response);
+    if (!eventImage || !visibleSnapshot(this.state.getCamera(serial), eventImage.info)) return this.#waitingImage(response);
     response.writeHead(200, {
       "Content-Type": eventImage.info.contentType,
       "Content-Length": eventImage.data.length,

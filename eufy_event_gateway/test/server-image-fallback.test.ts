@@ -48,3 +48,52 @@ test("never returns an empty image for a known camera and never wakes it on read
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("an attached T8420X never serves a live snapshot from before camera-route validation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "eufy-image-origin-"));
+  const snapshots = new SnapshotStore(directory);
+  await snapshots.initialize();
+  const state = new GatewayState();
+  const identity = { serial: "floodlight", name: "Floodlight", model: "T8420X", deviceType: 3,
+    stationSerial: "station-a", streamSupported: true, doorbellSupported: false };
+  state.registerCamera(identity);
+  const forbidden = new Proxy({}, { get: () => assert.fail("A retained image read must not open a camera") });
+  const server = new GatewayServer({ ...loadConfig({}), port: 0 }, state, snapshots, forbidden as LiveStreamManager, forbidden as CameraProvider, null);
+  try {
+    await server.listen();
+    const read = async (kind: string): Promise<Buffer> => {
+      const response = await fetch(`http://127.0.0.1:${server.port}/api/cameras/floodlight/${kind}`);
+      assert.equal(response.status, 200);
+      return Buffer.from(await response.arrayBuffer());
+    };
+    const placeholder = waitingImage();
+    const photo = (tag: string): Buffer => Buffer.concat([
+      placeholder.subarray(0, 2), Buffer.from([0xff, 0xfe, 0, 6]), Buffer.from(tag), placeholder.subarray(2),
+    ]);
+    const old = photo("old!");
+    state.restoreSnapshot(identity.serial, await snapshots.write(identity.serial, old, "image/jpeg", "live"));
+    assert.equal(state.getCamera(identity.serial).snapshot, null);
+    assert.deepEqual(await read("snapshot"), placeholder);
+    assert.deepEqual(await read("event-image"), placeholder);
+
+    const event = photo("push");
+    await snapshots.writeEvent(identity.serial, event, "image/jpeg");
+    assert.deepEqual(await read("snapshot"), event);
+    assert.deepEqual(await read("event-image"), event);
+
+    const current = photo("live");
+    const info = await snapshots.write(identity.serial, current, "image/jpeg", "live", new Date(), "station-a");
+    state.updateSnapshot(identity.serial, info);
+    assert.equal(state.getCamera(identity.serial).snapshot?.revision, info.revision);
+    assert.deepEqual(await read("snapshot"), current);
+    assert.deepEqual(await read("event-image"), event);
+
+    state.registerCamera({ ...identity, stationSerial: "station-b" });
+    assert.equal(state.getCamera(identity.serial).snapshot, null);
+    assert.deepEqual(await read("snapshot"), event);
+  } finally {
+    state.close();
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

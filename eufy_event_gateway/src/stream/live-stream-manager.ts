@@ -18,7 +18,7 @@ import { type Readable, type Writable } from "node:stream";
 import type { DiagnosticMedia } from "../diagnostics/bundle-capture.js";
 
 import { safeCameraModel } from "../domain/safe-camera-model.js";
-import { GatewayState } from "../domain/gateway-state.js";
+import { GatewayState, guardedSnapshotStation } from "../domain/gateway-state.js";
 import type { CameraState, GatewayEvent, SnapshotInfo, VideoCodec } from "../domain/types.js";
 import { SnapshotStore } from "../storage/snapshot-store.js";
 import { ViewerStartupTimeline, type ViewerStartupMilestones } from "./viewer-startup-timeline.js";
@@ -1421,7 +1421,7 @@ export class LiveStreamManager extends EventEmitter {
         }
         let snapshotStarted = false;
         if (!session.suppressSnapshots && !session.ffmpeg && startup) {
-          session.ffmpeg = this.#startSnapshotExtractor(serial, codec);
+          session.ffmpeg = this.#startSnapshotExtractor(serial, codec, () => generation === session.generation);
           session.snapshotInput = codec === "h265"
             ? new MediaInputBound(session.ffmpeg.stdin, codec, this.nowMilliseconds) : null;
           snapshotStarted = session.parameterSets.startupIncludesLatest;
@@ -1981,12 +1981,17 @@ export class LiveStreamManager extends EventEmitter {
     this.emit("viewer-transcoder-stopped", summary);
   }
 
-  #startSnapshotExtractor(serial: string, codec: VideoCodec): ChildProcessWithoutNullStreams {
+  #startSnapshotExtractor(serial: string, codec: VideoCodec, current: () => boolean): ChildProcessWithoutNullStreams {
+    const station = guardedSnapshotStation(this.state.getCamera(serial));
     const process = this.createSnapshotExtractor(codec);
     const parser = new JpegParser();
     process.stdout.on("data", (chunk: Buffer) => {
+      if (station) {
+        const camera = this.state.getCamera(serial);
+        if (!current() || !camera.streamSupported || guardedSnapshotStation(camera) !== station) return;
+      }
       for (const image of parser.push(chunk)) {
-        void this.snapshots.write(serial, image, "image/jpeg", "live").then((info) => {
+        void this.snapshots.write(serial, image, "image/jpeg", "live", new Date(), station ?? undefined).then((info) => {
           this.state.updateSnapshot(serial, info);
         }).catch((error: unknown) => this.emit("warning", error));
       }

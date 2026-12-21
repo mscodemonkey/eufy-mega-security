@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { EventImageCapture } from "./diagnostics/event-image-capture.js";
 
 import { loadConfig } from "./config.js";
-import { GatewayState } from "./domain/gateway-state.js";
+import { GatewayState, visibleSnapshot } from "./domain/gateway-state.js";
 import { createLogger, getLogIdentity } from "./logging.js";
 import { EufyProvider } from "./provider/eufy-provider.js";
 import type { CameraProvider, ProviderEvents } from "./provider/provider.js";
@@ -288,7 +288,7 @@ const providerEvents: ProviderEvents = {
   camera(identity) {
     state.registerCamera(identity);
     const stored = snapshots.getInfo(identity.serial);
-    if (stored) state.restoreSnapshot(identity.serial, stored);
+    if (stored && visibleSnapshot(identity, stored)) state.restoreSnapshot(identity.serial, stored);
     else if (supportsStartupSnapshot(identity)) startupSnapshots.enqueue(identity.serial);
     const storedEventImage = snapshots.getEventInfo(identity.serial);
     if (storedEventImage) state.restoreEventImage(identity.serial, storedEventImage);
