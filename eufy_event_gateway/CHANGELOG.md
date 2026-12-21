@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.307
+
+- Keep a late event picture attached to the right standalone T8200 doorbell press. (#961)
+- Apply the optional faster native startup setting to ordinary Home Assistant HLS playback. (#935)
+- Show new Home Assistant users where to start and sign in to the Eufy Mega Security gateway. (#899)
+- Add opt-in manual light buttons for the exact standalone SoloCam S340 on its owner's account. (#891)
+- Add an example dashboard for the NVR Layout camera, layout selector and active camera cells. (#871)
+
 ## 0.1.306
 
 - The gateway now gives a clearer, privacy-safe reason when an owner-account event picture request fails. (#1023)
