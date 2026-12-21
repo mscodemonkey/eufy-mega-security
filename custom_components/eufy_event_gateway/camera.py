@@ -933,12 +933,16 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
                 "allowlisted path ending in .jpg"
             )
         try:
-            data = await self.coordinator.client.capture_snapshot(self.serial)
+            data = await self._async_capture_snapshot_image()
             if not usable_image(data):
                 raise GatewayClientError("Gateway did not return a complete JPEG")
             await self.hass.async_add_executor_job(_atomic_write, filename, data)
         except (GatewayClientError, OSError) as error:
             raise HomeAssistantError(f"Could not capture snapshot: {error}") from error
+
+    async def _async_capture_snapshot_image(self) -> bytes:
+        """Fetch the whole-camera image for an explicit fresh save."""
+        return await self.coordinator.client.capture_snapshot(self.serial)
 
     async def async_play_audio(self, filename: str) -> None:
         """Play a short native AAC file from a Home Assistant allowlisted path."""
@@ -1028,11 +1032,11 @@ class EufyGatewaySharedLensCamera(EufyGatewayCamera):
         return await self.coordinator.image_cache.async_image(self.serial, f"snapshot-{self.lens}",
             lambda: self.coordinator.client.shared_lens_snapshot(self.serial, self.lens))
 
-    async def async_capture_snapshot(self, filename: str) -> None:
-        """Require shared admission before the inherited explicit fresh capture."""
+    async def _async_capture_snapshot_image(self) -> bytes:
+        """Fetch only the selected pane from the fresh camera frame."""
         if not self.available:
             raise HomeAssistantError("Select Both view before capturing a shared lens")
-        await super().async_capture_snapshot(filename)
+        return await self.coordinator.client.capture_snapshot(self.serial, lens=self.lens)
 
     async def async_record_clip(self, filename: str, duration: int) -> None:
         """Refuse the full-source gateway clip route for a pane-labelled recording."""

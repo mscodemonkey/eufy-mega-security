@@ -466,15 +466,20 @@ class GatewayClient:
         except (ClientError, TimeoutError) as error:
             raise GatewayClientError(str(error)) from error
 
-    async def shared_lens_snapshot(self, serial: str, lens: str) -> bytes | None:
-        """Read a retained pane without a fallback to a whole-camera image."""
+    async def shared_lens_snapshot(
+        self, serial: str, lens: str, *, live_revision: int | None = None
+    ) -> bytes | None:
+        """Read one pane and verify its live revision when saving a fresh frame."""
         if lens not in ("fixed", "movable", "main"):
             raise GatewayClientError("Invalid shared lens")
+        path = f"/api/cameras/{quote(serial, safe='')}/snapshot-{lens}"
+        if live_revision is not None:
+            path += f"?live_revision={live_revision}"
         try:
-            async with self._session.get(
-                self._url(f"/api/cameras/{quote(serial, safe='')}/snapshot-{lens}"), headers=self._headers
-            ) as response:
+            async with self._session.get(self._url(path), headers=self._headers) as response:
                 self._raise_for_status(response)
+                if live_revision is not None and response.headers.get("ETag") != f'"{live_revision}"':
+                    raise GatewayClientError("The captured camera frame is no longer available")
                 return await response.read()
         except (ClientError, TimeoutError) as error:
             raise GatewayClientError(str(error)) from error
@@ -680,14 +685,19 @@ class GatewayClient:
         )
         return payload.get("held") is True
 
-    async def capture_snapshot(self, serial: str) -> bytes:
-        """Capture and fetch the new live frame without using HA's retained fallback."""
+    async def capture_snapshot(self, serial: str, *, lens: str | None = None) -> bytes:
+        """Capture the exact live frame, optionally fetching one admitted NVR pane."""
+        if lens not in (None, "fixed", "movable"):
+            raise GatewayClientError("Invalid shared lens for a fresh capture")
         response = await self._json(f"/api/cameras/{quote(serial, safe='')}/capture-snapshot", method="POST")
         snapshot = response.get("snapshot")
         revision = snapshot.get("revision") if isinstance(snapshot, dict) and snapshot.get("source") == "live" else None
         if type(revision) is not int or revision < 1:
             raise GatewayClientError("Gateway did not report a fresh camera frame")
-        data = await self.snapshot(serial, live_revision=revision)
+        if lens is None:
+            data = await self.snapshot(serial, live_revision=revision)
+        else:
+            data = await self.shared_lens_snapshot(serial, lens, live_revision=revision)
         if data is None:
             raise GatewayClientError("The captured camera frame is no longer available")
         return data

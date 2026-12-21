@@ -52,16 +52,21 @@ test("pane tokens require explicit admission, stay on one camera, and never fall
     const jpeg = (height: number) => execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
       `color=red:size=1280x${height},drawbox=x=0:y=${height / 2}:w=iw:h=${height / 2}:color=blue:t=fill`,
       "-frames:v", "1", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"]);
-    await snapshots.write("test", jpeg(1440), "image/jpeg", "live");
+    const capture = await snapshots.write("test", jpeg(1440), "image/jpeg", "live", new Date(), "station");
     for (const lens of ["fixed", "movable"]) {
-      const imageResponse = await fetch(`${base}/test/snapshot-${lens}`, { headers });
+      const path = `${base}/test/snapshot-${lens}`;
+      const imageResponse = await fetch(`${path}?live_revision=${capture.revision}`, { headers });
       assert.equal(imageResponse.status, 200);
+      assert.equal(imageResponse.headers.get("etag"), `"${capture.revision}"`);
       const image = decode(Buffer.from(await imageResponse.arrayBuffer()));
       assert.deepEqual([image.width, image.height], [1280, 720]);
       const pixel = (360 * 1280 + 640) * 4;
       assert.ok(image.data[pixel + (lens === "fixed" ? 0 : 2)]! > 200);
     }
-    await snapshots.write("test", jpeg(720), "image/jpeg", "live");
+    const wrongShape = await snapshots.write("test", jpeg(720), "image/jpeg", "live", new Date(), "station");
+    for (const revision of [capture.revision, wrongShape.revision]) {
+      assert.equal((await fetch(`${base}/test/snapshot-fixed?live_revision=${revision}`, { headers })).status, 409);
+    }
     const wrongImage = await fetch(`${base}/test/snapshot-fixed`, { headers });
     assert.equal(wrongImage.headers.get("x-eufy-image-source"), "waiting");
     assert.equal(calls, 2, "retained pane reads never open a camera");
