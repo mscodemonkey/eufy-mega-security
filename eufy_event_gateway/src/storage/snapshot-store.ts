@@ -3,7 +3,7 @@
  *
  * The provider supplies verified image bytes and the HTTP server reads them
  * for Home Assistant. This store maps camera serials to hashed filenames,
- * keeps separate still and event-image indexes, serializes concurrent writes,
+ * keeps separate still and event-image indexes, serializes image reads and writes,
  * and uses temporary files plus rename for crash-safe replacement. It
  * intentionally stores no
  * Eufy credentials or raw event metadata; a restart should recover media, not
@@ -33,7 +33,7 @@ export class SnapshotStore {
   readonly #directory: string;
   readonly #records = new Map<string, SnapshotInfo>();
   readonly #eventRecords = new Map<string, SnapshotInfo>();
-  #writeQueue: Promise<void> = Promise.resolve();
+  #accessQueue: Promise<void> = Promise.resolve();
 
   /** Create a store rooted beneath the gateway's private data directory. */
   constructor(dataDirectory: string) {
@@ -56,14 +56,16 @@ export class SnapshotStore {
 
   /** Read one retained image and its metadata, or return null if absent. */
   async read(serial: string): Promise<{ data: Buffer; info: SnapshotInfo } | null> {
-    const info = this.#records.get(serial);
-    if (!info) return null;
-    try {
-      return { data: await readFile(this.#imagePath(serial)), info };
-    } catch (error) {
-      if (isMissingFile(error)) return null;
-      throw error;
-    }
+    return this.#enqueue(async () => {
+      const info = this.#records.get(serial);
+      if (!info) return null;
+      try {
+        return { data: await readFile(this.#imagePath(serial)), info };
+      } catch (error) {
+        if (isMissingFile(error)) return null;
+        throw error;
+      }
+    });
   }
 
   /** Return metadata for the latest event image without reading its bytes. */
@@ -73,14 +75,16 @@ export class SnapshotStore {
 
   /** Read the latest event image and its metadata, or return null if absent. */
   async readEvent(serial: string): Promise<{ data: Buffer; info: SnapshotInfo } | null> {
-    const info = this.#eventRecords.get(serial);
-    if (!info) return null;
-    try {
-      return { data: await readFile(this.#eventImagePath(serial)), info };
-    } catch (error) {
-      if (isMissingFile(error)) return null;
-      throw error;
-    }
+    return this.#enqueue(async () => {
+      const info = this.#eventRecords.get(serial);
+      if (!info) return null;
+      try {
+        return { data: await readFile(this.#eventImagePath(serial)), info };
+      } catch (error) {
+        if (isMissingFile(error)) return null;
+        throw error;
+      }
+    });
   }
 
   /** Atomically replace a camera image and advance its revision number. */
@@ -92,7 +96,7 @@ export class SnapshotStore {
     capturedAt = new Date(),
     liveStationSerial?: string,
   ): Promise<SnapshotInfo> {
-    const operation = this.#writeQueue.then(async () => {
+    return this.#enqueue(async () => {
       if (data.length === 0) throw new Error("Refusing to replace a snapshot with an empty image");
       const previous = this.#records.get(serial);
       const info: SnapshotInfo = {
@@ -107,8 +111,6 @@ export class SnapshotStore {
       await this.#writeIndex();
       return info;
     });
-    this.#writeQueue = operation.then(() => undefined, () => undefined);
-    return operation;
   }
 
   /**
@@ -124,7 +126,7 @@ export class SnapshotStore {
     contentType: string,
     capturedAt = new Date(),
   ): Promise<{ eventImage: SnapshotInfo; snapshot: SnapshotInfo | null }> {
-    const operation = this.#writeQueue.then(async () => {
+    return this.#enqueue(async () => {
       if (data.length === 0) throw new Error("Refusing to replace a snapshot with an empty image");
       const previousEvent = this.#eventRecords.get(serial);
       const eventImage: SnapshotInfo = {
@@ -150,8 +152,13 @@ export class SnapshotStore {
       await this.#writeIndex();
       return { eventImage, snapshot };
     });
-    this.#writeQueue = operation.then(() => undefined, () => undefined);
-    return operation;
+  }
+
+  /** Keep metadata and the mutable image file at the same revision during each read. */
+  #enqueue<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.#accessQueue.then(action);
+    this.#accessQueue = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   async #writeIndex(): Promise<void> {

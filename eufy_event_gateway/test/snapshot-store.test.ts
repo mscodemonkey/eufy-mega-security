@@ -60,6 +60,26 @@ test("serializes concurrent writes and assigns increasing revisions", async () =
   }
 });
 
+test("a read queued during image replacement returns matching bytes and provenance", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "eufy-gateway-test-"));
+  try {
+    const store = new SnapshotStore(directory);
+    await store.initialize();
+    await store.write("camera", Buffer.from("old"), "image/jpeg", "live", new Date("2026-12-20Z"), "old-station");
+    const data = Buffer.from("new");
+    const writing = store.write("camera", data, "image/jpeg", "live", new Date("2026-12-21Z"), "new-station");
+    const reading = store.read("camera");
+    assert.deepEqual(await reading, { data, info: await writing });
+
+    await store.writeEvent("camera", Buffer.from("old event"), "image/jpeg");
+    const eventWriting = store.writeEvent("camera", data, "image/jpeg");
+    const eventReading = store.readEvent("camera");
+    assert.deepEqual(await eventReading, { data, info: (await eventWriting).eventImage });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("does not let a push image replace the retained live frame", async () => {
   const directory = await mkdtemp(join(tmpdir(), "eufy-gateway-test-"));
   try {
