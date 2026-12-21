@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.314
+
+- Keep a cancelled camera connection closed if its socket or a discovery reply arrives late. (#878)
+- Prevent a cancelled HomeBase connection from reporting success or restarting its heartbeat after a late reply.
+- Install FFmpeg from the signed Ubuntu archive in hosted validation, so an unrelated package feed cannot break release checks.
+
 ## 0.1.313
 
 - Keep an acknowledged HomeBase camera start alive until its first decodable picture or the existing deadline. (#1039)
