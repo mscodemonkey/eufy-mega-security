@@ -247,7 +247,8 @@ for the [T8520 type-51 direct models](docs/T8520_READ_ONLY.md), the exact
 [Smart Lock C210 T8502/type 180](docs/C210_READ_ONLY.md), and the exact
 [Smart Lock C220 T8506/type 184](docs/C220_READ_ONLY.md). They
 require Experimental model controls and offer no lock or unlock service.
-Hardware behaviour remains unconfirmed.
+The T8502 and T8520 readings have been confirmed on hardware. The T8506 readings
+still need confirmation. [Reporter results](https://github.com/mscodemonkey/eufy-mega-security/issues/1026)
 
 ## Before installing
 
