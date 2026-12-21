@@ -112,6 +112,18 @@ class CameraInventoryEntitiesTest(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(getter(SimpleNamespace(camera={})), {})
 
+    async def test_reported_manual_light_override_keeps_false_and_missing_distinct(self) -> None:
+        """Expose a supplied override without inferring that the light is on."""
+        getter = load_function("camera.py", "extra_state_attributes", {}, "EufyGatewayCamera")
+        for value in (False, True, None, 0, "false"):
+            with self.subTest(value=value):
+                entity = SimpleNamespace(camera={"reportedSettings": {"manualFloodlightEnabled": value}})
+                attributes = getter(entity)
+                if type(value) is bool:
+                    self.assertIs(attributes["reported_manual_floodlight_enabled"], value)
+                else:
+                    self.assertNotIn("reported_manual_floodlight_enabled", attributes)
+
     async def test_reported_settings_are_read_only_and_strictly_boolean(self) -> None:
         """Retain false settings without leaking raw inventory or unknown values."""
         getter = load_function("camera.py", "extra_state_attributes", {}, "EufyGatewayCamera")

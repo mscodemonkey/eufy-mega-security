@@ -7043,6 +7043,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       : manualLightProfile.experimental && this.#client.authenticatedBinding() === null ? "account_binding_unavailable"
       : manualLightProfile.experimental && route?.peer.adminUserId !== device.adminUserId ? "parent_owner_mismatch"
       : device.reads.manualFloodlightEnabled === undefined ? "state_unavailable" : "ready";
+    const attachedT8426 = device.model === "T8426" && device.deviceType === 87
+      && !!device.parentSerial && device.parentSerial !== device.serial;
+    const showT8426Override = attachedT8426 && device.reads.manualFloodlightEnabled !== undefined
+      && this.config.experimentalModelControls === true
+      && settingRoute?.homeBaseAttached === true && settingRoute.peerModel === "T8030" && settingRoute.peerDeviceType === 18
+      && device.channel !== null && device.channel >= 0 && device.channel <= 31
+      && [...this.#devices.values()].filter(row => row.parentSerial === device.parentSerial && row.channel === device.channel).length === 1;
     const supportedDetections = cameraDetectionKinds(device, route?.homeBaseAttached, eventProfile);
     const s220Quality = device.model === "T8134" && experimentalSettingsReady && settingRouteReady && this.config.apiAuthenticationConfigured === true
       && this.#client.authenticatedBinding() !== null && settingRoute !== null
@@ -7110,7 +7117,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         soundRoundLookEnabled: device.reads.soundRoundLookEnabled ?? null,
         enhanceLightingEnabled: device.reads.enhanceLightingEnabled ?? null,
         lightBrightness: device.reads.lightBrightness ?? null,
-        manualFloodlightEnabled: device.reads.manualFloodlightEnabled ?? null,
+        manualFloodlightEnabled: !attachedT8426 || showT8426Override
+          ? device.reads.manualFloodlightEnabled ?? null : null,
         notificationIntervalMinutes: device.reads.notificationIntervalMinutes ?? null,
         rtspPublicationEnabled: device.reads.rtspPublicationEnabled ?? null,
         continuousRecordingEnabled: device.reads.continuousRecordingEnabled ?? null,

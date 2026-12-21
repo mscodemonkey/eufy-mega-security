@@ -350,3 +350,38 @@ for (const mode of ["administrator", "super-admin", "guest", "foreign-member", "
     } finally { await provider.close(); await rm(directory, { recursive: true, force: true }); assert.equal(network.mock.callCount(), 0); }
   });
 }
+
+test("attached T8426 reports a supplied override only on a unique HomeBase 3 channel", async context => {
+  const directory = await mkdtemp(join(tmpdir(), "t8426-reported-light-"));
+  const network = context.mock.method(globalThis, "fetch", async () => { throw Error("Network forbidden"); });
+  context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
+  context.mock.method(MegaClient.prototype, "dskKeys", async () => ({ base: { key: "synthetic", expiresAt: null } }));
+  context.mock.method(MegaPushReceiver.prototype, "start", async () => undefined);
+  const write = context.mock.method(FirstPartyPpcsSession.prototype, "writeReviewedCameraSetting",
+    async () => { throw Error("Camera write forbidden"); });
+  const parent = { device_sn: "base", device_model: "T8030", device_type: 18, category: "eufy_security",
+    p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic", member: { admin_user_id: "fixture-owner" } };
+  const camera = { device_sn: "light", parent_sn: "base", device_model: "T8426", device_type: 87, category: "eufy_security",
+    member: { admin_user_id: "fixture-owner" }, device_channel: 3, params: [{ param_type: 1400, param_value: "0" }] };
+  context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [
+    parent, camera, { ...camera, device_sn: "ambiguous", device_channel: 4 },
+    { ...camera, device_sn: "unsupported-peer-claim", device_model: "other", device_channel: 4 },
+  ] }));
+  const state = new GatewayState();
+  const events = new Proxy({ camera: (identity: Parameters<ProviderEvents["camera"]>[0]) => state.registerCamera(identity) },
+    { get: (target, name) => Reflect.get(target, name) ?? (() => {}) }) as unknown as ProviderEvents;
+  const provider = new EufyProvider({ username: "synthetic", password: "redacted", country: "AU",
+    maxStreamSeconds: 120, persistentDirectory: directory, experimentalModelControls: true });
+  try {
+    await provider.start(events);
+    assert.equal(state.getCamera("light").reportedSettings?.manualFloodlightEnabled, false);
+    assert.equal(state.getCamera("ambiguous").reportedSettings?.manualFloodlightEnabled, null);
+    assert.equal(state.getCamera("light").manualFloodlightControlSupported, false);
+    await assert.rejects(provider.setCameraSetting("light", { setting: "manualFloodlight", value: true }));
+    assert.equal(write.mock.callCount(), 0);
+    assert.equal(network.mock.callCount(), 0);
+  } finally {
+    await provider.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

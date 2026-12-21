@@ -24,3 +24,11 @@ result first rather than trying another model's controls.
 
 From v0.1.206, a separate [brightness number](T8425_CONTROLS.md) can change intensity.
 Night vision, motion settings, pan/tilt and siren remain separate work in #481.
+
+## Reported override on HomeBase 3
+
+With Experimental model controls enabled, an exact T8426 on a unique HomeBase 3
+channel can show the `reported_manual_floodlight_enabled` camera attribute when
+Eufy supplies the override. This value describes the setting in Eufy's inventory.
+Actual illumination and update timing are unconfirmed. The attached camera gains
+no light control from this reading.
