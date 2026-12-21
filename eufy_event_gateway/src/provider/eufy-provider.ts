@@ -4026,6 +4026,20 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       const startupTrial = recoverHb2Silence || recoverT8171;
       const recoverOwnedPeer = startupTrial || route.homeBaseAttached && peer.model === "T8010"
         && device.model === "T8113-Z" && device.deviceType === 8 && device.channel === 0;
+      const checkFloodlightChannel = usesT8420XHomeBase3Route(device, route);
+      const assertStartupRoute = (): void => {
+        const fresh = this.#devices.get(serial);
+        const freshRoute = fresh ? ppcsStreamRoute(fresh, this.#devices) : null;
+        if (!fresh || fresh.model !== device.model || fresh.deviceType !== device.deviceType
+          || fresh.channel !== device.channel || fresh.adminUserId !== device.adminUserId
+          || !freshRoute?.homeBaseAttached || freshRoute.peer.serial !== peer.serial
+          || freshRoute.peer.model !== peer.model || freshRoute.peer.deviceType !== peer.deviceType
+          || freshRoute.peer.adminUserId !== peer.adminUserId
+          || freshRoute.peer.p2pDid !== peer.p2pDid || freshRoute.peer.p2pConnection !== peer.p2pConnection) {
+          throw new Error(checkFloodlightChannel ? "Floodlight stream channel could not be confirmed"
+            : "Camera startup route changed before peer recovery");
+        }
+      };
       let startupDeadline: number | undefined;
       let maximumDeadline: number | undefined;
       let replacements = 0;
@@ -4040,18 +4054,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           throw new Error("Wait for this HomeBase's other media owner");
         }
         if (startupDeadline !== undefined && performance.now() >= startupDeadline) throw new Error("Camera startup deadline expired");
-        if (recoverOwnedPeer) {
-          const fresh = this.#devices.get(serial);
-          const freshRoute = fresh ? ppcsStreamRoute(fresh, this.#devices) : null;
-          if (!fresh || fresh.model !== device.model || fresh.deviceType !== device.deviceType
-            || fresh.channel !== device.channel || fresh.adminUserId !== device.adminUserId
-            || !freshRoute?.homeBaseAttached || freshRoute.peer.serial !== peer.serial
-            || freshRoute.peer.model !== peer.model || freshRoute.peer.deviceType !== peer.deviceType
-            || freshRoute.peer.adminUserId !== peer.adminUserId
-            || freshRoute.peer.p2pDid !== peer.p2pDid || freshRoute.peer.p2pConnection !== peer.p2pConnection) {
-            throw new Error("Camera startup route changed before peer recovery");
-          }
-        }
+        if (recoverOwnedPeer || checkFloodlightChannel) assertStartupRoute();
         const stream = new FirstPartyPpcsSession({
           ...(device.model === "T8170" && device.deviceType === 48 && !route.homeBaseAttached ? { lookupTimeoutMs: 8_000 } : {}),
           stationSerial: peer.serial, p2pDid: peer.p2pDid, appConnection: peer.p2pConnection,
@@ -4086,6 +4089,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         try {
           await stream.start();
           current();
+          if (checkFloodlightChannel) assertStartupRoute();
           if (recoverOwnedPeer) {
             startupDeadline ??= performance.now() + 20_000;
             maximumDeadline ??= performance.now() + this.config.maxStreamSeconds * 1000;
@@ -4119,7 +4123,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
             ppcsStreamLogSummary(device.model, route, stream.stats, error),
           );
           stream.close("start_failed");
-          if (recoverOwnedPeer) await stream.waitUntilClosed();
+          if (recoverOwnedPeer || checkFloodlightChannel) await stream.waitUntilClosed();
           if (this.#ppcsStreams.get(serial) === stream) this.#ppcsStreams.delete(serial);
           throw error;
         }
@@ -6606,6 +6610,17 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         paramTypes: [...new Set([...device.paramTypes, ...liveParamTypes])].sort((left, right) => left - right),
         reads: liveReads ? { ...observed.reads, ...liveReads } : observed.reads,
       });
+    }
+
+    // A newly visible sibling can make an unchanged floodlight row ambiguous.
+    for (const [serial, stream] of this.#ppcsStreams) {
+      const before = previous.get(serial);
+      const fresh = this.#devices.get(serial);
+      if (!before || !fresh || before.model !== "T8420X") continue;
+      const previousRoute = ppcsStreamRoute(before, previous);
+      if (!usesT8420XHomeBase3Route(before, previousRoute) || ppcsStreamRoute(fresh, this.#devices)) continue;
+      stream.close("replaced");
+      this.#finalizeStream(serial, stream, before, previousRoute);
     }
     observe(refreshed);
     const missingPeers = [...this.#devices.values()].filter((device) =>
@@ -9117,10 +9132,23 @@ export function ppcsStreamRoute(
 ): PpcsStreamRoute | null {
   if (isE21(device) && (device.parentSerial !== device.serial || device.channel !== 0)) return null;
   const route = resolveDeviceRoute(device, devicesBySerial);
+  if (device.channel !== null && usesT8420XHomeBase3Route(device, route)) {
+    for (const other of devicesBySerial.values()) {
+      if (other.serial !== device.serial && other.serial !== device.parentSerial
+        && other.parentSerial === device.parentSerial && other.channel === device.channel
+        && isSupportedMegaCamera(other)) return null;
+    }
+  }
   if (isT8442Camera(device) && (!route?.homeBaseAttached || route.peer.model !== "T8030" || route.peer.deviceType !== 18
     || route.peer.category !== "eufy_security" || !device.adminUserId || route.peer.adminUserId !== device.adminUserId
     || device.channel === null || !Number.isInteger(device.channel) || device.channel < 0 || device.channel > 31)) return null;
   return route ? { peer: route.peer, homeBaseAttached: route.homeBaseAttached } : null;
+}
+
+/** Select the floodlight route whose camera identity depends on a HomeBase channel. */
+function usesT8420XHomeBase3Route(device: MegaInventoryDevice, route: PpcsStreamRoute | null): boolean {
+  return device.model === "T8420X" && device.deviceType === 3 && route?.homeBaseAttached === true
+    && route.peer.model === "T8030" && route.peer.deviceType === 18;
 }
 
 /** Return whether the selected PPCS peer has every prerequisite to stream. */

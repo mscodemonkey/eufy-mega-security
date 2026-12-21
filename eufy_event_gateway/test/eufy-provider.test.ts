@@ -109,6 +109,30 @@ test("an explicit station_sn wins over a self parent_sn and a conflicting param 
   assert.equal(devices[0]?.parentSerial, "synthetic-station-b");
 });
 
+test("T8420X does not open a HomeBase channel claimed by another camera", () => {
+  const devices = parseMegaInventory({ devices: [
+    { device_sn: "floodlight", device_model: "T8420X", device_type: 3, parent_sn: "floodlight",
+      category: "eufy_security", device_channel: 0, params: [{ param_type: 40008, param_value: "base" }] },
+    { device_sn: "base", device_model: "T8030", device_type: 18,
+      category: "eufy_security", p2p_did: "synthetic-id", p2p_conn: "synthetic-peer" },
+    { device_sn: "sibling", device_model: "T8171", device_type: 88, parent_sn: "base",
+      category: "eufy_security", device_channel: 0 },
+  ] });
+  const [floodlight, base, sibling] = devices as [MegaInventoryDevice, MegaInventoryDevice, MegaInventoryDevice];
+  const keys = new Set(["base"]);
+  const bySerial = new Map(devices.map(row => [row.serial, row]));
+  assert.equal(floodlight.parentSerial, "base");
+  assert.equal(ppcsStreamRoute(floodlight, bySerial), null);
+  assert.equal(isPpcsStreamSupported(floodlight, bySerial, keys), false);
+  assert.equal(ppcsStreamRoute(sibling, bySerial)?.peer, base);
+
+  bySerial.set(sibling.serial, { ...sibling, channel: 1 });
+  assert.equal(isPpcsStreamSupported(floodlight, bySerial, keys), true);
+
+  bySerial.set(sibling.serial, { ...sibling, parentSerial: "different-base" });
+  assert.equal(isPpcsStreamSupported(floodlight, bySerial, keys), true);
+});
+
 test("param 40008 never overrides an explicit non-self parent", () => {
   const devices = parseMegaInventory({ devices: [
     { device_sn: "camera", device_model: "T8420X", device_type: 3, parent_sn: "explicit-station",
