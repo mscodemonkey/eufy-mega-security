@@ -1151,6 +1151,48 @@ test("ignores callbacks from a replaced source generation", async () => {
   await manager.close();
 });
 
+test("a floodlight source cannot publish its first still under a rebound station", async () => {
+  const state = new GatewayState();
+  const floodlight = { ...camera, model: "T8420X", deviceType: 3 };
+  state.registerCamera(floodlight);
+  const writes: (string | undefined)[] = [];
+  const outputs: PassThrough[] = [];
+  const manager = new LiveStreamManager(state, {
+    async write(...args: [string, Buffer, string, "live", Date, string?]) {
+      writes.push(args[5]);
+      return { capturedAt: args[4].toISOString(), contentType: args[2], source: args[3],
+        liveStationSerial: args[5], revision: writes.length };
+    },
+  } as never, { async startStream() {}, async stopStream() {} }, 5, undefined, undefined, () => {
+    const stdout = new PassThrough();
+    outputs.push(stdout);
+    return Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout, stderr: new PassThrough(),
+      exitCode: null, signalCode: null, kill: () => true }) as unknown as ChildProcessWithoutNullStreams;
+  });
+  const bootstrap = Buffer.concat([annexBNal(0x67, 0x42, 0, 0x1f), annexBNal(0x68, 0xce),
+    annexBNal(0x65, 0xaa), annexBNal(0x41, 0xbb)]);
+  const picture = Buffer.from([0xff, 0xd8, 0x01, 0xff, 0xd9]);
+  try {
+    const oldSource = new PassThrough();
+    manager.attachSource(camera.serial, oldSource, () => "h264");
+    state.registerCamera({ ...floodlight, stationSerial: "homebase-2" });
+    oldSource.write(bootstrap);
+    outputs[0]!.write(picture);
+    assert.deepEqual(writes, []);
+    assert.equal(state.getCamera(camera.serial).snapshot, null);
+
+    const newSource = new PassThrough();
+    manager.attachSource(camera.serial, newSource, () => "h264");
+    newSource.write(bootstrap);
+    outputs[1]!.write(picture);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(writes, ["homebase-2"]);
+    assert.equal(state.getCamera(camera.serial).snapshot?.revision, 1);
+  } finally {
+    await manager.close();
+  }
+});
+
 test("holds an on-demand stream until a fresh snapshot arrives", async () => {
   const state = new GatewayState();
   state.registerCamera(camera);
