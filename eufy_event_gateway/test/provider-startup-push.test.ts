@@ -35,7 +35,7 @@ afterEach(async () => {
 });
 
 /** Own one synthetic provider with no camera peer capable of opening a socket. */
-function fixture(context: TestContext, directory = "/nonexistent/fixture") {
+function fixture(context: TestContext, directory = "/nonexistent/fixture", experimentalModelControls = false) {
   const network = context.mock.method(globalThis, "fetch", async () => { throw new Error("Network forbidden"); });
   networkMocks.push(network);
   context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
@@ -51,9 +51,58 @@ function fixture(context: TestContext, directory = "/nonexistent/fixture") {
     eventReceiverState: (status: Parameters<ProviderEvents["eventReceiverState"]>[0]) => state.recordEventReceiverState(status),
   }, { get: (target, key) => Reflect.get(target, key) ?? (() => undefined) }) as unknown as ProviderEvents;
   const provider = new EufyProvider({ username: "fixture", password: "redacted", country: "AU",
-    persistentDirectory: directory, maxStreamSeconds: 120 });
+    persistentDirectory: directory, maxStreamSeconds: 120, apiAuthenticationConfigured: experimentalModelControls,
+    experimentalModelControls });
   return { provider, events, state, connections, network };
 }
+
+for (const enabled of [false, true]) test(`T8203 standalone press trial, enabled=${enabled}`, async context => {
+  const f = fixture(context, "/nonexistent/fixture", enabled);
+  const doorbell = { device_sn: "wired", device_model: "T8203", device_type: 93,
+    device_channel: 0, category: "eufy_security", member: { admin_user_id: "fixture-owner" } };
+  context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (id: string) => id === "fixture-owner");
+  context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [
+    doorbell,
+    { ...doorbell, device_sn: "attached", parent_sn: "external-station" },
+    { ...doorbell, device_sn: "other", device_model: "T8203X" },
+    { ...doorbell, device_sn: "guest", member: { admin_user_id: "other-owner" } },
+  ] }));
+  let deliver!: (event: MegaPushEvent) => void;
+  context.mock.method(MegaPushReceiver.prototype, "start", async function(this: MegaPushReceiver) {
+    deliver = Reflect.get(this, "onEvent") as (event: MegaPushEvent) => void;
+  });
+  const delivered: string[] = [];
+  f.events.doorbell = (serial, pressed, name) => {
+    assert.equal(pressed, true);
+    assert.equal(name, null);
+    delivered.push(serial);
+  };
+  const download = context.mock.method(MegaClient.prototype, "download", async () => {
+    assert.fail("A passive doorbell must not fetch event pictures");
+  });
+  try {
+    await f.provider.start(f.events);
+    assert.equal(f.state.hasCamera("wired"), enabled);
+    if (enabled) {
+      const identity = f.state.getCamera("wired");
+      assert.equal(identity.doorbellSupported, true);
+      assert.equal(identity.streamSupported, false);
+      assert.notEqual(identity.startupSnapshotSupported, true);
+    }
+    for (const serial of ["attached", "other", "guest"]) assert.equal(f.state.hasCamera(serial), false);
+    await assert.rejects(f.provider.startStream("wired"), /Unknown Eufy camera/);
+    const press = { device_sn: "wired", station_sn: "wired", a: 3103,
+      unique_id: "press", pic_url: "https://example.invalid/image.jpg" };
+    for (const envelope of [{ ...press, station_sn: "external-station" },
+      { ...press, a: 3102 }, { ...press, device_sn: "guest", station_sn: "guest" }, press, press]) {
+      const event = parsePushEvent(envelope);
+      assert.ok(event);
+      deliver(event);
+    }
+    assert.deepEqual(delivered, enabled ? ["wired"] : []);
+    assert.equal(download.mock.callCount(), 0);
+  } finally { await f.provider.close(); }
+});
 
 const attemptLimitMessage = "Mega request failed (10019: Eufy rejected the login, which the inspected official app version classifies as too many incorrect password attempts. Stop repeated login attempts) operation=login";
 const attemptLimitDetail = "Eufy rejected repeated login attempts. Stop retrying and check the saved account configuration privately.";
