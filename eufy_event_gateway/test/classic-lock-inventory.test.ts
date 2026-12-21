@@ -13,7 +13,7 @@ const now = 1_800_000_000_000;
 const base: MegaDevice = { device_sn: "fixture", device_model: "T8520", device_type: 51, category: "eufy_security",
   device_name: "Synthetic lock", params: [{ param_type: 6000, param_value: "4" }, { param_type: 6001, param_value: "80" }] };
 
-for (const [model, deviceType] of [["T8520", 51], ["T8520J11", 51], ["T8520S", 51], ["T8506", 184]] as const) {
+for (const [model, deviceType] of [["T8520", 51], ["T8520J11", 51], ["T8520S", 51], ["T8502", 180], ["T8506", 184]] as const) {
   test(`read-only lock profile admits exact direct ${model} without motor authority`, () => {
     const [state] = classicLockInventory([{ ...base, device_model: model, device_type: deviceType }], true, now);
     assert.equal(state?.model, model); assert.equal(state?.readOnly, true); assert.equal(state?.observationSource, "cloud_inventory");
@@ -23,6 +23,18 @@ for (const [model, deviceType] of [["T8520", 51], ["T8520J11", 51], ["T8520S", 5
     assert.equal(maskSmartLockState(state!, now + 360_001).available, false);
   });
 }
+
+test("C210 requires its exact direct identity and reported state and battery fields", () => {
+  const row: MegaDevice = { ...base, device_model: "T8502", device_type: 180,
+    params: [{ param_type: 1101, param_value: "72" }] };
+  const [state] = classicLockInventory([row], true, now);
+  assert.equal(state?.state, "unknown");
+  assert.equal(state?.batteryPercent, null);
+  for (const patch of [{ device_type: 184 }, { device_model: "T8502111" },
+    { parent_sn: "homebase" }, { station_sn: "homebase" }]) {
+    assert.deepEqual(classicLockInventory([{ ...row, ...patch }], true, now), []);
+  }
+});
 
 test("C220 admission is exact and its reported battery does not invent a bolt state", () => {
   const row: MegaDevice = { ...base, device_model: "T8506", device_type: 184,

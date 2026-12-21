@@ -10,6 +10,7 @@ models:
   - T8502
   - T8502111
 device_type: 180
+notes: The exact standalone T8502 has an experimental inventory-only state and battery profile. Hardware confirmation is pending.
 capabilities:
   readable:
     battery_level:

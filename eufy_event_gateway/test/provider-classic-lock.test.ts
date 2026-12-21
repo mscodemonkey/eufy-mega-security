@@ -15,7 +15,7 @@ import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
 import type { SmartLockState } from "../src/domain/types.js";
 
-for (const [model, deviceType] of [["T8520", 51], ["T8506", 184]] as const)
+for (const [model, deviceType] of [["T8520", 51], ["T8502", 180], ["T8506", 184]] as const)
 for (const enabled of [false, true]) for (const e30 of [false, true]) {
   test(`${model} inventory has no actuator or transport with experimental=${enabled}, e30=${e30}`, async context => {
     const directory = await mkdtemp(join(tmpdir(), "classic-lock-"));
