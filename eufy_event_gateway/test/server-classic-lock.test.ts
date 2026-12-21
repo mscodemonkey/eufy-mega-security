@@ -17,7 +17,7 @@ import type { LiveStreamManager } from "../src/stream/live-stream-manager.js";
 import { classicLockInventory } from "../src/provider/classic-lock-inventory.js";
 import type { SmartLockState } from "../src/domain/types.js";
 
-for (const [model, deviceType] of [["T8520", 51], ["T8506", 184]] as const)
+for (const [model, deviceType] of [["T8520", 51], ["T8502", 180], ["T8506", 184]] as const)
 for (const read of [false, true]) for (const motor of [false, true]) {
   test(`${model} HTTP and SSE visibility read=${read}, motor=${motor}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), "classic-http-"));
