@@ -7173,6 +7173,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         && device.adminUserId !== null
         && isPpcsRouteReady(device, this.#devices, dskPeerSerials),
       guardMode: device.reads.guardMode ?? null,
+      guardModeReadOnlySupported: this.config.experimentalModelControls === true
+        && device.model === "T81A0" && device.deviceType === 10005 && device.category === "eufy_security"
+        && route?.homeBaseAttached === false && route.peer.serial === device.serial
+        && (device.channel === null || device.channel === 0),
       guardModeControlSupported: device.reads.guardMode !== undefined
         && supportsStandaloneGuardMode(device)
         && route?.homeBaseAttached === false

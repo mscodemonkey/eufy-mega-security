@@ -37,6 +37,7 @@ class StationModeSensorTest(unittest.TestCase):
         ]
         namespace = {
             "EufyStationEntity": type("StationEntity", (), {}),
+            "EufyGatewayEntity": type("GatewayEntity", (), {"available": True}),
             "SensorEntity": type("SensorEntity", (), {}),
             "SensorDeviceClass": type("DeviceClass", (), {"ENUM": "enum"}),
             "EufyGatewayCoordinator": object,
@@ -67,7 +68,25 @@ class StationModeSensorTest(unittest.TestCase):
         exec(compile(ast.Module(body=[effective], type_ignores=[]), str(ROOT / "sensor.py"), "exec"), namespace)
         effective_class = namespace["EufyEffectiveModeSensor"]
         self.effective = effective_class.__new__(effective_class)
+        camera_sensor = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                             and node.name == "EufyCameraGuardModeSensor")
+        exec(compile(ast.Module(body=[camera_sensor], type_ignores=[]), str(ROOT / "sensor.py"), "exec"), namespace)
+        camera_sensor_class = namespace["EufyCameraGuardModeSensor"]
+        self.camera_sensor = camera_sensor_class.__new__(camera_sensor_class)
 
+    def test_standalone_camera_reports_only_known_modes(self) -> None:
+        """Keep malformed and unsupported values unknown and withdrawn routes unavailable."""
+        self.camera_sensor.camera = {"guardModeReadOnlySupported": True}
+        for value, expected in (
+            (0, "away"), (1, "home"), (63, "disarmed"), (2, None),
+            (6, None), (47, None), (True, None), ("0", None), (None, None),
+        ):
+            with self.subTest(value=value):
+                self.camera_sensor.camera["guardMode"] = value
+                self.assertTrue(self.camera_sensor.available)
+                self.assertEqual(self.camera_sensor.native_value, expected)
+        self.camera_sensor.camera.pop("guardModeReadOnlySupported")
+        self.assertFalse(self.camera_sensor.available)
 
     def test_nvr_custom_mode_and_geofencing_use_catalogue_numbers(self) -> None:
         """Decode confirmed custom mode three and catalogue Geofencing 47."""

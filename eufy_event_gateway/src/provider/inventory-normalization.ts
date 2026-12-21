@@ -547,7 +547,10 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
   const motionSwitch = e50Motion ? e50MotionSwitch
     : attachedMotionAmbiguous ? null : floodlight ? (typeof reviewedMotion === "boolean" ? Number(reviewedMotion) : null)
       : finiteNumber(params.get(e30NativeMotion || c31 || nativeLightMotion ? 6040 : 1011));
-  const guardMode = finiteNumber(params.get(1224));
+  const s120GuardRows = model === "T81A0" && deviceType === 10005
+    ? settingRows.filter(row => row.param_type === 1224) : null;
+  const guardMode = s120GuardRows === null ? finiteNumber(params.get(1224))
+    : s120GuardRows.length === 1 ? finiteNumber(s120GuardRows[0]?.param_value) : null;
   const autoNightVision = finiteNumber(params.get(1013));
   const nightVisionMode = finiteNumber(params.get(1277));
   const privacy6250 = finiteNumber(params.get(6250));
