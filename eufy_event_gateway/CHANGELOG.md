@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.312
+
+- Document the reporter-confirmed T8203 guest-account doorbell press. (#1024)
+- Correct the T8200 compatibility matrix to record confirmed presses, live video and retained event pictures. (#961)
+
 ## 0.1.311
 
 - Offer one opt-in retry after a reported wait timeout on the qualified T8210 HomeBase 3 route. (#854, #878)
