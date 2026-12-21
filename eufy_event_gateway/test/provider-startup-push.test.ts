@@ -1335,10 +1335,11 @@ for (const milliseconds of [false, true]) test(`motion cloud clock consumes stal
   let now = 1_800_000_000_000;
   context.mock.method(Date, "now", () => now);
   const f = discoveryFixture(context);
-  let timestamp = now - 1_000, channel = 3, missing = false;
+  let timestamp = now - 1_000, channel = 3, missing = false, duplicate = false;
   context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [{
     device_sn: "pir", device_model: "T8910", device_type: 10, device_channel: channel, parent_sn: "peer", category: "eufy_security",
-    params: missing ? [] : [{ param_type: 1605, param_value: String(milliseconds ? timestamp : timestamp / 1_000) }],
+    params: missing ? [] : [{ param_type: 1605, param_value: String(milliseconds ? timestamp : timestamp / 1_000) },
+      ...(duplicate ? [{ param_type: "1605", param_value: String(milliseconds ? timestamp + 500 : timestamp / 1_000 + 0.5) }] : [])],
   }] }));
   const poll = async (): Promise<void> => {
     const timer = f.intervals.mock.calls.at(-1)!;
@@ -1349,7 +1350,10 @@ for (const milliseconds of [false, true]) test(`motion cloud clock consumes stal
   try {
     await f.provider.start(f.events);
     await poll(); assert.deepEqual(f.observations.motion, []);
-    timestamp = now; await poll(); assert.deepEqual(f.observations.motion, ["pir"]);
+    const initialSeen = f.state.listSensors()[0]!.lastSeen;
+    timestamp = now; duplicate = true; await poll(); assert.deepEqual(f.observations.motion, []);
+    assert.equal(f.state.listSensors()[0]!.lastSeen, initialSeen);
+    duplicate = false; await poll(); assert.deepEqual(f.observations.motion, ["pir"]);
     now += 180_000; timestamp = now - 90_000; await poll(); assert.equal(f.observations.motion.length, 1);
     timestamp = now + 10_000; await poll(); const seen = f.state.listSensors()[0]!.lastSeen;
     now += 10_000; await poll(); assert.equal(f.observations.motion.length, 1);
