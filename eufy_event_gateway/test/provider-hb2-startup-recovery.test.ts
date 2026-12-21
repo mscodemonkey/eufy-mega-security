@@ -1,5 +1,5 @@
 /**
- * Qualifies the provider's default-off HomeBase startup recovery with synthetic peers.
+ * Qualifies HomeBase startup recovery and speaker ownership with synthetic peers.
  * Fixtures own cloud responses, clocks and transport teardown. No real camera,
  * account or audio setting is read or changed by these ownership regressions.
  */
@@ -11,6 +11,7 @@ import test, { type TestContext } from "node:test";
 import { MegaClient } from "../src/mega/client.js";
 import { MegaPushReceiver } from "../src/mega/push.js";
 import { EufyProvider, supportsExperimentalHb2StartupRecovery, supportsExperimentalT8171StartupRecovery } from "../src/provider/eufy-provider.js";
+import type { CameraIdentity } from "../src/domain/types.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
 import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
 import { HomeBasePpcsSession } from "../src/stream/homebase-ppcs.js";
@@ -22,7 +23,7 @@ async function flush(): Promise<void> {
 }
 
 /** Own one provider, two child routes and independently controllable teardown. */
-async function fixture(context: TestContext, enabled = true, model = "T8140-Z") {
+async function fixture(context: TestContext, enabled = true, model = "T8140-Z", talkback = false) {
   const directory = await mkdtemp(join(tmpdir(), "hb2-startup-"));
   context.mock.method(globalThis, "fetch", async () => { throw Error("Network forbidden"); });
   context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
@@ -33,7 +34,8 @@ async function fixture(context: TestContext, enabled = true, model = "T8140-Z") 
     member: { admin_user_id: "owner" }, p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic" },
   ...["camera", "sibling"].map((serial, channel) => ({ device_sn: serial, device_model: model,
     device_type: hb3 ? 88 : model === "T8210" ? 7 : 14, category: "eufy_security", parent_sn: "base",
-    device_channel: channel + 1, member: { admin_user_id: "owner" } }))];
+    device_channel: channel + 1, member: { admin_user_id: "owner" },
+    ...(talkback ? { params: [{ param_type: 1241, param_value: "1" }] } : {}) }))];
   context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: rows }));
   context.mock.method(MegaClient.prototype, "dskKeys", async () => ({ base: { key: "synthetic", expiresAt: null } }));
   context.mock.method(MegaPushReceiver.prototype, "start", async () => {});
@@ -54,16 +56,19 @@ async function fixture(context: TestContext, enabled = true, model = "T8140-Z") 
     order.push("close"); this.stats.closeReason = "replaced"; this.output.end();
   });
   context.mock.method(FirstPartyPpcsSession.prototype, "waitUntilClosed", async () => { order.push("wait"); await control.teardown; });
-  const events = new Proxy({}, { get: (_target, key) => key === "streamStarted"
-    ? (...args: unknown[]) => { published.push(args); } : () => {} }) as ProviderEvents;
+  const cameras = new Map<string, CameraIdentity>();
+  const events = new Proxy({ camera: (identity: CameraIdentity) => { cameras.set(identity.serial, identity); } },
+    { get: (target, key) => key === "streamStarted"
+      ? (...args: unknown[]) => { published.push(args); } : Reflect.get(target, key) ?? (() => {}) }) as unknown as ProviderEvents;
   const provider = new EufyProvider({ username: "synthetic", password: "synthetic", country: "AU", persistentDirectory: directory,
     maxStreamSeconds: 120, experimentalHb2StartupRecovery: enabled && !hb3,
-    experimentalT8171StartupRecovery: enabled && hb3, apiAuthenticationConfigured: true });
+    experimentalT8171StartupRecovery: enabled && hb3, experimentalHb2LiveTalkback: talkback,
+    apiAuthenticationConfigured: true });
   await provider.start(events); await flush(); sessions.length = 0; order.length = 0;
   context.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1800000000000 });
   context.mock.method(performance, "now", () => Date.now());
   context.after(async () => { control.release(); await provider.close(); await rm(directory, { recursive: true, force: true }); });
-  return { provider, sessions, order, published, control, rows };
+  return { provider, sessions, order, published, control, rows, cameras };
 }
 
 test("recovery admission requires exact owned child, parent, type, channel and opt-in", () => {
@@ -100,6 +105,34 @@ for (const model of ["T8140-Z", "T8210"]) test(`${model} silent startup waits fo
 test("default-off keeps the original silent session", async context => {
   const f = await fixture(context, false); await f.provider.startStream("camera");
   context.mock.timers.tick(12000); await flush(); assert.equal(f.sessions.length, 1); assert.equal(f.order.includes("close"), false);
+});
+
+test("T8210 HomeBase 2 talkback borrows only the selected owner's current media source", async context => {
+  const f = await fixture(context, false, "T8210", true);
+  const owner = context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (id: string) => id === "owner");
+  context.mock.method(MegaClient.prototype, "authenticatedBinding", () => () => true);
+  const currentBinding = context.mock.method(FirstPartyPpcsSession.prototype, "hasHb2TalkbackViewerBinding",
+    (binding: Parameters<FirstPartyPpcsSession["hasHb2TalkbackViewerBinding"]>[0]) =>
+      binding.stationSerial === "base" && binding.channel === 1 && binding.accountId === "owner");
+  const consumed: Buffer[] = [];
+  const play = context.mock.method(FirstPartyPpcsSession.prototype, "playHb2DoorbellAudioStream",
+    async (frames: AsyncIterable<Buffer>) => { for await (const frame of frames) consumed.push(frame); });
+  const signal = new AbortController().signal;
+
+  async function* input(): AsyncGenerator<Buffer> { yield Buffer.from("synthetic audio"); }
+
+  assert.equal(f.cameras.get("camera")?.liveTalkbackSupported, true);
+  await assert.rejects(f.provider.streamCameraAudio("camera", input(), signal), /unavailable/);
+  f.control.video = true;
+  await f.provider.startStream("camera");
+  await f.provider.streamCameraAudio("camera", input(), signal);
+  assert.equal(play.mock.callCount(), 1);
+  assert.deepEqual(consumed, [Buffer.from("synthetic audio")]);
+  assert.equal(currentBinding.mock.callCount(), 2);
+  owner.mock.mockImplementation(() => false);
+  await assert.rejects(f.provider.streamCameraAudio("camera", input(), signal), /unavailable/);
+  assert.equal(f.sessions.length, 1);
+  assert.equal(f.order.includes("close"), false);
 });
 
 for (const progress of ["video", "audio", "reply"] as const) test(`${progress} progress preserves the existing peer`, async context => {

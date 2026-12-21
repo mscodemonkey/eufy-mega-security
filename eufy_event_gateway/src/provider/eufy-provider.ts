@@ -209,6 +209,9 @@ export interface EufyProviderConfig {
   /** Default-off C31 microphone input through its existing media session. */
   readonly experimentalC31LiveTalkback?: boolean;
 
+  /** Admit browser microphone audio only on a qualified, owner-bound HomeBase 2 doorbell. */
+  readonly experimentalHb2LiveTalkback?: boolean;
+
   /** Explicit E30 MQTT opt-in, independent of camera admission and controls. */
   readonly experimentalE30Locks?: boolean;
 
@@ -4206,7 +4209,18 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     finally { if (this.#panControlOperations.get(serial) === current) this.#panControlOperations.delete(serial); }
   }
 
-  /** Retain the selected C31 speaker owner until its original source and input settle. */
+  /** Choose the opt-in speaker profile for the current camera, peer and account. */
+  #liveSpeakerProfile(device: MegaInventoryDevice, route: PpcsStreamRoute | null): "c31" | "hb2" | null {
+    if (this.config.apiAuthenticationConfigured !== true) return null;
+    if (this.config.experimentalC31LiveTalkback === true && supportsStandaloneC31Presets(device, route, true)
+      && supportsC31LiveTalkbackAccount(device, id => this.#client.isAuthenticatedUser(id))) return "c31";
+    if (this.config.experimentalHb2LiveTalkback === true && device.model === "T8210" && device.deviceType === 7
+      && supportsExperimentalHb2LiveAudio(device, route, true) && device.adminUserId
+      && this.#client.isAuthenticatedUser(device.adminUserId) && !hasOtherHomeBaseChannelClaim(device, this.#devices)) return "hb2";
+    return null;
+  }
+
+  /** Retain the original speaker and media owner until the microphone input settles. */
   async streamCameraAudio(serial: string, frames: AsyncIterable<Buffer>, signal: AbortSignal): Promise<void> {
     this.#assertRtcPreparationIdle();
     this.#assertLegacyCamera(serial);
@@ -4214,24 +4228,35 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const route = device ? ppcsStreamRoute(device, this.#devices) : null;
     const session = this.#ppcsStreams.get(serial);
     const account = this.#client.authenticatedBinding();
-    if (!this.config.experimentalC31LiveTalkback || this.config.apiAuthenticationConfigured !== true
-      || !device || !account || !supportsC31LiveTalkbackAccount(device, id => this.#client.isAuthenticatedUser(id))
-      || signal.aborted || this.#panControlOperations.has(serial)
-      || !device || !session || this.#recordingClosing || !supportsStandaloneC31Presets(device, route, true)
+    const profile = device ? this.#liveSpeakerProfile(device, route) : null;
+    if (!profile || !device || !account || signal.aborted || this.#panControlOperations.has(serial)
+      || !session || this.#recordingClosing
       || device.reads.speakerEnabled !== true) throw new Error("Live speaker unavailable or busy");
+    const speakerRouteMatches = (selected: MegaInventoryDevice, selectedRoute: PpcsStreamRoute | null): boolean => {
+      if (profile === "c31") return true;
+      const peer = selectedRoute?.peer;
+      return !!peer?.p2pDid && !!peer.p2pConnection && selected.channel !== null && !!selected.adminUserId
+        && session.hasHb2TalkbackViewerBinding({ stationSerial: peer.serial, p2pDid: peer.p2pDid,
+          appConnection: peer.p2pConnection, channel: selected.channel, accountId: selected.adminUserId });
+    };
+    if (!speakerRouteMatches(device, route)) throw new Error("Live speaker requires the current doorbell view");
     const current = async function* (provider: EufyProvider): AsyncGenerator<Buffer> {
       for await (const frame of frames) {
         signal.throwIfAborted();
         const observed = provider.#devices.get(serial);
+        const observedRoute = observed ? ppcsStreamRoute(observed, provider.#devices) : null;
         if (!account() || provider.#recordingClosing || provider.#ppcsStreams.get(serial) !== session || !observed
-          || inventoryBindingChanged(device, observed) || observed.reads.speakerEnabled !== true) {
+          || inventoryBindingChanged(device, observed) || observed.reads.speakerEnabled !== true
+          || provider.#liveSpeakerProfile(observed, observedRoute) !== profile || !speakerRouteMatches(observed, observedRoute)) {
           throw new Error("Live speaker source changed");
         }
         yield frame;
       }
     };
-    const operation = session.playC31AudioStream(current(this), signal, summary => {
-      logger.info("c31_live_speaker_finished", `model=T817L sent_frames=${summary.sentFrames} acknowledged_frames=${summary.acknowledgedFrames}`
+    const play = profile === "hb2" ? session.playHb2DoorbellAudioStream : session.playC31AudioStream;
+    const operation = play.call(session, current(this), signal, summary => {
+      logger.info(profile === "hb2" ? "hb2_live_speaker_finished" : "c31_live_speaker_finished",
+        `model=${profile === "hb2" ? "T8210" : "T817L"} sent_frames=${summary.sentFrames} acknowledged_frames=${summary.acknowledgedFrames}`
         + ` retransmissions=${summary.retransmissions} stop_attempts=${summary.stopAttempts} pending_frames=${summary.pendingFrames}`);
     });
     this.#panControlOperations.set(serial, operation);
@@ -7015,6 +7040,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const attachedQuality = attachedT8171 && this.#attachedQualityAdmitted(device)
       && this.#ppcsStreams.get(device.serial)?.hasAttachedQualityBinding(route!.peer.serial, device.channel, device.adminUserId) === true;
     const standaloneQuality = s220Quality || supportsStandaloneStreamingQuality(device, route, isPpcsRouteReady(device, this.#devices, dskPeerSerials));
+    const liveSpeakerProfile = this.#liveSpeakerProfile(device, route);
     const identity: CameraIdentity = {
       deviceType: device.deviceType,
       serial: device.serial,
@@ -7034,11 +7060,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         speakerVolume: device.reads.speakerVolume ?? null,
       },
       talkbackSupported: supportsStandaloneC31Presets(device, route, isPpcsRouteReady(device, this.#devices, dskPeerSerials)),
-      liveTalkbackEnabled: this.config.experimentalC31LiveTalkback === true && this.config.apiAuthenticationConfigured === true
-        && supportsStandaloneC31Presets(device, route, true) && supportsC31LiveTalkbackAccount(device, id => this.#client.isAuthenticatedUser(id)),
-      liveTalkbackSupported: this.config.experimentalC31LiveTalkback === true && this.config.apiAuthenticationConfigured === true
-        && supportsStandaloneC31Presets(device, route, isPpcsRouteReady(device, this.#devices, dskPeerSerials))
-        && device.reads.speakerEnabled === true && supportsC31LiveTalkbackAccount(device, id => this.#client.isAuthenticatedUser(id)),
+      liveTalkbackEnabled: liveSpeakerProfile !== null,
+      liveTalkbackSupported: liveSpeakerProfile !== null && isPpcsRouteReady(device, this.#devices, dskPeerSerials)
+        && device.reads.speakerEnabled === true,
       motionSensitivityControlSupported: settingRouteReady && sensitivityProfile !== null
         && (sensitivityProfile.experimental !== true || this.config.experimentalModelControls === true
           && (experimentalSettingsReady || this.#hb2SensitivityMember(device, route?.peer)) && this.config.apiAuthenticationConfigured === true
@@ -9133,16 +9157,21 @@ export function ppcsStreamRoute(
 ): PpcsStreamRoute | null {
   if (isE21(device) && (device.parentSerial !== device.serial || device.channel !== 0)) return null;
   const route = resolveDeviceRoute(device, devicesBySerial);
-  if (device.channel !== null && usesT8420XHomeBase3Route(device, route)) {
-    for (const other of devicesBySerial.values()) {
-      if (other.serial !== device.serial && other.serial !== device.parentSerial
-        && other.parentSerial === device.parentSerial && other.channel === device.channel) return null;
-    }
-  }
+  if (usesT8420XHomeBase3Route(device, route) && hasOtherHomeBaseChannelClaim(device, devicesBySerial)) return null;
   if (isT8442Camera(device) && (!route?.homeBaseAttached || route.peer.model !== "T8030" || route.peer.deviceType !== 18
     || route.peer.category !== "eufy_security" || !device.adminUserId || route.peer.adminUserId !== device.adminUserId
     || device.channel === null || !Number.isInteger(device.channel) || device.channel < 0 || device.channel > 31)) return null;
   return route ? { peer: route.peer, homeBaseAttached: route.homeBaseAttached } : null;
+}
+
+/** Count claims in inventory even when the other device cannot stream in EMS. */
+function hasOtherHomeBaseChannelClaim(device: MegaInventoryDevice, devicesBySerial: ReadonlyMap<string, MegaInventoryDevice>): boolean {
+  if (device.channel === null) return false;
+  for (const other of devicesBySerial.values()) {
+    if (other.serial !== device.serial && other.serial !== device.parentSerial
+      && other.parentSerial === device.parentSerial && other.channel === device.channel) return true;
+  }
+  return false;
 }
 
 /** Select the floodlight route whose camera identity depends on a HomeBase channel. */

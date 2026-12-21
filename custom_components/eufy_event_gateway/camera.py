@@ -1554,10 +1554,11 @@ def _read_speaker_audio(filename: str) -> bytes:
 
 
 def _live_talkback_camera(camera: dict[str, Any]) -> bool:
-    """Keep native WebRTC detection confined to the opted-in exact C31 class."""
+    """Select WebRTC only for camera models admitted by the gateway's talkback route."""
     return (WebRTCAnswer is not None and WebRTCError is not None
             and camera.get("liveTalkbackEnabled") is True
-            and camera.get("model") == "T817L" and camera.get("deviceType") == 10031)
+            and (camera.get("model"), camera.get("deviceType"))
+            in (("T817L", 10031), ("T8210", 7)))
 
 
 @dataclass
@@ -1570,7 +1571,7 @@ class _LiveTalkbackSession:
 
 
 class EufyGatewayLiveTalkbackCamera(EufyGatewayCamera):
-    """Own native C31 viewer signalling while the gateway owns its media and audio.
+    """Own native viewer signalling while the gateway owns its media and audio.
 
     Normal cameras keep their HLS class. Each HA session maps only to its own
     returned gateway ID. Pending offers and ICE are bounded, and removal closes

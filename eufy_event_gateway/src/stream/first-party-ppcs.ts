@@ -2984,8 +2984,36 @@ export class FirstPartyPpcsSession {
       || this.#options.homeBaseAttached || this.#options.channel !== 0) {
       throw new Error("Live speaker requires the owned standalone C31 media session");
     }
+    await this.#playSharedSpeaker(frames, false, signal, finished);
+  }
+
+  /** Borrow the existing T8210 viewer for attached-camera microphone audio. */
+  async playHb2DoorbellAudioStream(frames: AsyncIterable<Buffer>, signal?: AbortSignal, finished?: (summary: C31SpeakerSummary) => void): Promise<void> {
+    if (this.#speaker || !this.#hb2TalkbackViewerReady()) {
+      throw new Error("Live speaker requires a playing T8210 on HomeBase 2");
+    }
+    await this.#playSharedSpeaker(frames, true, signal, finished);
+  }
+
+  /** Check that the active speaker still belongs to the selected doorbell and peer. */
+  hasHb2TalkbackViewerBinding(binding: Pick<PpcsCameraOptions, "stationSerial" | "p2pDid" | "appConnection" | "channel" | "accountId">): boolean {
+    return this.#hb2TalkbackViewerReady() && this.#matchesViewerBinding(binding);
+  }
+
+  /** Require an original media owner that has already delivered video. */
+  #hb2TalkbackViewerReady(): boolean {
+    return !this.#closed && this.#remote !== null && (this.#options.purpose ?? "media") === "media"
+      && this.#options.cameraModel === "T8210" && this.#options.cameraDeviceType === 7
+      && this.#options.homeBaseAttached === true && this.#options.stationModel === "T8010"
+      && this.#options.stationDeviceType === 0 && Number.isInteger(this.#options.channel)
+      && this.#options.channel >= 0 && this.#options.channel <= 31 && this.stats.videoOutputFrames > 0;
+  }
+
+  /** Keep the original viewer until the bounded microphone sender has stopped. */
+  async #playSharedSpeaker(frames: AsyncIterable<Buffer>, attached: boolean, signal?: AbortSignal,
+    finished?: (summary: C31SpeakerSummary) => void): Promise<void> {
     await this.#waitForLevel2Key();
-    const sender = this.#createC31Speaker();
+    const sender = this.#createC31Speaker(attached);
     try { await sender.stream(frames, signal); }
     finally {
       try { sender.close(); }
@@ -2995,9 +3023,17 @@ export class FirstPartyPpcsSession {
   }
 
   /** Reserve this original session's one speaker after its key has settled. */
-  #createC31Speaker(): C31TalkbackSender {
+  #createC31Speaker(attached = false): C31TalkbackSender {
     if (this.#closed || !this.#remote || this.#speaker || !this.#level2Key) throw new Error("Speaker connection unavailable");
+    const channel = attached ? this.#options.channel : 0;
     const control = (commandType: 1001 | 1002): void => {
+      if (attached) {
+        const body = Buffer.alloc(4);
+        body.writeUInt32LE(channel);
+        const command = commandType === 1001 ? 1005 : 1006;
+        this.#sendCommand(command, rawPayload(encryptLevel2(body, this.#level2Key!, this.#level2Seq++), channel, 8, [8, 0], 0));
+        return;
+      }
       const value = JSON.stringify({ commandType, data: { transaction: `${Date.now()}` } });
       this.#sendCommand(1700, rawPayload(encryptLevel2(Buffer.from(value), this.#level2Key!, this.#level2Seq++), 0, 8, [8, 0], 0));
     };
@@ -3008,7 +3044,8 @@ export class FirstPartyPpcsSession {
       send: (frame, retrySequence) => {
         if (this.#closed || !this.#remote) throw new Error("Speaker connection closed");
         const sequence = retrySequence ?? (this.#speakerSequence++ & 0xffff);
-        const packet = Buffer.concat([DATA.video, u16(sequence), MAGIC, u16le(1301), rawPayload(c31TalkbackBody(frame), 0, 0, [1, 0], 0)]);
+        const packet = Buffer.concat([DATA.video, u16(sequence), MAGIC, u16le(1301),
+          rawPayload(c31TalkbackBody(frame, channel), channel, 0, [1, 0], 0)]);
         this.#send(REQ.data, packet, this.#remote);
         return sequence;
       } });

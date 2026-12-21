@@ -35,6 +35,9 @@ configuration:
   experimental_c31_live_talkback:
     name: C31 live talkback (experimental)
     description: Try microphone audio in the normal C31 camera viewer. The microphone button needs Home Assistant 2026.11 or later, its Two-way audio Labs option and HTTPS. Views are limited to two minutes. Private raw-message history, when enabled, can retain speaker audio. Off by default. Audible output needs confirmation.
+  experimental_hb2_live_talkback:
+    name: HomeBase 2 doorbell talkback (experimental)
+    description: Try microphone audio for an owner's T8210 on HomeBase 2. Requires Home Assistant 2026.11 or later, its Two-way audio Labs option and HTTPS. The microphone starts only when you use it in the viewer. Private raw-message history, when enabled, can retain speaker audio. Off by default. Audible output still needs testing.
   experimental_general_rtc:
     name: Experimental general camera video test
     description: Enable a consented ten-second private video test in Diagnostics for a supported camera on the owner account. A guest account is refused. The Eufy live-view PIN you enter is sent to Eufy and is not stored. Excludes cameras on an NVR and the T8224 doorbell. Hardware behaviour is unconfirmed. Off by default.

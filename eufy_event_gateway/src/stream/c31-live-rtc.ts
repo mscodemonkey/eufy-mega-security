@@ -45,7 +45,7 @@ export interface C31LiveRtcEffects {
   speaker(serial: string, frames: AsyncIterable<Buffer>, signal: AbortSignal): Promise<void>;
 
   /** Publish content-free closure counters after owned children and audio settle. */
-  finished(summary: C31LiveRtcSummary): void;
+  finished(summary: C31LiveRtcSummary, serial: string): void;
 }
 
 /** Peer-local outcomes describe this path, not physical speaker output. */
@@ -316,7 +316,7 @@ class C31RtcSession {
       await Promise.all([this.#videoSocket, this.#audioSocket].map(socket => new Promise<void>(resolve => {
         try { socket.close(() => resolve()); } catch { resolve(); }
       })));
-      this.effects.finished({ outcome, ...this.#counts }); this.retired();
+      this.effects.finished({ outcome, ...this.#counts }, this.serial); this.retired();
     });
     return this.#closing;
   }

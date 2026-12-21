@@ -25,18 +25,21 @@ function offer(): string {
     "m=audio 9 UDP/TLS/RTP/SAVPF 0", ...common, "a=mid:1", "a=sendrecv", "a=rtpmap:0 PCMU/8000", ""].join("\r\n");
 }
 
-for (const enabled of [false, true]) {
-  test(`live talkback HTTP admission and cleanup, enabled=${enabled}`, async () => {
+for (const model of ["T817L", "T8210"] as const) for (const enabled of [false, true]) {
+  test(`live talkback HTTP admission and cleanup for ${model}, enabled=${enabled}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), "talkback-http-"));
     const state = new GatewayState();
-    const camera = { serial: "synthetic", name: "Synthetic", model: "T817L", deviceType: 10031,
-      stationSerial: "synthetic", doorbellSupported: false, streamSupported: true, liveAudioSupported: true, talkbackSupported: true,
+    const c31 = model === "T817L";
+    const camera = { serial: "synthetic", name: "Synthetic", model, deviceType: c31 ? 10031 : 7,
+      stationSerial: c31 ? "synthetic" : "synthetic-base", doorbellSupported: !c31,
+      streamSupported: true, liveAudioSupported: true, talkbackSupported: c31,
       liveTalkbackEnabled: true, liveTalkbackSupported: true };
     state.registerCamera(camera);
     let sourceCalls = 0, speakerCalls = 0;
     const provider = { streamCameraAudio: async () => { speakerCalls++; }, playCameraAudio: async () => { speakerCalls++; } } as unknown as CameraProvider;
     const streams = { addTransportClient: async () => { sourceCalls++; } } as unknown as LiveStreamManager;
-    const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "x".repeat(32), experimentalC31LiveTalkback: enabled },
+    const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "x".repeat(32),
+      experimentalC31LiveTalkback: c31 ? enabled : !enabled, experimentalHb2LiveTalkback: c31 ? !enabled : enabled },
       state, new SnapshotStore(directory), streams, provider, null);
     const headers = { authorization: `Bearer ${"x".repeat(32)}`, "content-type": "application/json" };
     try {
