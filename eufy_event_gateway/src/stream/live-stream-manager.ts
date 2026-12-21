@@ -293,6 +293,7 @@ interface Session {
   source: Readable | null;
   audioSource: Readable | null;
   ffmpeg: ChildProcessWithoutNullStreams | null;
+  snapshotExtractorAttempts: number;
   viewerFfmpeg: ChildProcessWithoutNullStreams | null;
 
   /** Bound H.265 snapshot/conversion input. H.264 snapshots retain their existing delivery path. */
@@ -1346,6 +1347,7 @@ export class LiveStreamManager extends EventEmitter {
     session.viewerParameterSets = new VideoParameterSetCache();
     for (const client of session.clients) session.pendingClients.add(client);
     session.ffmpeg = null;
+    session.snapshotExtractorAttempts = 0;
     session.viewerFfmpeg = null;
     session.snapshotInput = null;
     session.viewerInput = null;
@@ -1404,7 +1406,10 @@ export class LiveStreamManager extends EventEmitter {
       const compatibleClients = this.#profileClients(session, "compatible");
       const pendingNative = [...session.pendingClients].some(client => session.clientDeliveries.get(client)?.profile === "native");
       const pendingCompatible = [...session.pendingClients].some(client => session.clientDeliveries.get(client)?.profile === "compatible");
-      const needsStartup = (!session.suppressSnapshots && !session.ffmpeg) || pendingNative
+      const keyframeStarted = session.parameterSets.diagnostics.randomAccessPictures > randomAccessPictures;
+      const needsSnapshotExtractor = !session.suppressSnapshots && !session.ffmpeg
+        && (session.snapshotExtractorAttempts === 0 || (session.snapshotExtractorAttempts === 1 && keyframeStarted));
+      const needsStartup = needsSnapshotExtractor || pendingNative
         || (pendingCompatible && !(codec === "h265" && session.viewerFfmpeg))
         || (codec === "h265" && compatibleClients.length > 0 && (!session.viewerFfmpeg
           || this.#shouldRestartViewerTranscoder(session)));
@@ -1412,7 +1417,6 @@ export class LiveStreamManager extends EventEmitter {
 
       // A media child that fell behind starts again from the decoder start of the next keyframe.
       // That start is built only then, so ordinary chunks never copy the retained group.
-      const keyframeStarted = session.parameterSets.diagnostics.randomAccessPictures > randomAccessPictures;
       const restart = keyframeStarted && (session.snapshotInput?.skipping || session.viewerInput?.skipping)
         ? startup ?? session.parameterSets.startup : null;
       if (bootstrap && session.parameterSets.diagnostics.randomAccessPictures > 0) session.viewerStartup.sourceRandomAccess();
@@ -1422,11 +1426,18 @@ export class LiveStreamManager extends EventEmitter {
           if (previous && previous !== codec) { this.#markViewerClose(session, client, "codec_changed"); client.end(); this.#removeClient(serial, client); }
         }
         let snapshotStarted = false;
-        if (!session.suppressSnapshots && !session.ffmpeg && startup) {
-          session.ffmpeg = this.#startSnapshotExtractor(serial, codec, snapshotStation,
-            () => generation === session.generation);
+        if (needsSnapshotExtractor && startup) {
+          const extractor = this.#startSnapshotExtractor(serial, codec, snapshotStation,
+            () => generation === session.generation && session.ffmpeg === extractor);
+          session.ffmpeg = extractor;
+          session.snapshotExtractorAttempts++;
+          extractor.once("close", () => {
+            if (session.ffmpeg !== extractor) return;
+            session.ffmpeg = null;
+            session.snapshotInput = null;
+          });
           session.snapshotInput = codec === "h265"
-            ? new MediaInputBound(session.ffmpeg.stdin, codec, this.nowMilliseconds) : null;
+            ? new MediaInputBound(extractor.stdin, codec, this.nowMilliseconds) : null;
           snapshotStarted = session.parameterSets.startupIncludesLatest;
           if (session.snapshotInput) session.snapshotInput.write(startup);
           else if (session.ffmpeg.stdin.writable) session.ffmpeg.stdin.write(startup);
@@ -1992,8 +2003,8 @@ export class LiveStreamManager extends EventEmitter {
     const canPublish = (): boolean => {
       const camera = this.state.getCamera(serial);
       const currentStation = guardedSnapshotStation(camera);
-      return station === null && currentStation === null
-        || current() && camera.streamSupported && currentStation === station;
+      return current() && (station === null && currentStation === null
+        || camera.streamSupported && currentStation === station);
     };
     process.stdout.on("data", (chunk: Buffer) => {
       if (!canPublish()) return;
@@ -2202,6 +2213,7 @@ export class LiveStreamManager extends EventEmitter {
         source: null,
         audioSource: null,
         ffmpeg: null,
+        snapshotExtractorAttempts: 0,
         viewerFfmpeg: null,
         snapshotInput: null,
         viewerInput: null,
