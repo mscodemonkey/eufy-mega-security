@@ -176,6 +176,12 @@ function isE340FloodlightTrialRoute(route: ModelControlRoute): boolean {
     && route.channel !== null && Number.isInteger(route.channel) && route.channel >= 0 && route.channel <= 31;
 }
 
+/** Identify the S340's self-owned channel-zero route for a momentary light action. */
+export function isStandaloneS340ManualLightTrialRoute(route: ModelControlRoute): boolean {
+  return route.model === "T8170" && route.deviceType === 48 && !route.homeBaseAttached
+    && route.peerModel === "T8170" && route.peerDeviceType === 48 && route.selfPeer && route.channel === 0;
+}
+
 /** Identify only the L40's self-owned channel-zero timed-light route. */
 export function isL40ManualLightTrialRoute(route: ModelControlRoute): boolean {
   return route.model === "T8123" && route.deviceType === 61 && !route.homeBaseAttached
@@ -199,7 +205,9 @@ export function modelControlTrialActions(route: ModelControlRoute): readonly Mod
   if (route.model === "T8110" && route.deviceType === 10035 && route.peerModel === "T8110") return ["spotlight", "spotlightState"];
   if (route.model === "T814X" && route.deviceType === 10037 && route.peerModel === "T814X") return ["ptz", "spotlight", "aiTracking"];
   if (route.model === "T8425" && route.deviceType === 47 && route.peerModel === "T8425") return ["ptz"];
-  if (route.model === "T8170" && route.deviceType === 48 && route.peerModel === "T8170") return ["alarmState"];
+  if (route.model === "T8170" && route.deviceType === 48 && route.peerModel === "T8170") {
+    return isStandaloneS340ManualLightTrialRoute(route) ? ["alarmState", "manualLight"] : ["alarmState"];
+  }
   if (route.model === "T8423" && route.deviceType === 38) return ["motion", "spotlight", "ptz"];
   if (route.model === "T8417" && route.deviceType === 105) {
     return route.peerModel === "T8417" ? ["motion", "ptz"] : ["motion"];
@@ -222,7 +230,7 @@ export function modelControlTrialCommand(
   if (!accountId || !modelControlTrialActions(route).includes(request.action)) throw new Error("Model control trial route unavailable");
   if (!Number.isSafeInteger(transaction) || transaction < 1_000_000_000_000) throw new Error("Invalid control transaction");
   if (request.action === "manualLight") {
-    if (isS340ManualLightTrialRoute(route)) return { command: 1700,
+    if (isS340ManualLightTrialRoute(route) || isStandaloneS340ManualLightTrialRoute(route)) return { command: 1700,
       value: JSON.stringify({ commandType: 1400, data: { value: request.enabled ? 1 : 0,
         open: request.enabled ? 1 : 0, type: 2, time: 60 } }) };
     if (isL40ManualLightTrialRoute(route)) return { command: 1700,
