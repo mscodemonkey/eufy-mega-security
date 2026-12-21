@@ -49,6 +49,7 @@ async function fixture(context: TestContext, enabled = true, model = "T8140-Z", 
     sessions.push(this); order.push("start");
     Object.defineProperty(this, "stats", { value: { ...this.stats, camId: 1, mediaStartAcknowledged: 1, mediaStartResult: control.result, mediaStartAttempts: 1, gatewayInfoAcknowledged: 1,
       videoFrames: control.video ? 12 : 0, videoOutputFrames: control.video ? 12 : 0,
+      videoDecoderReady: control.video && control.bootstrap,
       audioFrames: control.audio ? 1 : 0, videoCodec: "h264" } });
     this.stats.commands.push(1100, ...(control.reply || control.result !== null ? [1032, 1350, 1351, 1139] : []));
     this.stats.videoNalTypes.push(...(control.bootstrap ? [7, 8, 5] : [1, 6]));

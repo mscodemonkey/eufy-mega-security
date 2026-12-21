@@ -75,7 +75,7 @@ import type { NvrSavedEventHistory } from "../stream/nvr-saved-event-history.js"
 import { CloudRecordingError } from "../stream/cloud-recordings.js";
 import { DoorbellRtcSession } from "../stream/doorbell-rtc-session.js";
 import { DoorbellRtcError } from "../stream/doorbell-rtc-offer.js";
-import { CameraControlAcknowledgementTimeoutError, FirstPartyPpcsSession, type PpcsCipherKeyOutcome, PpcsLookupTimeoutError, hasDecoderReadyKeyframe } from "../stream/first-party-ppcs.js";
+import { CameraControlAcknowledgementTimeoutError, FirstPartyPpcsSession, type PpcsCipherKeyOutcome, PpcsLookupTimeoutError } from "../stream/first-party-ppcs.js";
 import { CameraInfoReadError, cameraInfoFailureReason, cameraInfoFailureDiagnostic } from "../stream/camera-info-failure.js";
 import { observeOwnedStartup } from "../stream/owned-startup-recovery.js";
 import { withCameraControlDeadline } from "./camera-control-deadline.js";
@@ -4153,7 +4153,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
                 ? observed === "stalled" && this.#client.isAuthenticatedUser(device.adminUserId!)
                   && this.#startupPeerIdle(serial, peer.serial)
                   && !this.#stationOperations.has(peer.serial)
-                  && !hasDecoderReadyKeyframe(stream.stats.videoCodec, stream.stats.videoNalTypes)
+                  && !stream.stats.videoDecoderReady
                 : observed === "silent" || observed === "unacknowledged" || observed === "stalled";
             if (replacementAllowed && replacements < (startupTrial ? 1 : 2) && startupDeadline - performance.now() > 500) {
               if (t8210WaitTimeout) assertStartupRoute();
@@ -9392,7 +9392,7 @@ export function isPpcsRouteReady(
 export function ppcsStreamLogSummary(
   model: string,
   route: PpcsStreamRoute | null,
-  stats: Pick<FirstPartyPpcsSession["stats"], "camId" | "dataDatagrams" | "frameHeaders" | "videoFrames"> & Partial<Pick<FirstPartyPpcsSession["stats"], "audioFrames" | "audioClearFrames" | "audioAdtsFrames" | "audioProtectedFrames" | "foreignAudioFrames" | "alternateLookupCandidates" | "batteryHistory" | "closeReason" | "commands" | "directLookupCandidates" | "duplicateDatagrams" | "foreignVideoFrames" | "gatewayInfoAcknowledged" | "gatewayInfoRetransmitted" | "gatewayInfoExpired" | "frameShapes" | "incompleteAccessUnitBytes" | "incompleteAccessUnits" | "localLookupCandidates" | "mediaStartAttempts" | "mediaStartResult" | "mediaStartLowPower" | "mediaStartAcknowledged" | "mediaStartRetransmitted" | "mediaStartExpired" | "mediaStartProtocols" | "originalHomeBaseGatewaySign" | "originalHomeBaseKey" | "mediaStopAttempts" | "mediaStopProtocol" | "parserBlocked" | "parserResyncs" | "pendingBytes" | "sequenceGaps" | "sequenceRestarts" | "sequenceChannels" | "staleDatagrams" | "types" | "videoCodec" | "videoNalTypes" | "videoOutputFrames" | "videoResults">>,
+  stats: Pick<FirstPartyPpcsSession["stats"], "camId" | "dataDatagrams" | "frameHeaders" | "videoFrames"> & Partial<Pick<FirstPartyPpcsSession["stats"], "audioFrames" | "audioClearFrames" | "audioAdtsFrames" | "audioProtectedFrames" | "foreignAudioFrames" | "alternateLookupCandidates" | "batteryHistory" | "closeReason" | "commands" | "directLookupCandidates" | "duplicateDatagrams" | "foreignVideoFrames" | "gatewayInfoAcknowledged" | "gatewayInfoRetransmitted" | "gatewayInfoExpired" | "frameShapes" | "incompleteAccessUnitBytes" | "incompleteAccessUnits" | "localLookupCandidates" | "mediaStartAttempts" | "mediaStartResult" | "mediaStartLowPower" | "mediaStartAcknowledged" | "mediaStartRetransmitted" | "mediaStartExpired" | "mediaStartProtocols" | "originalHomeBaseGatewaySign" | "originalHomeBaseKey" | "mediaStopAttempts" | "mediaStopProtocol" | "parserBlocked" | "parserResyncs" | "pendingBytes" | "sequenceGaps" | "sequenceRestarts" | "sequenceChannels" | "staleDatagrams" | "types" | "videoCodec" | "videoDecoderReady" | "videoNalTypes" | "videoOutputFrames" | "videoResults">>,
   error?: unknown,
 ): string {
   const stage = stats.camId === 0 ? "lookup" : stats.videoFrames === 0 ? "first_frame" : "media";
@@ -9436,7 +9436,7 @@ export function ppcsStreamLogSummary(
     `video_codec=${codec}`,
     `video_nal_types=${nalTypes.join(",") || "none"}`,
     `codec_bootstrap=${codecBootstrap}`,
-    `decoder_ready=${hasDecoderReadyKeyframe(codec, nalTypes)}`,
+    `decoder_ready=${stats.videoDecoderReady ?? false}`,
     `gateway_info_acked=${stats.gatewayInfoAcknowledged ?? 0}`,
     `gateway_info_retransmitted=${stats.gatewayInfoRetransmitted ?? 0}`,
     `gateway_info_expired=${stats.gatewayInfoExpired ?? 0}`,

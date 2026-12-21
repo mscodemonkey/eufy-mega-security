@@ -919,6 +919,16 @@ test("records privacy-safe H.265 NAL types across output chunks", () => {
   assert.deepEqual(normalizer.nalTypes, [32, 33, 34, 19]);
 });
 
+test("HEVC readiness waits for the first slice even when its header crosses chunks", () => {
+  const normalizer = new PpcsVideoStreamNormalizer();
+  normalizer.push(Buffer.from("00000001400100000142010000014401000001260140", "hex"));
+  assert.equal(normalizer.decoderReady, false);
+  normalizer.push(Buffer.from("000000012601", "hex"));
+  assert.equal(normalizer.decoderReady, false);
+  normalizer.push(Buffer.from([0x80]));
+  assert.equal(normalizer.decoderReady, true);
+});
+
 test("converts a length-prefixed NAL split across PPCS video frames", () => {
   const normalizer = new PpcsVideoStreamNormalizer();
   const first = Buffer.from([0, 0, 0, 0xfc, 0x21, 0xe6, 0x03, 0x04]);

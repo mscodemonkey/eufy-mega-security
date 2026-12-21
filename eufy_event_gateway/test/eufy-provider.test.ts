@@ -1849,6 +1849,7 @@ test("summarizes PPCS failure stages without private transport data", () => {
     videoResults: [],
     videoCodec: "h264",
     videoNalTypes: [7, 8, 5],
+    videoDecoderReady: true,
     mediaStartAttempts: 2,
     mediaStartProtocols: ["level1", "level2"],
     mediaStopAttempts: 1,
