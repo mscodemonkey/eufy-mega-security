@@ -31,7 +31,7 @@ configuration:
     description: Request an existing private cloud recording in Diagnostics with explicit consent. Video only. Local HomeBase recordings and deletion are separate. Off by default.
   experimental_doorbell_rtc:
     name: Experimental standalone doorbell video test
-    description: Enable a consented ten-second private video test in Diagnostics for a standalone Video Doorbell C30. Normal streaming stays unchanged. Hardware behaviour is unconfirmed. Off by default.
+    description: Enable experimental Home Assistant live view for eligible standalone doorbells. Diagnostics also offers a private ten-second clip with your consent. Off by default.
   experimental_c31_live_talkback:
     name: C31 live talkback (experimental)
     description: Try microphone audio in the normal C31 camera viewer. The microphone button needs Home Assistant 2026.11 or later, its Two-way audio Labs option and HTTPS. Views are limited to two minutes. Private raw-message history, when enabled, can retain speaker audio. Off by default. Audible output needs confirmation.
@@ -61,7 +61,7 @@ configuration:
     description: Enable the supported US cloud lock trial for a standalone E30 or reported lock status for a standalone C33. Requires gateway API authentication. Off by default.
   experimental_model_controls:
     name: Experimental model controls
-    description: Enable exact-model control trials in the diagnostics page. Requires manual observation and restoration. Hardware support is unconfirmed. Off by default.
+    description: Show experimental controls and sensors for supported models in Home Assistant. Some actions are available in Diagnostics. Physical behaviour may still need testing. Off by default.
   raw_message_history:
     name: Private raw message history
     description: Record application traffic privately for retrospective debugging. Encrypted local storage retains up to 24 hours or 1 GiB. Contains sensitive device and account data. Excluded from normal diagnostic exports. Off by default.
@@ -69,16 +69,16 @@ configuration:
     name: Capture failed event images
     description: Private diagnostic capture for 30 minutes after startup. Export within 60 minutes. May contain household images and identifiers. Disable after collecting evidence.
   username:
-    name: Eufy username
-    description: Dedicated guest Eufy account shared with the required cameras.
+    name: Eufy account email
+    description: Email address for the Eufy account the gateway uses to sign in.
   password:
     name: Eufy password
-    description: Password for the dedicated guest Eufy account.
+    description: Password for the Eufy account above.
   country:
     name: Eufy account country
     description: Two-letter country code for the Eufy account, such as AU.
   verification_code:
-    name: Eufy email verification code
-    description: Restart-based fallback for the temporary Eufy email code. Use the gateway Web UI when available. Remove the fallback code after the app connects.
+    name: Eufy email code (restart fallback)
+    description: Enter the code on the gateway's Open Web UI page when asked. Use this field only if you need to submit the code by restarting the app. Clear it after sign-in.
 network:
   3218/tcp: Gateway API
