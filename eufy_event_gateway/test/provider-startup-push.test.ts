@@ -647,8 +647,8 @@ test("throwing stopped callback cannot interrupt provider timer cleanup", async 
 });
 
 /** Collect refresh publications while keeping all station transports offline. */
-function discoveryFixture(context: TestContext) {
-  const f = fixture(context);
+function discoveryFixture(context: TestContext, experimentalModelControls = false) {
+  const f = fixture(context, "/nonexistent/fixture", experimentalModelControls);
   const intervals = context.mock.method(globalThis, "setInterval");
   const push = context.mock.method(MegaPushReceiver.prototype, "start", async () => undefined);
   context.mock.method(EufyProvider.prototype, "refreshStation", async () => { throw new Error("Offline station"); });
@@ -668,6 +668,62 @@ function discoveryFixture(context: TestContext) {
   }, { get: (target, key) => Reflect.get(target, key) ?? Reflect.get(f.events, key) }) as unknown as ProviderEvents;
   return { ...f, events, observations, intervals, push };
 }
+
+test("T8203 guest presses require the current membership and exact station", async context => {
+  const f = discoveryFixture(context, true);
+  const guest = { device_sn: "guest", device_model: "T8203", device_type: 93, device_channel: 0,
+    category: "eufy_security", member: { admin_user_id: "fixture-owner", member_user_id: "fixture-guest", member_type: 0 } };
+  let devices = [
+    guest,
+    { ...guest, device_sn: "unbound", member: { ...guest.member, member_user_id: "other-user" } },
+    { ...guest, device_sn: "wrong-role", member: { ...guest.member, member_type: 99 } },
+    { ...guest, device_sn: "attached", parent_sn: "different-station" },
+    { ...guest, device_sn: "duplicate" }, { ...guest, device_sn: "duplicate" },
+  ];
+  context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (id: string) => id === "fixture-guest");
+  context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices }));
+  let deliver!: (event: MegaPushEvent) => void;
+  f.push.mock.mockImplementation(async function(this: MegaPushReceiver) {
+    deliver = Reflect.get(this, "onEvent") as (event: MegaPushEvent) => void;
+  });
+  const presses: string[] = [];
+  f.events.doorbell = (serial, pressed, name) => {
+    assert.equal(name, null);
+    if (pressed) presses.push(serial);
+  };
+  const download = context.mock.method(MegaClient.prototype, "download", async () => {
+    assert.fail("A guest press must not fetch event pictures");
+  });
+  const push = (station: string, stamp: string, kind = 3103): void => {
+    const event = parsePushEvent({ device_sn: "guest", station_sn: station, a: kind,
+      unique_id: stamp, pic_url: "https://example.invalid/event.jpg" });
+    assert.ok(event);
+    deliver(event);
+  };
+  try {
+    await f.provider.start(f.events);
+    const state = f.state.getCamera("guest");
+    assert.equal(state.doorbellSupported, true);
+    assert.equal(state.streamSupported, false);
+    assert.deepEqual(state.supportedDetections, []);
+    for (const serial of ["unbound", "wrong-role", "attached", "duplicate"]) {
+      assert.equal(f.state.hasCamera(serial), false);
+    }
+    await assert.rejects(f.provider.startStream("guest"), /Unknown Eufy camera/);
+    push("different-station", "wrong-station");
+    push("guest", "person", 3102);
+    push("guest", "ring");
+    push("guest", "ring");
+    assert.deepEqual(presses, ["guest"]);
+    devices = [];
+    pollDiscovery(f);
+    await settleDiscovery();
+    assert.equal(f.state.getCamera("guest").doorbellSupported, false);
+    push("guest", "after-revocation");
+    assert.deepEqual(presses, ["guest"]);
+    assert.equal(download.mock.callCount(), 0);
+  } finally { await f.provider.close(); f.state.close(); }
+});
 
 test("shared SoloCam E50 publishes inventory and only station-attributed person alerts", async context => {
   const f = discoveryFixture(context);
