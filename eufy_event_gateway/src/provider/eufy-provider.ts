@@ -4009,6 +4009,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (!device || !isSupportedMegaCamera(device)) throw new Error(`Unknown Eufy camera: ${serial}`);
     const route = ppcsStreamRoute(device, this.#devices);
     const peer = route?.peer;
+    if (peer && isRtcOnlyStation(peer)) throw new NvrTrialError("admission");
     if (isE21(device) && (!this.#e21Inventory.has(serial) || !this.config.experimentalModelControls || !route || route.homeBaseAttached || device.channel !== 0)) throw new E21ControlError("admission");
     const dsk = peer ? await this.#dskKey(peer.serial) : null;
     const dskReadyAt = performance.now();
@@ -9324,6 +9325,13 @@ export function isPpcsStreamSupported(
   return isSupportedMegaCamera(device) && isPpcsRouteReady(device, devicesBySerial, dskPeerSerials);
 }
 
+/** Recognize RTC stations even when their inventory also advertises legacy connection data. */
+function isRtcOnlyStation(peer: Pick<MegaInventoryDevice, "category" | "deviceType" | "model">): boolean {
+  return peer.category === "eufy_security"
+    && ((peer.deviceType === 27 && peer.model.startsWith("T9000"))
+      || (peer.deviceType === 300 && peer.model.startsWith("T8N00")));
+}
+
 /**
  * Check implemented peer transport prerequisites without admitting the row as a camera.
  *
@@ -9336,11 +9344,8 @@ export function isPpcsRouteReady(
   dskPeerSerials: ReadonlySet<string>,
 ): boolean {
   const route = ppcsStreamRoute(device, devicesBySerial);
-  const rtcStation = route?.peer.category === "eufy_security"
-    && ((route.peer.deviceType === 27 && route.peer.model.startsWith("T9000"))
-      || (route.peer.deviceType === 300 && route.peer.model.startsWith("T8N00")));
   return Boolean(
-    !rtcStation && route?.peer.p2pDid
+    route && !isRtcOnlyStation(route.peer) && route.peer.p2pDid
     && route.peer.p2pConnection
     && device.channel !== null
     && dskPeerSerials.has(route.peer.serial),

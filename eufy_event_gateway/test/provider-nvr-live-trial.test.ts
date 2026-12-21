@@ -13,6 +13,7 @@ import { observeLogEvents } from '../src/logging.js';
 import { EufyProvider } from '../src/provider/eufy-provider.js';
 import type { ProviderEvents } from '../src/provider/provider.js';
 import { NvrTrialError } from '../src/stream/nvr-protocol.js';
+import { FirstPartyPpcsSession } from '../src/stream/first-party-ppcs.js';
 import { NvrRtcSession } from '../src/stream/nvr-rtc-session.js';
 import { GatewayState } from '../src/domain/gateway-state.js';
 
@@ -36,11 +37,15 @@ for (const mode of [...additional.keys(), 'state-read', 'state-read-failure', 's
   const channel = Object.hasOwn(channels, mode) ? channels[mode] : 3;
   context.mock.method(MegaClient.prototype, 'inventory', async () => ({ devices: [
     { device_sn: 'synthetic-station', device_model: parentModel, device_type: parentType,
-      category: 'eufy_security', member: mode === 'missing-owner' ? {} : { admin_user_id: 'synthetic-owner' } },
+      category: 'eufy_security', p2p_did: 'TEST-12345678-TEST', p2p_conn: 'synthetic', member: mode === 'missing-owner' ? {} : { admin_user_id: 'synthetic-owner' } },
     { device_sn: 'synthetic-camera', device_model: additional.has(mode) ? mode : mode === 'wrong-camera' ? 'T8416' : 'T8E00', device_type: additional.get(mode) ?? (mode === 'wrong-type' ? 105 : 301),
       category: 'eufy_security', parent_sn: 'synthetic-station', device_channel: channel, member: mode === 'child-owner-mismatch' ? { admin_user_id: 'synthetic-other-owner' } : mode === 'equal-owner' ? { admin_user_id: 'synthetic-owner' } : {} },
   ] }));
   context.mock.method(MegaPushReceiver.prototype, 'start', async () => {});
+  context.mock.method(MegaClient.prototype, 'dskKeys', async () => ({
+    'synthetic-station': { key: 'synthetic', expiresAt: null },
+  }));
+  const legacyStart = context.mock.method(FirstPartyPpcsSession.prototype, 'start', async () => {});
   const refreshes: (() => void)[] = [];
   context.mock.method(globalThis, 'setInterval', (callback: () => void) => { refreshes.push(callback); return { unref() {} } as unknown as NodeJS.Timeout; });
   let finishSign!: () => void, enterSign!: () => void;
@@ -93,7 +98,13 @@ for (const mode of [...additional.keys(), 'state-read', 'state-read-failure', 's
     }
     assert.equal(state.getCamera('synthetic-camera').streamSupported, false);
     if (!additional.has(mode)) assert.ok(Object.entries(state.getCamera('synthetic-camera')).filter(([key]) => key.endsWith('Supported')).every(([, value]) => value === false));
-    await assert.rejects(provider.startStream('synthetic-camera')); assert.equal(contexts, 0);
+    if (additional.has(mode)) {
+      await assert.rejects(provider.startStream('synthetic-camera'), { message: 'NVR video test failed at admission' });
+    } else {
+      await assert.rejects(provider.startStream('synthetic-camera'));
+    }
+    assert.equal(contexts, 0);
+    assert.equal(legacyStart.mock.callCount(), 0);
     const release = provider.reserveNvrLiveTrial('synthetic-camera', controller.signal);
     assert.equal(contexts, 0);
     if (mode === 'pending-sign') {
