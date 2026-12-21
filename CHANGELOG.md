@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.317
+
+- Preserve the first camera video header across chunks and recognize valid HEVC opening pictures. (#1039)
+
 ## 0.1.316
 
 - Keep the first-picture deadline active when the camera sends only the continuation of a keyframe. (#1039)
