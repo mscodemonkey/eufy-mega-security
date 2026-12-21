@@ -124,6 +124,21 @@ class CameraInventoryEntitiesTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertNotIn("reported_manual_floodlight_enabled", attributes)
 
+    async def test_nvr_s4_reports_tracking_without_inferring_activity(self) -> None:
+        """Expose only the allowed model's reported setting while preserving false."""
+        getter = load_function("camera.py", "extra_state_attributes", {}, "EufyGatewayCamera")
+        entity = SimpleNamespace(camera={"model": "T8E00", "nvrLiveControlsSupported": True})
+        for value in (False, True, None, 0, "false"):
+            with self.subTest(value=value):
+                entity.camera["aiTrackingEnabled"] = value
+                attributes = getter(entity)
+                if type(value) is bool:
+                    self.assertIs(attributes["reported_ai_tracking_enabled"], value)
+                else:
+                    self.assertNotIn("reported_ai_tracking_enabled", attributes)
+        entity.camera.update(aiTrackingEnabled=True, nvrLiveControlsSupported=False)
+        self.assertNotIn("reported_ai_tracking_enabled", getter(entity))
+
     async def test_reported_settings_are_read_only_and_strictly_boolean(self) -> None:
         """Retain false settings without leaking raw inventory or unknown values."""
         getter = load_function("camera.py", "extra_state_attributes", {}, "EufyGatewayCamera")

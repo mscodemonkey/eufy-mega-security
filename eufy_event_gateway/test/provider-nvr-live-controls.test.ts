@@ -9,6 +9,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { MegaClient } from "../src/mega/client.js";
 import { MegaPushReceiver } from "../src/mega/push.js";
+import type { MegaDevice } from "../src/mega/types.js";
 import { EufyProvider } from "../src/provider/eufy-provider.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
 import { NvrRtcSession } from "../src/stream/nvr-rtc-session.js";
@@ -20,10 +21,11 @@ async function fixture(context: TestContext, model = "T8E00", type = 301, flags 
   let missing = false;
   let clock = 1000, viewer = true, recording = false, active = false, mismatch = false, partial = false;
   let night = 1, quality = 0, tracking: 0 | 1 = 1;
-  const raw = { devices: [
+  const raw: { devices: { -readonly [Key in keyof MegaDevice]: MegaDevice[Key] }[] } = { devices: [
     ...parent ? [{ device_sn: "synthetic-parent", device_model: parent[0], device_type: parent[1], category: "eufy_security", member: { admin_user_id: "synthetic-owner" } }] : [],
     { device_sn: "synthetic-camera", ...parent ? { parent_sn: "synthetic-parent", device_channel: 3 } : {}, device_model: model, device_type: type,
-      category: "eufy_security", member: inherited ? {} : { admin_user_id: "synthetic-owner" } },
+      category: "eufy_security", member: inherited ? {} : { admin_user_id: "synthetic-owner" },
+      params: [] },
   ] };
   const writes: NvrLiveWrite[] = [], refreshes: (() => void)[] = [];
   context.mock.method(globalThis, "fetch", async () => { throw Error("Network forbidden"); });
@@ -396,3 +398,22 @@ for (const mode of ["ready", "disabled", "inherited", "s1", "s350", "alias", "no
     assert.equal(value.writes.length, 0);
   });
 }
+
+
+test("owned NVR S4 exposes reported T8E00 tracking without admitting a write", async context => {
+  const value = await fixture(context);
+  const camera = () => value.state.getCamera("synthetic-camera");
+  assert.equal(camera().aiTrackingEnabled, null);
+  for (const [received, expected] of [["1", true], ["0", false], ["2", null]] as const) {
+    value.raw.devices[1]!.params = [{ param_type: 6016, param_value: received }];
+    await value.refresh();
+    assert.equal(camera().aiTrackingEnabled, expected);
+    assert.equal(camera().aiTrackingControlSupported, false);
+  }
+  value.raw.devices[1]!.params = [{ param_type: 6016, param_value: "1" }, { param_type: 6016, param_value: "1" }];
+  await value.refresh();
+  assert.equal(camera().aiTrackingEnabled, null);
+  await value.provider.startStream("synthetic-camera");
+  await assert.rejects(value.provider.setCameraAiTracking("synthetic-camera", true));
+  assert.deepEqual(value.writes, []);
+});

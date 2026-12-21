@@ -788,6 +788,10 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
             value = reported.get(field)
             if type(value) is int and 0 <= value <= maximum:
                 attributes[attribute] = value
+        tracking = self.camera.get("aiTrackingEnabled")
+        if (self.camera.get("model") == "T8E00" and self.camera.get("nvrLiveControlsSupported") is True
+                and isinstance(tracking, bool)):
+            attributes["reported_ai_tracking_enabled"] = tracking
         mode = reported.get("workingMode")
         if mode in ("Optimal Battery Life", "Optimal Surveillance", "Customize Recording"):
             attributes["reported_working_mode"] = mode
