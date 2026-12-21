@@ -361,14 +361,18 @@ entity:
 config:
   step:
     user:
-      title: Connect to Eufy Mega Security
-      description: Enter the address Home Assistant uses to reach the local gateway.
+      title: Connect to the Eufy Mega Security gateway app
+      description: >-
+        Install and start the Eufy Mega Security gateway app, then sign in there.
+        On Home Assistant OS, install it from Settings → Apps → App Store and use
+        the discovered integration card. With Home Assistant Container, run the
+        gateway separately and enter its connection details below.
       data:
-        url: Gateway URL
-        api_token: API token
+        url: Gateway app URL
+        api_token: Gateway API token
       data_description:
-        url: For example, http://192.168.1.20:3218
-        api_token: Leave blank while the gateway is restricted to the same host.
+        url: Address of the software gateway, for example http://192.168.1.20:3218.
+        api_token: Use the token configured in the gateway. Discovery supplies it automatically.
     reconfigure:
       title: Reconfigure Eufy Mega Security
       description: Update the address or API token used to reach the gateway.

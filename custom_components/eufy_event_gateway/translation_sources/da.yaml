@@ -361,15 +361,19 @@ entity:
 config:
   step:
     user:
-      title: Forbind til Eufy Mega Security
-      description: Indtast addressen Home Assistant bruger til at forbinde til lokal
-        gateway.
+      title: Forbind til gatewayappen Eufy Mega Security
+      description: >-
+        Installér og start gatewayappen Eufy Mega Security, og log på i appen.
+        I Home Assistant OS finder du appen under Indstillinger → Apps →
+        Appbutik. Brug derefter kortet for den fundne integration. Med Home
+        Assistant Container kører du gatewayen separat og indtaster dens
+        forbindelsesoplysninger herunder.
       data:
-        url: Gateway URL
-        api_token: API nøgle
+        url: Gatewayappens URL
+        api_token: Gatewayens API-nøgle
       data_description:
-        url: Eksempel, http://192.168.1.20:3218
-        api_token: Lad være tom hvis gateway er begrænset til samme vært.
+        url: Gatewayappens adresse, f.eks. http://192.168.1.20:3218.
+        api_token: Brug gatewayens API-nøgle. Automatisk registrering udfylder den for dig.
     reconfigure:
       title: Genkonfigurer Eufy Mega Security
       description: Opdater addresse eller API nøgle til gateway.
