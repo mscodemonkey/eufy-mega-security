@@ -33,7 +33,7 @@ import { buildS100SirenCommand } from "./s100-siren-command.js";
 import { S100SirenTrialError, type S100SirenTrialTransport, type S100SirenFailureStage } from "../provider/s100-siren-trial.js";
 import { createECDH, createHmac, generateKeyPairSync, privateDecrypt, randomBytes } from "node:crypto";
 import { unwrapAuthenticatedMediaKey } from "../crypto/media-key.js";
-import { isE330ManualLightTrialRoute, isL40ManualLightTrialRoute, modelControlTrialCommand, type ModelControlRoute, type ModelControlTrial, type AlarmStateTrialResult } from "../provider/model-control-trials.js";
+import { isE330ManualLightTrialRoute, isL40ManualLightTrialRoute, isStandaloneS340ManualLightTrialRoute, modelControlTrialCommand, type ModelControlRoute, type ModelControlTrial, type AlarmStateTrialResult } from "../provider/model-control-trials.js";
 import { validateC31Preference, type C31Preference } from "../provider/c31-preferences.js";
 import { createSocket, type RemoteInfo, type Socket } from "node:dgram";
 import { PassThrough } from "node:stream";
@@ -868,7 +868,8 @@ export function buildModelControlTrialPayload(
   if (request.action === "manualLight" && isE330ManualLightTrialRoute(route)) {
     return { command: frame.command, payload: buildStandaloneCameraLightBody(route.channel!, request.enabled, accountId, legacyKey) };
   }
-  if (frame.command === 1403 || frame.command === 1350 || route.homeBaseAttached) {
+  const standaloneS340Light = request.action === "manualLight" && isStandaloneS340ManualLightTrialRoute(route);
+  if (frame.command === 1403 || frame.command === 1350 || route.homeBaseAttached || standaloneS340Light) {
     if (!level2Key || level2Key.length !== 32) throw new Error("Model control trial requires negotiated level-two encryption");
     const plain = typeof frame.value === "boolean" ? buildCameraEnableBody(route.channel!, frame.value ? 1 : 0, accountId) : Buffer.from(frame.value);
     return { command: frame.command, payload: rawPayload(encryptLevel2(plain, level2Key, sequence), route.channel!, 8, [8, 0], 0) };
@@ -2597,8 +2598,9 @@ export class FirstPartyPpcsSession {
     // Its master-enable setting remains outside this profile.
     const e330Light = request.action === "manualLight" && isE330ManualLightTrialRoute(route);
     const legacyLight = e330Light || request.action === "manualLight" && isL40ManualLightTrialRoute(route);
+    const standaloneS340Light = request.action === "manualLight" && isStandaloneS340ManualLightTrialRoute(route);
     if (!e330Light && ((request.action === "spotlight" && !(route.model === "T8110" && route.deviceType === 10035))
-      || request.action === "ptz" || route.homeBaseAttached)) await this.#waitForLevel2Key();
+      || request.action === "ptz" || route.homeBaseAttached || standaloneS340Light)) await this.#waitForLevel2Key();
     current();
     const frame = buildModelControlTrialPayload(request, route, this.#options.accountId,
       commandKey(this.#options.stationSerial, this.#options.p2pDid), this.#level2Key, this.#level2Seq++, Date.now());
