@@ -1369,7 +1369,9 @@ export class LiveStreamManager extends EventEmitter {
     session.viewerDeliveryCadence = new StreamCadenceTracker();
     session.viewerClientStarts = 0;
     session.viewerClientWrites = 0;
-    session.model = this.state.getCamera(serial).model;
+    const camera = this.state.getCamera(serial);
+    session.model = camera.model;
+    const snapshotStation = guardedSnapshotStation(camera);
 
     source.on("data", (chunk: Buffer) => {
       if (session.generation !== generation) return;
@@ -1421,7 +1423,8 @@ export class LiveStreamManager extends EventEmitter {
         }
         let snapshotStarted = false;
         if (!session.suppressSnapshots && !session.ffmpeg && startup) {
-          session.ffmpeg = this.#startSnapshotExtractor(serial, codec, () => generation === session.generation);
+          session.ffmpeg = this.#startSnapshotExtractor(serial, codec, snapshotStation,
+            () => generation === session.generation);
           session.snapshotInput = codec === "h265"
             ? new MediaInputBound(session.ffmpeg.stdin, codec, this.nowMilliseconds) : null;
           snapshotStarted = session.parameterSets.startupIncludesLatest;
@@ -1981,18 +1984,22 @@ export class LiveStreamManager extends EventEmitter {
     this.emit("viewer-transcoder-stopped", summary);
   }
 
-  #startSnapshotExtractor(serial: string, codec: VideoCodec, current: () => boolean): ChildProcessWithoutNullStreams {
-    const station = guardedSnapshotStation(this.state.getCamera(serial));
+  /** Keep guarded stills tied to the station that owned the source before its first frame. */
+  #startSnapshotExtractor(serial: string, codec: VideoCodec, station: string | null,
+    current: () => boolean): ChildProcessWithoutNullStreams {
     const process = this.createSnapshotExtractor(codec);
     const parser = new JpegParser();
+    const canPublish = (): boolean => {
+      const camera = this.state.getCamera(serial);
+      const currentStation = guardedSnapshotStation(camera);
+      return station === null && currentStation === null
+        || current() && camera.streamSupported && currentStation === station;
+    };
     process.stdout.on("data", (chunk: Buffer) => {
-      if (station) {
-        const camera = this.state.getCamera(serial);
-        if (!current() || !camera.streamSupported || guardedSnapshotStation(camera) !== station) return;
-      }
+      if (!canPublish()) return;
       for (const image of parser.push(chunk)) {
         void this.snapshots.write(serial, image, "image/jpeg", "live", new Date(), station ?? undefined).then((info) => {
-          this.state.updateSnapshot(serial, info);
+          if (canPublish()) this.state.updateSnapshot(serial, info);
         }).catch((error: unknown) => this.emit("warning", error));
       }
     });
