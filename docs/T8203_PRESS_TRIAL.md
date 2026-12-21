@@ -11,6 +11,7 @@ trial only publishes press events. If the guest membership is no longer
 available, the sensor becomes unavailable.
 Live video, snapshots and doorbell settings still need separate support.
 
-Hardware confirmation is pending. To test, ring the doorbell once and check
-whether Home Assistant shows a press. The result is enough. Keep pictures,
-account details and device identifiers private.
+A guest account user confirmed in [issue #1024](https://github.com/mscodemonkey/eufy-mega-security/issues/1024)
+that v0.1.310 showed the Doorbell press sensor and that it registered a ring.
+To test your setup, ring the doorbell once and check whether Home Assistant
+shows a press. Keep pictures, account details and device identifiers private.
