@@ -20,9 +20,10 @@ export function ppcsCandidatePorts(port: number): number[] {
 /** Build broadcast and current-inventory directed targets for a local PPCS lookup. */
 export function ppcsLocalLookupTargets(
   localAddress?: string | null,
+  includeBroadcast = true,
 ): Array<{ readonly host: string; readonly port: number }> {
   return [
-    { host: "255.255.255.255", port: LOCAL_LOOKUP_PORT },
+    ...(includeBroadcast ? [{ host: "255.255.255.255", port: LOCAL_LOOKUP_PORT }] : []),
     ...(localAddress ? [{ host: localAddress, port: LOCAL_LOOKUP_PORT }] : []),
   ];
 }
