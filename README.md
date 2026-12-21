@@ -757,6 +757,8 @@ recovery remains unconfirmed. See [the diagnostic guide](docs/PRIVATE_DIAGNOSTIC
 
 ### Experimental model controls
 
+The Floodlight Cam E340 (T8425/type 47) paired with HomeBase 3 has opt-in manual light buttons for the owning account. The trial requires gateway API authentication and an idle, ready HomeBase connection. Physical on/off behaviour remains unconfirmed. See [#997](https://github.com/mscodemonkey/eufy-mega-security/issues/997).
+
 Exact T8410/type 31 attached to HomeBase 3 has opt-in one-step HA pan/tilt buttons. These require an authenticated Eufy account with camera access, API authentication and a ready HomeBase route. Movement borrows a ready gateway viewer connection on that HomeBase, addressing the target camera without restarting video. With no viewer, it uses the existing isolated model-control trial lifecycle. Viewer startup, stale bindings and conflicting operations are rejected; movement is never automatically retried. Standalone cameras and T8413/T8410C are excluded.
 
 Exact standalone T8417/type 105 (Indoor Cam E30) on direct Wi-Fi has opt-in one-step HA pan/tilt buttons. These require an authenticated Eufy account with camera access, API authentication and a ready direct route. Movement borrows a ready gateway viewer connection for that camera without restarting video, or uses an isolated control connection when idle. Viewer startup, stale bindings and conflicting operations are rejected; movement is never automatically retried. HomeBase-attached routes are excluded.
