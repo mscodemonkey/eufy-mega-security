@@ -18,6 +18,25 @@ test("custom replies retain their IDs and discard storage locations", () => {
   for (const id of [true, "100", 0, 4, 99, 103, NaN, 100.5]) assert.equal(validQuickResponseId(id), false);
 });
 
+test("the vendor's combined list keeps each built-in reply once and retains custom replies", () => {
+  const voice_list = [
+    { voice_id: 1, voice_name: "Built-in reply A", voice_path: "/system/snd/one.snd" },
+    { voice_id: 2, voice_name: "Built-in reply B", voice_path: "/system/snd/two.snd" },
+    { voice_id: 3, voice_name: "Built-in reply C", voice_path: "/system/snd/three.snd" },
+    { voice_id: 100, voice_name: "Synthetic reply A", voice_path: "/user/reply-a.aac" },
+    { voice_id: 101, voice_name: "Synthetic reply B", voice_path: "/user/reply-b.aac" },
+  ];
+  const replies = parseQuickResponseList({ voice_list });
+  assert.deepEqual(replies.map(({ id, custom }) => [id, custom]),
+    [[1, false], [2, false], [3, false], [100, true], [101, true]]);
+  assert.equal(replies[3]?.name, "Synthetic reply A");
+  assert.doesNotMatch(JSON.stringify(replies), /voice_path|\.snd|\.aac/);
+  assert.throws(() => parseQuickResponseList({ voice_list: [...voice_list, voice_list[0]] }));
+  assert.throws(() => parseQuickResponseList({ voice_list: [
+    { ...voice_list[0], voice_path: "/user/not-a-preset.aac" },
+  ] }));
+});
+
 test("malformed, duplicate and oversized custom lists fail closed", () => {
   for (const voice_list of [undefined, null, {}, [null], [{ voice_id: 1, voice_name: "Wrong slot" }],
     [{ voice_id: 100, voice_name: "" }], [{ voice_id: 100, voice_name: "Bad\nlabel" }],
