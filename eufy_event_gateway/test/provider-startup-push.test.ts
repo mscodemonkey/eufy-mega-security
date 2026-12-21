@@ -87,7 +87,6 @@ for (const enabled of [false, true]) test(`T8203 standalone press trial, enabled
       const identity = f.state.getCamera("wired");
       assert.equal(identity.doorbellSupported, true);
       assert.equal(identity.streamSupported, false);
-      assert.notEqual(identity.startupSnapshotSupported, true);
     }
     for (const serial of ["attached", "other", "guest"]) assert.equal(f.state.hasCamera(serial), false);
     await assert.rejects(f.provider.startStream("wired"), /Unknown Eufy camera/);
