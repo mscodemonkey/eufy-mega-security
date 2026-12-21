@@ -4,7 +4,6 @@
  * only temporary listeners and timers used to distinguish silence from sustained progress.
  */
 import type { Readable } from "node:stream";
-import { hasDecoderReadyKeyframe } from "./first-party-ppcs.js";
 
 const STARTUP_VIDEO_UNITS = 10;
 const STARTUP_STALL_MILLISECONDS = 3000;
@@ -20,10 +19,9 @@ export interface OwnedStartupFacts {
   /** Normalized output-unit count used to reject a short startup prefix. */
   readonly videoOutputFrames: number;
   readonly commands: readonly number[];
-  readonly videoCodec: "h264" | "h265" | "unknown";
 
-  /** Cumulative codec-specific NAL evidence from this owned peer. */
-  readonly videoNalTypes: readonly number[];
+  /** Codec setup and the first slice of a random-access picture reached the normalized stream. */
+  readonly videoDecoderReady: boolean;
   readonly closeReason: string;
 }
 
@@ -79,8 +77,7 @@ export function observeOwnedStartup(source: Readable, facts: OwnedStartupFacts,
         outputUnits = facts.videoOutputFrames;
         lastOutputAt = performance.now();
       }
-      if (outputUnits >= STARTUP_VIDEO_UNITS
-        && hasDecoderReadyKeyframe(facts.videoCodec, facts.videoNalTypes)) finish("progress");
+      if (outputUnits >= STARTUP_VIDEO_UNITS && facts.videoDecoderReady) finish("progress");
     };
     source.once("end", ended); source.once("close", ended);
     signal.addEventListener("abort", aborted, { once: true });
@@ -92,7 +89,7 @@ export function observeOwnedStartup(source: Readable, facts: OwnedStartupFacts,
       if (outputUnits > 0 && lastOutputAt !== null) {
         const stalled = performance.now() - lastOutputAt >= STARTUP_STALL_MILLISECONDS;
         if (!stalled) {
-          finish(hasDecoderReadyKeyframe(facts.videoCodec, facts.videoNalTypes) ? "progress" : "unconfirmed");
+          finish(facts.videoDecoderReady ? "progress" : "unconfirmed");
           return;
         }
         if (facts.camId > 0 && facts.mediaStartAcknowledged > 0 && facts.commands.includes(1100)) {

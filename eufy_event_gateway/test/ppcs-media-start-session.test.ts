@@ -262,6 +262,26 @@ test("an acknowledged T8171 start still fails at its original first-frame deadli
   } finally { f.session.close(); }
 });
 
+test("an IDR continuation cannot disarm the T8171 first-picture deadline", async context => {
+  const f = await peer(context, true, "T8171", "media", "T8030");
+  try {
+    await f.negotiate();
+    f.ack(f.sent.at(-1)!.readUInt16BE(6));
+    context.mock.timers.tick(3_000);
+    f.video(1, undefined, Buffer.from("000000016742001e898b600000000168ce3c8000000001654084000000010940", "hex"));
+    assert.ok(f.session.stats.videoNalTypes.includes(5));
+    const delta = Buffer.from("00000001418884000000010940", "hex");
+    context.mock.timers.tick(9_000);
+    f.video(1, undefined, delta);
+    context.mock.timers.tick(6_000);
+    f.video(1, undefined, delta);
+    context.mock.timers.tick(1_999);
+    assert.equal(f.session.stats.closeReason, "open");
+    context.mock.timers.tick(1);
+    assert.equal(f.session.stats.closeReason, "first_frame_timeout");
+  } finally { f.session.close(); }
+});
+
 test("closing an acknowledged T8171 startup stops once and retires its timers", async context => {
   const f = await peer(context, true, "T8171", "media", "T8030");
   try {

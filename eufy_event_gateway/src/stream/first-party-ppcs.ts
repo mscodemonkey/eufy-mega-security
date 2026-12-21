@@ -1298,6 +1298,8 @@ export class PpcsVideoStreamNormalizer {
   // Only the first byte after each Annex-B start code is retained. That is
   // enough to derive the codec-specific NAL type without logging image data.
   readonly #nalHeaderBytes: number[] = [];
+  #hasH264PictureStart = false;
+  #hasH265PictureStart = false;
 
   // Access-unit metadata is a fallback only. Parameter-set NAL units observed
   // in emitted bytes take precedence because they prove the actual codec.
@@ -1331,6 +1333,13 @@ export class PpcsVideoStreamNormalizer {
     return [...new Set(this.#nalHeaderBytes.map((byte) => (
       codec === "h265" ? (byte >> 1) & 0x3f : byte & 0x1f
     )))];
+  }
+
+  /** Require codec setup and the first slice of a random-access picture. */
+  get decoderReady(): boolean {
+    const codec = this.codec;
+    const hasPictureStart = codec === "h264" ? this.#hasH264PictureStart : codec === "h265" && this.#hasH265PictureStart;
+    return hasPictureStart && hasDecoderReadyKeyframe(codec, this.nalTypes);
   }
 
   /**
@@ -1412,11 +1421,8 @@ export class PpcsVideoStreamNormalizer {
    * to public NAL type numbers is deferred to {@link nalTypes} after the codec
    * has been identified.
    *
-   * A start code can be split across two `push` calls. `#nalScanTail` carries
-   * the final four bytes of the previous scan so the next call can recognise
-   * that boundary. The diagnostic set is capped at 16 distinct header bytes:
-   * it is intended to answer whether decoder setup and keyframes appeared,
-   * not to retain or fingerprint the camera's video payload.
+   * The tail also lets a later push complete the slice header when it spans
+   * output chunks. The diagnostic set remains capped at 16 distinct headers.
    */
   #recordNalTypes(output: Buffer): Buffer {
     const data = this.#nalScanTail.length > 0
@@ -1447,13 +1453,18 @@ export class PpcsVideoStreamNormalizer {
       if (!this.#nalHeaderBytes.includes(headerByte) && this.#nalHeaderBytes.length < 16) {
         this.#nalHeaderBytes.push(headerByte);
       }
+      if ((headerByte & 0x1f) === 5 && ((data[payloadOffset + 1] ?? 0) & 0x80) !== 0) {
+        this.#hasH264PictureStart = true;
+      }
+      const h265Type = (headerByte >> 1) & 0x3f;
+      if ((h265Type === 19 || h265Type === 20) && ((data[payloadOffset + 2] ?? 0) & 0x80) !== 0) {
+        this.#hasH265PictureStart = true;
+      }
       offset = payloadOffset + 1;
     }
 
-    // Four bytes cover the longest start code plus a boundary-adjacent byte.
-    // Buffer.from detaches this tiny diagnostic tail from the larger video
-    // buffer so the session does not accidentally keep an entire frame alive.
-    this.#nalScanTail = Buffer.from(data.subarray(Math.max(0, data.length - 4)));
+    // Keep at most a start code and the two HEVC NAL-header bytes.
+    this.#nalScanTail = Buffer.from(data.subarray(Math.max(0, data.length - 6)));
     return output;
   }
 }
@@ -1854,6 +1865,7 @@ export class FirstPartyPpcsSession {
     videoResults: [] as string[],
     videoCodec: "unknown" as "h264" | "h265" | "unknown",
     videoNalTypes: [] as number[],
+    videoDecoderReady: false,
     gatewayInfoAcknowledged: 0,
     gatewayInfoRetransmitted: 0,
     gatewayInfoExpired: 0,
@@ -4138,9 +4150,8 @@ export class FirstPartyPpcsSession {
       this.#recordS340MediaStage("video_command");
       if (this.#writeVideo(payload, signCode)) {
         this.#mediaStart.mediaReceived();
-        const decoderReady = hasDecoderReadyKeyframe(this.stats.videoCodec, this.stats.videoNalTypes);
         this.#lastDeliveredMediaFrameAt = Date.now();
-        if ((!this.#options.homeBaseAttached || decoderReady) && this.#firstFrameTimer) {
+        if ((!this.#options.homeBaseAttached || this.stats.videoDecoderReady) && this.#firstFrameTimer) {
           clearTimeout(this.#firstFrameTimer);
           this.#firstFrameTimer = null;
         }
@@ -4208,6 +4219,7 @@ export class FirstPartyPpcsSession {
       const normalized = this.#videoNormalizer.push(unit.data, declaredCodec ?? undefined);
       this.stats.videoCodec = this.#videoNormalizer.codec;
       this.stats.videoNalTypes = [...this.#videoNormalizer.nalTypes];
+      this.stats.videoDecoderReady = this.#videoNormalizer.decoderReady;
       if (normalized.length === 0) {
         this.#recordVideoResult("framing-prefix-buffered");
         continue;

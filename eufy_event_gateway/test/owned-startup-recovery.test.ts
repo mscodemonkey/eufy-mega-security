@@ -11,7 +11,7 @@ import { acknowledgedStartupIsSilent, unacknowledgedStartupIsSilent, observeOwne
 /** Create independent delivered-start facts with no application or media progress. */
 function facts(): OwnedStartupFacts {
   return { camId: 1, mediaStartAcknowledged: 1, mediaStartAttempts: 1, gatewayInfoAcknowledged: 1, videoFrames: 0, videoOutputFrames: 0,
-    commands: [1100], closeReason: "open", videoCodec: "h264", videoNalTypes: [7, 8, 5] };
+    commands: [1100], closeReason: "open", videoDecoderReady: false };
 }
 
 test("recovery requires acknowledged delivery and complete application silence", () => {
@@ -47,6 +47,7 @@ test("progress leaves the first media bytes buffered for the viewer", async cont
   source.write(Buffer.from("first-media-unit"));
   state.videoFrames = 10;
   state.videoOutputFrames = 10;
+  state.videoDecoderReady = true;
   context.mock.timers.tick(50);
   assert.equal(await result, "progress");
   assert.equal(source.read().toString(), "first-media-unit");
@@ -85,7 +86,7 @@ for (const advancing of [false, true]) test(`short startup media is distinguishe
   context.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1800000000000 });
   context.mock.method(performance, "now", () => Date.now());
   const source = new PassThrough();
-  const state = { ...facts(), videoFrames: 3, videoOutputFrames: 3, commands: [1100, 1350, 1300] };
+  const state = { ...facts(), videoFrames: 3, videoOutputFrames: 3, commands: [1100, 1350, 1300], videoDecoderReady: true };
   const result = observeOwnedStartup(source, state, 6000, new AbortController().signal);
   context.mock.timers.tick(5000);
   if (advancing) state.videoOutputFrames++;
@@ -98,7 +99,7 @@ for (const advancing of [false, true]) test(`missing decoder bootstrap preserves
   context.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1800000000000 });
   context.mock.method(performance, "now", () => Date.now());
   const source = new PassThrough();
-  const state = { ...facts(), videoFrames: 12, videoOutputFrames: 12, commands: [1100, 1300], videoNalTypes: [1] };
+  const state = { ...facts(), videoFrames: 12, videoOutputFrames: 12, commands: [1100, 1300] };
   const result = observeOwnedStartup(source, state, 6000, new AbortController().signal);
   context.mock.timers.tick(5000);
   if (advancing) state.videoOutputFrames++;
