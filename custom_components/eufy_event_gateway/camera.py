@@ -40,7 +40,7 @@ except ImportError:
     CameraEntityCapabilities = None
 
 from homeassistant.components.stream.const import CONF_USE_WALLCLOCK_AS_TIMESTAMPS
-from homeassistant.const import ATTR_ENTITY_ID, CONF_FILENAME
+from homeassistant.const import CONF_FILENAME
 from homeassistant.core import HomeAssistant, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -57,7 +57,7 @@ from homeassistant.util import dt as dt_util
 from . import EufyGatewayConfigEntry
 from .client import GatewayClientError
 from .coordinator import EufyGatewayCoordinator
-from .image_cache import allow_retained_fallback
+from .image_cache import allow_retained_fallback, usable_image
 from .entity import EufyGatewayEntity, EufyStationEntity
 from .const import (
     CONF_FAST_NATIVE_HLS,
@@ -933,15 +933,12 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
                 "allowlisted path ending in .jpg"
             )
         try:
-            await self.coordinator.client.capture_snapshot(self.serial)
-        except GatewayClientError as error:
+            data = await self.coordinator.client.capture_snapshot(self.serial)
+            if not usable_image(data):
+                raise GatewayClientError("Gateway did not return a complete JPEG")
+            await self.hass.async_add_executor_job(_atomic_write, filename, data)
+        except (GatewayClientError, OSError) as error:
             raise HomeAssistantError(f"Could not capture snapshot: {error}") from error
-        await self.hass.services.async_call(
-            "camera",
-            "snapshot",
-            {ATTR_ENTITY_ID: self.entity_id, CONF_FILENAME: filename},
-            blocking=True,
-        )
 
     async def async_play_audio(self, filename: str) -> None:
         """Play a short native AAC file from a Home Assistant allowlisted path."""

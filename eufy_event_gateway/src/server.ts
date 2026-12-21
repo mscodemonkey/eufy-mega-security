@@ -1476,7 +1476,7 @@ export class GatewayServer {
         request.method === "GET" &&
         segments[0] === "api" && segments[1] === "cameras" && segments[3] === "snapshot" && segments.length === 4
       ) {
-        return await this.#snapshot(segments[2]!, response);
+        return await this.#snapshot(segments[2]!, response, url.searchParams.get("live_revision"));
       }
       if (
         request.method === "GET" &&
@@ -1951,11 +1951,15 @@ export class GatewayServer {
     return json(response, 200, station);
   }
 
-  async #snapshot(serial: string, response: ServerResponse): Promise<void> {
+  /** Serve a retained still, or require the live revision captured by an explicit save. */
+  async #snapshot(serial: string, response: ServerResponse, liveRevision: string | null): Promise<void> {
     if (!this.state.hasCamera(serial)) return json(response, 404, { error: "Camera not found" });
     const retained = await this.snapshots.read(serial);
-    const snapshot = retained && visibleSnapshot(this.state.getCamera(serial), retained.info)
-      ? retained : await this.snapshots.readEvent(serial);
+    const visible = retained && visibleSnapshot(this.state.getCamera(serial), retained.info) ? retained : null;
+    if (liveRevision !== null && (visible?.info.source !== "live" || String(visible.info.revision) !== liveRevision)) {
+      return json(response, 409, { error: "The captured camera frame is no longer available" });
+    }
+    const snapshot = visible ?? await this.snapshots.readEvent(serial);
     if (!snapshot) return this.#waitingImage(response);
     response.writeHead(200, {
       "Content-Type": snapshot.info.contentType,
