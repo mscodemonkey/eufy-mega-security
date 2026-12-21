@@ -11,6 +11,8 @@ import { MegaClient } from "../src/mega/client.js";
 import { MegaPushReceiver } from "../src/mega/push.js";
 import { EufyProvider } from "../src/provider/eufy-provider.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
+import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
+import { HomeBasePpcsSession } from "../src/stream/homebase-ppcs.js";
 
 /** Own a synthetic exact-model provider and capture only its emitted test packets. */
 async function fixture(context: TestContext, mode: string) {
@@ -75,5 +77,78 @@ for (const mode of ["empty", "duplicate", "nonstring", "empty-entry", "error", "
     await f.provider.stopStream("fixture 1234567");
     const stops = f.packets.filter(packet => packet.length >= 24 && packet.readUInt16LE(12) === 1004);
     assert.equal(stops.length, mode === "empty" ? 1 : 0);
+  });
+}
+
+for (const when of ["known", "during connection", "during playback"] as const) {
+  test(`rejects a conflicting T8420X camera channel ${when}`, async context => {
+    let conflict = when === "known";
+    const owner = { admin_user_id: "synthetic-owner" };
+    const base = { device_sn: "synthetic-base", device_model: "T8030", device_type: 18,
+      category: "eufy_security", member: owner, p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic-peer" };
+    const floodlight = { device_sn: "floodlight", device_model: "T8420X", device_type: 3,
+      category: "eufy_security", member: owner, device_channel: 0, parent_sn: "floodlight",
+      params: [{ param_type: 40008, param_value: base.device_sn }] };
+    const sibling = { device_sn: "sibling", device_model: "T8171", device_type: 88,
+      category: "eufy_security", member: owner, device_channel: 0, parent_sn: base.device_sn };
+    context.mock.method(globalThis, "fetch", async () => { assert.fail("Network forbidden"); });
+    const timers: (() => void)[] = [];
+    const originalSetInterval = globalThis.setInterval;
+    context.mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
+      if (delay === 60_000) timers.push(callback);
+      return originalSetInterval(callback, delay);
+    });
+    context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
+    context.mock.method(MegaClient.prototype, "inventory", async () => ({
+      devices: [base, floodlight, ...(conflict ? [sibling] : [])],
+    }));
+    context.mock.method(MegaClient.prototype, "dskKeys", async () => ({
+      [base.device_sn]: { key: "synthetic", expiresAt: null },
+    }));
+    context.mock.method(MegaPushReceiver.prototype, "start", async () => {});
+    context.mock.method(HomeBasePpcsSession.prototype, "connect", async () => {});
+    context.mock.method(HomeBasePpcsSession.prototype, "readState", async () => ({ childParams: [] }));
+    context.mock.method(HomeBasePpcsSession.prototype, "close", () => {});
+    const connected = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const start = context.mock.method(FirstPartyPpcsSession.prototype, "start", async () => {
+      connected.resolve();
+      if (when === "during connection") await release.promise;
+    });
+    const close = context.mock.method(FirstPartyPpcsSession.prototype, "close", function(this: FirstPartyPpcsSession) {
+      this.output.end();
+    });
+    context.mock.method(FirstPartyPpcsSession.prototype, "waitUntilClosed", async () => {});
+    const emitted: string[] = [], retired: string[] = [];
+    const events = new Proxy({
+      streamStarted: (serial: string) => emitted.push(serial),
+      streamStopped: (serial: string) => retired.push(serial),
+    }, { get: (target, key) => Reflect.get(target, key) ?? (() => {}) }) as unknown as ProviderEvents;
+    const provider = new EufyProvider({ username: "fixture", password: "redacted", country: "AU",
+      persistentDirectory: "/nonexistent/synthetic", maxStreamSeconds: 120 });
+    try {
+      await provider.start(events);
+      if (when === "known") {
+        await assert.rejects(provider.startStream(floodlight.device_sn), /transport is unavailable/);
+        assert.equal(start.mock.callCount(), 0);
+        return;
+      }
+      const opening = provider.startStream(floodlight.device_sn);
+      const finished = when === "during connection"
+        ? assert.rejects(opening, /channel could not be confirmed/) : opening;
+      await connected.promise;
+      if (when === "during playback") await opening;
+      conflict = true;
+      assert.ok(timers.length);
+      timers.at(-1)!();
+      await new Promise(resolve => setImmediate(resolve));
+      release.resolve();
+      await finished;
+      assert.deepEqual(emitted, when === "during playback" ? [floodlight.device_sn] : []);
+      assert.deepEqual(retired, [floodlight.device_sn]);
+      assert.ok(close.mock.callCount() >= 1);
+    } finally {
+      release.resolve();
+      await provider.close();
+    }
   });
 }
