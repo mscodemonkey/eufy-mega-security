@@ -529,17 +529,17 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
                 stream_data = hass_data.get("stream") if isinstance(hass_data, dict) else None
                 global_settings = stream_data.get("settings") if isinstance(stream_data, dict) else None
                 minimum = getattr(settings, "min_segment_duration", None)
+                low_latency = getattr(settings, "ll_hls", None)
                 if (global_settings is not None and settings is not global_settings
                         and type(settings).__module__ == "homeassistant.components.stream.core"
                         and type(settings).__name__ == "StreamSettings"
-                        and getattr(settings, "ll_hls", None) is True
+                        and (low_latency is True or
+                             low_latency is False and self._fast_native_hls is True and self._native_video)
                         and type(minimum) is float and 1.9 < minimum <= 9.9):
 
-                    # HA copies settings for each Stream. This public output
-                    # shares only that camera's copy with its not-yet-started
-                    # worker. The ordinary C31 now uses HLS for URL renewal,
-                    # so its startup must not inherit six-second segments.
-                    # Use HA's two-second target minus its 0.1s margin.
+                    # Use the camera's own settings before its worker starts.
+                    # Ordinary HLS waits for full segments, so enable shorter
+                    # ones there only when the user chose faster native startup.
                     try:
                         settings.min_segment_duration = 1.9
                     except (AttributeError, TypeError):

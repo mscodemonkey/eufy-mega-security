@@ -165,6 +165,27 @@ class HlsIdleTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(own_settings.min_segment_duration, expected)
                 self.assertEqual(global_settings.min_segment_duration, 5.9)
 
+    async def test_ordinary_hls_shortens_native_segments_only_with_explicit_opt_in(self):
+        """Apply faster startup to ordinary HLS without changing its playback mode."""
+        for preference, expected in ((True, 1.9), (None, 5.9), (False, 5.9)):
+            with self.subTest(preference=preference):
+                global_settings, own_settings = self._settings(ll=False), self._settings(ll=False)
+                self.camera.hass = SimpleNamespace(data={"stream": {"settings": global_settings}})
+                self.camera.camera = {"model": "T8172", "deviceType": 89, "stationSerial": "station"}
+                self.camera.coordinator.stations = {"station": {"model": "T9000"}}
+                self.camera._native_video = True
+                self.camera._fast_native_hls = preference
+                self.camera._hls_idle_stream = None
+                self.camera.stream = None
+                self.stream.add_provider = self.original
+                self.stream.outputs.return_value = {}
+                self.original.return_value.stream_settings = own_settings
+                await self.camera.async_create_stream()
+                self.stream.add_provider("hls")
+                self.assertEqual(own_settings.min_segment_duration, expected)
+                self.assertFalse(own_settings.ll_hls)
+                self.assertEqual(global_settings.min_segment_duration, 5.9)
+
     async def test_c31_ordinary_hls_starts_without_the_default_six_second_segments(self):
         """The C31's HLS fallback must stay responsive with either video preference."""
         for native in (False, True):
@@ -216,7 +237,7 @@ class HlsIdleTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_fast_native_hls_preserves_existing_owners_and_unknown_contracts(self):
         """Keep compatible video, cached workers, recordings, preload and shared settings unchanged."""
-        for scenario in ("disabled", "compatible", "cached", "recording-active", "preload", "recorder", "explicit-timeout", "global-shared", "unknown-class", "non-ll", "invalid-minimum", "missing-global"):
+        for scenario in ("disabled", "compatible", "cached", "recording-active", "preload", "recorder", "explicit-timeout", "global-shared", "unknown-class", "missing-hls-mode", "invalid-minimum", "missing-global"):
             with self.subTest(scenario=scenario):
                 global_settings, own_settings = self._settings(), self._settings()
                 self.camera.hass = SimpleNamespace(data={"stream": {"settings": global_settings}} if scenario != "missing-global" else {})
@@ -231,8 +252,8 @@ class HlsIdleTest(unittest.IsolatedAsyncioTestCase):
                     own_settings = global_settings
                 elif scenario == "unknown-class":
                     own_settings = SimpleNamespace(min_segment_duration=5.9, ll_hls=True)
-                elif scenario == "non-ll":
-                    own_settings.ll_hls = False
+                elif scenario == "missing-hls-mode":
+                    del own_settings.ll_hls
                 elif scenario == "invalid-minimum":
                     own_settings.min_segment_duration = 20.0
                 self.original.return_value.stream_settings = own_settings
