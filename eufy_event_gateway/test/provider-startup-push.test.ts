@@ -103,6 +103,52 @@ for (const enabled of [false, true]) test(`T8203 standalone press trial, enabled
   } finally { await f.provider.close(); }
 });
 
+test("standalone T8200 associates a delayed ring picture with the most recent event", async context => {
+  const f = fixture(context);
+  context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [{
+    device_sn: "wired", device_model: "T8200", device_type: 5, category: "eufy_security",
+    parent_sn: "wired", device_channel: 0,
+  }] }));
+  let deliver!: (event: MegaPushEvent) => void;
+  context.mock.method(MegaPushReceiver.prototype, "start", async function(this: MegaPushReceiver) {
+    deliver = Reflect.get(this, "onEvent") as (event: MegaPushEvent) => void;
+  });
+  const downloaded: string[] = [];
+  context.mock.method(MegaClient.prototype, "download", async (url: string) => {
+    downloaded.push(new URL(url).pathname);
+    return Buffer.from([255, 216, 1, 2, 255, 217]);
+  });
+  const pictures: string[] = [];
+  f.events.snapshot = serial => { pictures.push(serial); };
+  let rings = 0;
+  f.events.doorbell = () => { rings += 1; };
+  const receive = (fields: Record<string, unknown>): void => {
+    const event = parsePushEvent({ device_sn: "wired", station_sn: "wired", ...fields });
+    assert.ok(event);
+    deliver(event);
+  };
+  const flushPush = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+  try {
+    await f.provider.start(f.events);
+    receive({ a: 3102, unique_id: "person", pic_url: "https://example.invalid/person.jpg" });
+    await flushPush();
+    receive({ a: 3103, unique_id: "ring" });
+    receive({ a: 3103, unique_id: "ring", station_sn: "other", pic_url: "https://example.invalid/wrong.jpg" });
+    receive({ a: 3103, unique_id: "ring", pic_url: "https://example.invalid/ring.jpg" });
+    await flushPush();
+    assert.deepEqual(downloaded, ["/person.jpg", "/ring.jpg"]);
+    assert.deepEqual(pictures, ["wired", "wired"]);
+    assert.equal(rings, 1);
+
+    receive({ a: 3103, unique_id: "stale-ring" });
+    receive({ a: 3102, unique_id: "later-person", pic_url: "https://example.invalid/later.jpg" });
+    receive({ a: 3103, unique_id: "stale-ring", pic_url: "https://example.invalid/stale.jpg" });
+    await flushPush();
+    assert.deepEqual(downloaded, ["/person.jpg", "/ring.jpg", "/later.jpg"]);
+    assert.equal(rings, 2);
+  } finally { await f.provider.close(); }
+});
+
 const attemptLimitMessage = "Mega request failed (10019: Eufy rejected the login, which the inspected official app version classifies as too many incorrect password attempts. Stop repeated login attempts) operation=login";
 const attemptLimitDetail = "Eufy rejected repeated login attempts. Stop retrying and check the saved account configuration privately.";
 

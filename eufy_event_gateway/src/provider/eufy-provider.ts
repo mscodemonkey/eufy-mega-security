@@ -8032,6 +8032,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
     const doorbellPush = doorbellPushKind(event, device);
     const ringCarriesDetection = doorbellPush === "press" && doorbellPushKind(event) === "detection";
+
+    // The wired T8200 can ring before its picture arrives. Let that visit own
+    // the eventual image, and ignore another station before deduplicating it.
+    const standaloneT8200Ring = doorbellPush === "press" && device.model === "T8200"
+      && device.deviceType === 5 && device.category === "eufy_security"
+      && (!device.parentSerial || device.parentSerial === device.serial);
+    if (standaloneT8200Ring && event.stationSerial !== device.serial) return;
     const delivery = this.#pushDeduplicator.observe(
       event.cameraSerial,
       event.eventId,
@@ -8044,7 +8051,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const pictureEventAccepted = !isE21(device)
       || careKind !== null && event.stationSerial === (device.parentSerial || device.serial);
     if (delivery.handleState && isSupportedMegaCamera(device) && pictureEventAccepted
-      && (delivery.retainPicture || cameraDetectionKind(event.eventType) !== null
+      && (delivery.retainPicture || standaloneT8200Ring && event.eventId !== null
+        || cameraDetectionKind(event.eventType) !== null
         || event.eventType === 1 && genericSecurityDetectionKinds(event).length > 0
         || (this.config.experimentalHomeBaseEventNames || historyOnlyPicture) && isDoorbellDevice(device) && doorbellPush === "press")) {
       const previous = this.#pictureOwners.get(device.serial);
