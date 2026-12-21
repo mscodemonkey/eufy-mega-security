@@ -175,6 +175,14 @@ test("HB2 startup recovery is a separate authenticated default-off opt-in", () =
   assert.throws(() => loadConfig({ EUFY_GATEWAY_EXPERIMENTAL_HB2_STARTUP_RECOVERY: "yes" }), /must be true or false/);
 });
 
+test("HomeBase 2 talkback is separate from the C31 opt-in and requires authentication", () => {
+  assert.equal(loadConfig({}).experimentalHb2LiveTalkback, false);
+  assert.throws(() => loadConfig({ EUFY_GATEWAY_EXPERIMENTAL_HB2_LIVE_TALKBACK: "true" }), /requires EUFY_GATEWAY_API_TOKEN/);
+  const value = loadConfig({ EUFY_GATEWAY_EXPERIMENTAL_HB2_LIVE_TALKBACK: "true", EUFY_GATEWAY_API_TOKEN: "x".repeat(32) });
+  assert.equal(value.experimentalHb2LiveTalkback, true);
+  assert.equal(value.experimentalC31LiveTalkback, false);
+});
+
 test("T8171 startup recovery is off by default and requires a protected gateway", () => {
   assert.equal(loadConfig({}).experimentalT8171StartupRecovery, false);
   assert.throws(() => loadConfig({ EUFY_GATEWAY_EXPERIMENTAL_T8171_STARTUP_RECOVERY: "true" }), /requires EUFY_GATEWAY_API_TOKEN/);

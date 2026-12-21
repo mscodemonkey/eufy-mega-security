@@ -1,5 +1,5 @@
 /**
- * Qualifies streaming C31 audio through independently decrypted native wire frames.
+ * Qualifies standalone C31 and attached T8210 speaker lifetimes at the native frame boundary.
  * Synthetic sockets and keys exercise the real session without network access.
  */
 import assert from "node:assert/strict";
@@ -48,10 +48,16 @@ function commands(sent: readonly Buffer[]): Buffer[] {
 
 /** Decode protected controls independently of the session's encoder. */
 function control(packet: Buffer): number {
+  return JSON.parse(controlBody(packet).toString()).commandType;
+}
+
+
+/** Open one control frame using the fixture's negotiated key. */
+function controlBody(packet: Buffer): Buffer {
   const body = packet.subarray(24);
   const decipher = createDecipheriv("aes-256-gcm", Buffer.alloc(32, 9), body.subarray(16, 28));
   decipher.setAAD(Buffer.from("eufy security")); decipher.setAuthTag(body.subarray(0, 16));
-  return JSON.parse(Buffer.concat([decipher.update(body.subarray(32)), decipher.final()]).toString()).commandType;
+  return Buffer.concat([decipher.update(body.subarray(32)), decipher.final()]);
 }
 
 /** Deliver only a selected video ACK, from the already negotiated synthetic peer. */
@@ -129,4 +135,53 @@ test("failed native speaker stop retires the original C31 transport", async cont
     await assert.rejects(session.playC31AudioStream(input()), /synthetic stop failed/);
     assert.equal(session.stats.closeReason, "client_stop");
   } finally { session.close(); }
+});
+
+test("HomeBase 2 talkback targets the playing T8210 and stops that channel on cancellation", async context => {
+  const channel = 3;
+  const { session, socket, sent } = await peer(context, {
+    stationModel: "T8010", stationDeviceType: 0, cameraModel: "T8210", cameraDeviceType: 7,
+    homeBaseAttached: true, channel,
+  });
+  const abort = new AbortController();
+  let retire!: () => void;
+  const held = new Promise<void>(resolve => { retire = resolve; });
+
+  async function* input(): AsyncGenerator<Buffer> {
+    yield audio();
+    await held;
+  }
+
+  try {
+    await assert.rejects(session.playHb2DoorbellAudioStream(input()), /playing T8210/);
+    assert.equal(commands(sent).some(packet => packet.readUInt16LE(12) === 1005), false);
+    session.stats.videoOutputFrames = 1;
+    const stopped = assert.rejects(session.playHb2DoorbellAudioStream(input(), abort.signal));
+    let audioPacket: Buffer | undefined;
+    const deadline = performance.now() + 2_000;
+    while (!audioPacket) {
+      assert.ok(performance.now() < deadline);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      audioPacket = commands(sent).find(packet => packet.readUInt16LE(12) === 1301);
+    }
+    assert.equal(audioPacket[20], channel);
+    assert.equal(audioPacket.readUInt32LE(28), channel);
+    assert.deepEqual(audioPacket.subarray(40), audio());
+    acknowledge(socket, audioPacket);
+    abort.abort();
+    retire();
+    await stopped;
+    const controls = commands(sent).filter(packet => [1005, 1006].includes(packet.readUInt16LE(12)));
+    assert.deepEqual(controls.map(packet => packet.readUInt16LE(12)), [1005, 1006]);
+    for (const packet of controls) {
+      assert.equal(packet[20], channel);
+      assert.equal(packet[21], 8);
+      assert.deepEqual(controlBody(packet), Buffer.from([channel, 0, 0, 0]));
+    }
+    assert.equal(session.stats.closeReason, "open");
+  } finally {
+    retire();
+    abort.abort();
+    session.close();
+  }
 });

@@ -32,6 +32,7 @@ export EUFY_GATEWAY_EXPERIMENTAL_NVR_MODE_OBSERVER="$(jq -r '.experimental_nvr_m
 export EUFY_GATEWAY_EXPERIMENTAL_DOORBELL_RTC="$(jq -r '.experimental_doorbell_rtc // false' "$options")"
 export EUFY_GATEWAY_EXPERIMENTAL_GENERAL_RTC="$(jq -r '.experimental_general_rtc // false' "$options")"
 export EUFY_GATEWAY_EXPERIMENTAL_C31_LIVE_TALKBACK="$(jq -r '.experimental_c31_live_talkback // false' "$options")"
+export EUFY_GATEWAY_EXPERIMENTAL_HB2_LIVE_TALKBACK="$(jq -r '.experimental_hb2_live_talkback // false' "$options")"
 export EUFY_GATEWAY_EXPERIMENTAL_CLOUD_RECORDINGS="$(jq -r '.experimental_cloud_recordings // false' "$options")"
 export EUFY_GATEWAY_EXPERIMENTAL_NVR_REGION="$(jq -r '.experimental_nvr_region // "auto"' "$options")"
 export EUFY_GATEWAY_EXPERIMENTAL_T8171_STARTUP_RECOVERY="$(jq -r '.experimental_t8171_startup_recovery // false' "$options")"

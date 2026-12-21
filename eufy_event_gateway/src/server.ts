@@ -101,19 +101,16 @@ export class GatewayServer {
   readonly #nvrTrialJobs = new Set<AbortController>();
   readonly #speakerJobs = new Map<string, AbortController>();
   readonly #liveRtc = new C31LiveRtc({
-    admitted: serial => {
-      if (!this.config.experimentalC31LiveTalkback || !this.config.apiToken || !this.provider.streamCameraAudio
-        || !this.state.hasCamera(serial)) return false;
-      const camera = this.state.getCamera(serial);
-      return camera.model === "T817L" && camera.deviceType === 10031 && camera.liveTalkbackEnabled === true
-        && camera.streamSupported && camera.liveAudioSupported === true;
-    },
+    admitted: serial => this.#liveTalkbackAdmitted(serial),
     microphoneReady: serial => this.state.hasCamera(serial) && this.state.getCamera(serial).audioSettings?.speakerEnabled === true,
     source: (serial, input) => this.streams.addTransportClient(serial, input, "compatible"),
     speaker: (serial, frames, signal) => this.provider.streamCameraAudio!(serial, frames, signal),
-    finished: summary => logger.info("c31_live_talkback_finished", `model=T817L outcome=${summary.outcome}`
-      + ` video_packets=${summary.videoPackets} audio_packets=${summary.audioPackets} microphone_packets=${summary.microphonePackets}`
-      + ` ignored_microphone_packets=${summary.ignoredMicrophonePackets} encoded_frames=${summary.encodedFrames} segments=${summary.microphoneSegments} speaker_failures=${summary.speakerFailures}`),
+    finished: (summary, serial) => {
+      const model = this.#liveTalkbackLogModel(serial);
+      logger.info(model === "T8210" ? "hb2_live_talkback_finished" : "c31_live_talkback_finished", `model=${model} outcome=${summary.outcome}`
+        + ` video_packets=${summary.videoPackets} audio_packets=${summary.audioPackets} microphone_packets=${summary.microphonePackets}`
+        + ` ignored_microphone_packets=${summary.ignoredMicrophonePackets} encoded_frames=${summary.encodedFrames} segments=${summary.microphoneSegments} speaker_failures=${summary.speakerFailures}`);
+    },
   });
   readonly #manualLightSources = new ManualLightSource(
     (serial, signal, ready) => this.streams.holdManualLightSource(serial, signal, ready),
@@ -138,6 +135,21 @@ export class GatewayServer {
     private readonly cloudCalendarDeadlineMilliseconds = 30_000,
     private readonly generalRtcRecorder: typeof recordGeneralRtcClip = recordGeneralRtcClip,
   ) {}
+
+  /** Require the provider's current exact-mode admission before creating or retaining a browser peer. */
+  #liveTalkbackAdmitted(serial: string): boolean {
+    if (!this.config.apiToken || !this.provider.streamCameraAudio || !this.state.hasCamera(serial)) return false;
+    const camera = this.state.getCamera(serial);
+    const enabled = camera.model === "T817L" && camera.deviceType === 10031 ? this.config.experimentalC31LiveTalkback
+      : camera.model === "T8210" && camera.deviceType === 7 && this.config.experimentalHb2LiveTalkback;
+    return enabled === true && camera.liveTalkbackEnabled === true && camera.streamSupported && camera.liveAudioSupported === true;
+  }
+
+  /** Include only recognised models when reporting a retired or rejected peer. */
+  #liveTalkbackLogModel(serial: string): string {
+    const model = this.state.hasCamera(serial) ? this.state.getCamera(serial).model : undefined;
+    return model === "T817L" || model === "T8210" ? model : "unknown";
+  }
 
   /** Bind the configured host and port and begin accepting requests. */
   async listen(): Promise<void> {
@@ -723,8 +735,7 @@ export class GatewayServer {
       if (segments[0] === "api" && segments[1] === "cameras" && segments[3] === "live-talkback") {
         const serial = segments[2]!;
         if (request.method === "POST" && segments.length === 4) {
-          if (!this.config.experimentalC31LiveTalkback || !this.config.apiToken || !this.state.hasCamera(serial)
-            || this.state.getCamera(serial).liveTalkbackEnabled !== true) return json(response, 409, { error: "Live talkback unavailable" });
+          if (!this.#liveTalkbackAdmitted(serial)) return json(response, 409, { error: "Live talkback unavailable" });
           if (this.#speakerJobs.has(serial) || this.#liveRtc.has(serial)) return json(response, 409, { error: "Camera speaker is busy" });
           let body: Record<string, unknown>;
           try { body = await readJson(request, 96 * 1024); }
@@ -742,7 +753,9 @@ export class GatewayServer {
           } catch (error) {
             const stage = error instanceof C31LiveRtcError ? error.code : "negotiation";
             const detail = error instanceof C31LiveRtcError ? error.detail : undefined;
-            logger.warn("c31_live_talkback_failed", `model=T817L stage=${stage} detail=${detail ?? "none"}`
+            const model = this.#liveTalkbackLogModel(serial);
+            logger.warn(model === "T8210" ? "hb2_live_talkback_failed" : "c31_live_talkback_failed",
+              `model=${model} stage=${stage} detail=${detail ?? "none"}`
               + (stage === "offer" ? ` ${c31LiveRtcOfferDiagnostic(body.sdp as string)}` : ""));
             return json(response, 409, { error: "Live talkback unavailable", code: stage });
           }

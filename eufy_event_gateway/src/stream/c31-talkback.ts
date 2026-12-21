@@ -25,11 +25,12 @@ export function c31TalkbackFrames(audio: Buffer): readonly Buffer[] {
 }
 
 /** Build the app-observed audio metadata without exposing transport sequence or peer identity. */
-export function c31TalkbackBody(frame: Buffer): Buffer {
+export function c31TalkbackBody(frame: Buffer, channel = 0): Buffer {
   const units = c31TalkbackFrames(frame);
   if (units.length !== 1) throw new SyntaxError("Speaker packets require one complete AAC frame");
   const header = Buffer.alloc(16);
   header.writeUInt32LE(frame.length);
+  header.writeUInt32LE(channel, 4);
   return Buffer.concat([header, frame]);
 }
 
