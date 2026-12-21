@@ -804,6 +804,7 @@ interface RtcPreparationOwner {
 export class EufyProvider implements CameraProvider, CaptchaProvider {
   readonly #client: MegaClient;
   readonly #devices = new Map<string, MegaInventoryDevice>();
+  #t8203GuestPressSerials = new Set<string>();
   readonly #generalRtcTrials = new Map<string, { parent: string; trial: GeneralRtcTrial }>();
   readonly #generalRtcPins = new GeneralRtcPinLimiter();
   readonly #generalRtcLockOperations = new Map<string, number>();
@@ -6279,6 +6280,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
     this.#inventoryIncomplete = inventory.complete === false;
     const devices = parseMegaInventory(inventory);
+    this.#updateT8203GuestPressMembership(events, inventory, devices);
     this.#observeE21Inventory(devices, generation, ++this.#e21FetchSequence);
     this.#observeLockInventory(inventory.devices, true);
     this.#devices.clear();
@@ -6520,6 +6522,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     this.#startupInventoryRetry = null;
     this.#t8417ReadShapes.reset();
     this.#inventoryReadyGeneration = null;
+    if (this.#events) this.#updateT8203GuestPressMembership(this.#events, null, []);
     this.#e21Inventory.clear();
     this.#inventoryRefresh = null;
     this.#inventoryTrailingRefresh = null;
@@ -6562,6 +6565,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const observation = Promise.withResolvers<readonly MegaInventoryDevice[]>();
     const settled = this.#runInventoryRefresh(events, generation, includeChargingDays, observation.resolve).catch((error: unknown) => {
       observation.reject(error);
+      if (generation === this.#startupGeneration) this.#updateT8203GuestPressMembership(events, null, []);
       throw error;
     }).finally(() => {
       if (this.#inventoryRefresh === refresh) this.#inventoryRefresh = null;
@@ -6633,6 +6637,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       this.#inventoryIncomplete = false;
       events.connection("connected", "Cameras and snapshots are ready. Push event delivery is reported separately.");
     }
+    this.#updateT8203GuestPressMembership(events, inventory, refreshed);
     this.#observeE21Inventory(refreshed, generation, sequence);
     this.#nvrObserveOwners(inventory);
     this.#observeLockInventory(inventory.devices);
@@ -7041,20 +7046,50 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     };
   }
 
-  /** Permit press notifications on the owner's exact standalone wired doorbell. */
-  #t8203PressTrialAdmitted(device: MegaInventoryDevice): boolean {
+  /** Check the signed-in guest against the device's explicit membership. */
+  #t8203GuestMember(device: MegaInventoryDevice): boolean {
+    return device.memberType === 0 && !!device.memberUserId
+      && this.#client.isAuthenticatedUser(device.memberUserId);
+  }
+
+  /** Retain only current, unambiguous guest bindings from a complete inventory. */
+  #updateT8203GuestPressMembership(
+    events: ProviderEvents, inventory: MegaInventory | null, devices: readonly MegaInventoryDevice[],
+  ): void {
+    const current = new Set<string>();
+    if (inventory && inventory.complete !== false) {
+      for (const device of devices) {
+        if (device.model !== "T8203" || !this.#t8203GuestMember(device)
+          || !this.#t8203PressTrialAdmitted(device, true)
+          || inventory.devices.filter(row => safeValue(row.device_sn, 128) === device.serial).length !== 1) continue;
+        current.add(device.serial);
+      }
+    }
+    const previous = this.#t8203GuestPressSerials;
+    this.#t8203GuestPressSerials = current;
+    for (const serial of previous) {
+      const device = this.#devices.get(serial);
+      if (current.has(serial) || !device || this.#t8203PressTrialAdmitted(device)) continue;
+      events.doorbell(serial, false, null);
+      events.camera(this.#t8203PressIdentity(device, false));
+    }
+  }
+
+  /** Admit only the owner or a confirmed guest for this standalone press event. */
+  #t8203PressTrialAdmitted(device: MegaInventoryDevice, currentGuest = this.#t8203GuestPressSerials.has(device.serial)): boolean {
     return this.config.experimentalModelControls === true && this.config.apiAuthenticationConfigured === true
       && device.model === "T8203" && device.deviceType === 93 && device.category === "eufy_security"
       && (!device.parentSerial || device.parentSerial === device.serial)
       && (device.channel === null || device.channel === 0)
-      && !!device.adminUserId && this.#client.isAuthenticatedUser(device.adminUserId);
+      && !!device.adminUserId
+      && (this.#client.isAuthenticatedUser(device.adminUserId) || currentGuest && this.#t8203GuestMember(device));
   }
 
   /** Publish only the device identity and passive doorbell event capability. */
-  #t8203PressIdentity(device: MegaInventoryDevice): CameraIdentity {
+  #t8203PressIdentity(device: MegaInventoryDevice, doorbellSupported = true): CameraIdentity {
     return {
       serial: device.serial, model: device.model, deviceType: device.deviceType, name: device.name,
-      stationSerial: device.serial, firmware: device.firmware, doorbellSupported: true, streamSupported: false,
+      stationSerial: device.serial, firmware: device.firmware, doorbellSupported, streamSupported: false,
       startupSnapshotSupported: false, supportedDetections: [],
     };
   }
@@ -9415,7 +9450,7 @@ function isT8213HomeBase3RadarMotion(
  * @param stationManaged Whether the station has a supported local control entity.
  * @param e50PersonAccepted Whether the exact E50 alert matched its current station.
  * @param radarMotion Whether the T8213 alert matched its inventoried HomeBase 3 route.
- * @param t8203PressAccepted Whether the passive T8203 press matched its standalone owner and route.
+ * @param t8203PressAccepted Whether the passive T8203 press matched an admitted standalone account and route.
  */
 export function safePushLogSummary(
   event: Pick<MegaPushEvent, "eventType" | "messageType" | "notificationStyle" | "pictureUrl" | "alarmType">

@@ -247,6 +247,13 @@ class EufyDetectionSensor(EufyGatewayEntity, BinarySensorEntity):
             self._attr_icon = "mdi:doorbell"
 
     @property
+    def available(self) -> bool:
+        """Mark an existing doorbell sensor unavailable when admission is withdrawn."""
+        return super().available and (
+            self.kind != "doorbell" or self.camera.get("doorbellSupported") is True
+        )
+
+    @property
     def is_on(self) -> bool:
         """Return the current normalized detection flag from coordinator data."""
         field = "doorbellPressed" if self.kind == "doorbell" else f"{self.kind}Detected"

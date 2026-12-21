@@ -113,6 +113,25 @@ class DetectionRegistryTest(unittest.IsolatedAsyncioTestCase):
         return listeners, entities, coordinator
 
 
+    async def test_revoked_doorbell_permission_marks_existing_entity_unavailable(self) -> None:
+        """Apply a refreshed admission flag without changing the existing entity ID."""
+        path = Path(__file__).parents[1] / "custom_components/eufy_event_gateway/binary_sensor.py"
+        tree = ast.parse(path.read_text())
+        entity = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                      and node.name == "EufyDetectionSensor")
+        entity.body = [node for node in entity.body if getattr(node, "name", None) == "available"]
+        namespace = {"EufyGatewayEntity": type("Base", (), {"available": True}),
+                     "BinarySensorEntity": type("BinarySensor", (), {})}
+        exec(compile(ast.Module(body=[entity], type_ignores=[]), str(path), "exec"), namespace)
+        sensor = namespace["EufyDetectionSensor"]()
+        sensor.kind = "doorbell"
+        sensor.camera = {"doorbellSupported": True}
+        self.assertTrue(sensor.available)
+        sensor.camera["doorbellSupported"] = False
+        self.assertFalse(sensor.available)
+        sensor.kind = "motion"
+        self.assertTrue(sensor.available)
+
     async def test_preserves_ownership_customization_and_user_choices(self) -> None:
         """Disable only unsupported active entries in the current config entry."""
         for kind, disabler, owner in (
