@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.305
+
+- The T8420X floodlight view now stops when any device in the HomeBase 3 inventory claims the same channel, including models the gateway does not support. (#1045)
+- Owners can try microphone talkback on the T8210 doorbell paired with HomeBase 2. Enable the experimental setting before testing audible playback. (#1029)
+- A fresh snapshot now reports that the camera feed has ended as soon as it closes, which avoids waiting for the full capture timeout. (#1027)
+- The experimental standalone Smart Lock C210 profile shows reported lock state and battery level in Home Assistant. It offers no lock controls. (#1026)
+- The experimental standalone T8203 profile adds a Home Assistant doorbell press sensor. It offers press notifications only. (#1024)
+
 ## 0.1.304
 
 - Refuse T8420X playback when two cameras claim the same HomeBase 3 channel. Stop open floodlight video if inventory later reveals that conflict.
