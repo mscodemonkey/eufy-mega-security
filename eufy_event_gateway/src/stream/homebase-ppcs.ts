@@ -187,6 +187,9 @@ export class HomeBasePpcsSession {
   #receivedDatagrams = 0;
   #lookupBroadcastQueued = 0;
   #lookupDirectedQueued = 0;
+  #lookupBroadcastEnabled = false;
+  #lookupBroadcastErrors = 0;
+  #lookupDirectedErrors = 0;
   #frameHeaders = 0;
   #sequenceGaps = 0;
   #sequenceRestarts = 0;
@@ -263,7 +266,12 @@ export class HomeBasePpcsSession {
       });
       this.#socket.bind(0, () => {
         if (this.#closed) return;
-        this.#socket.setBroadcast(true);
+        try {
+          this.#socket.setBroadcast(true);
+          this.#lookupBroadcastEnabled = true;
+        } catch {
+          this.#lookupBroadcastErrors++;
+        }
         this.#lookup();
         this.#lookupTimer = setInterval(
           () => this.#lookup(),
@@ -421,6 +429,7 @@ export class HomeBasePpcsSession {
     const pendingBytes = [...this.#pendingByType.values()].reduce((sum, value) => sum + value.length, 0);
     return `data_datagrams=${this.#receivedDatagrams} frame_headers=${this.#frameHeaders}`
       + ` lookup_broadcast_queued=${this.#lookupBroadcastQueued} lookup_directed_queued=${this.#lookupDirectedQueued}`
+      + ` lookup_broadcast_errors=${this.#lookupBroadcastErrors} lookup_directed_errors=${this.#lookupDirectedErrors}`
       + ` sequence_gaps=${this.#sequenceGaps} sequence_restarts=${this.#sequenceRestarts}`
       + ` duplicate_datagrams=${this.#duplicateDatagrams} stale_datagrams=${this.#staleDatagrams}`
       + ` parser_resyncs=${this.#parserResyncs} pending_bytes=${pendingBytes}`
@@ -478,15 +487,23 @@ export class HomeBasePpcsSession {
   #lookup(): void {
     if (this.#remote) return;
     for (const address of ppcsLocalLookupTargets(this.options.localAddress)) {
-      this.#send(
-        HOMEBASE_PPCS_REQUEST_HEADERS.localLookup,
-        Buffer.from([0, 0]),
-        address,
-      );
+      const broadcast = address.host === "255.255.255.255";
+      if (broadcast && !this.#lookupBroadcastEnabled) continue;
 
-      // A local queue count proves selection and submission, never peer receipt.
-      if (address.host === "255.255.255.255") this.#lookupBroadcastQueued++;
-      else this.#lookupDirectedQueued++;
+      // One destination failing to send must not abort discovery on the other.
+      const sendFailed = (): void => {
+        if (broadcast) this.#lookupBroadcastErrors++;
+        else this.#lookupDirectedErrors++;
+      };
+      try {
+        this.#send(HOMEBASE_PPCS_REQUEST_HEADERS.localLookup, Buffer.from([0, 0]), address, error => {
+          if (error) sendFailed();
+        });
+        if (broadcast) this.#lookupBroadcastQueued++;
+        else this.#lookupDirectedQueued++;
+      } catch {
+        sendFailed();
+      }
     }
   }
 
@@ -653,9 +670,10 @@ export class HomeBasePpcsSession {
     this.#send(HOMEBASE_PPCS_REQUEST_HEADERS.data, Buffer.concat([header, payload]), this.#remote);
   }
 
-  #send(type: Buffer, payload: Buffer, address: { host: string; port: number }): void {
+  #send(type: Buffer, payload: Buffer, address: { host: string; port: number },
+    callback?: (error: Error | null) => void): void {
     if (this.#closed) return;
-    this.#socket.send(Buffer.concat([type, u16(payload.length), payload]), address.port, address.host);
+    this.#socket.send(Buffer.concat([type, u16(payload.length), payload]), address.port, address.host, callback);
   }
 }
 
