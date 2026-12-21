@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.310
+
+- Withhold older live stills whose HomeBase route cannot be verified for the attached T8420X. (#1045)
+- Show standalone T8203 doorbell presses on a verified guest account when the existing experimental option is enabled. (#1024)
+- Document reporter-confirmed S120 discovery and battery readings through HomeBase S1. (#27)
+
 ## 0.1.309
 
 - Show the reported AI tracking setting for an opted-in NVR S4 camera without enabling tracking writes. (#433)
