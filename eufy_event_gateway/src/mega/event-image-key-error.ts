@@ -21,3 +21,19 @@ export class EventImageKeyUnavailableError extends Error {
     super("Event picture key unavailable");
   }
 }
+
+/** Identifies the stage at which the owner-account lookup failed. */
+export type EventImageKeyLookupFailure = "cancelled" | "request_failed" | "http_rejected" |
+  "service_rejected" | "response_invalid";
+
+/**
+ * Reports an owner-account lookup failure using only a fixed stage. The client
+ * owns the request and provider logs may publish the stage without its cause.
+ */
+export class EventImageKeyLookupError extends Error {
+
+  /** Keep the established message while providing a privacy-safe stage. */
+  constructor(readonly reason: EventImageKeyLookupFailure) {
+    super("Event picture key lookup failed");
+  }
+}

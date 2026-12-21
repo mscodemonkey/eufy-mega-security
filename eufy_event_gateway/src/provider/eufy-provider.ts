@@ -68,7 +68,7 @@ import { CloudCalendarError, type CloudCalendarQuery, type CloudCalendarResult }
 import type { MegaInventory } from "../mega/types.js";
 import { MegaClient } from "../mega/client.js";
 import { decodeEventImage, eventImageIdentity, isJpeg } from "../mega/image.js";
-import { EventImageKeyUnavailableError } from "../mega/event-image-key-error.js";
+import { EventImageKeyLookupError, EventImageKeyUnavailableError } from "../mega/event-image-key-error.js";
 import { parseV8EventImage, decodeV8EventImage } from "../mega/v8-image.js";
 import { MegaPushReceiver, type MegaPushEvent } from "../mega/push.js";
 import type { NvrSavedEventHistory } from "../stream/nvr-saved-event-history.js";
@@ -8664,7 +8664,8 @@ export async function downloadPushSnapshot(
         const result = error instanceof Error && error.message === "Event picture key unavailable"
           ? "key_unavailable" : error instanceof Error && error.message === "Event picture key session changed"
             ? "owner_changed" : "key_lookup_failed";
-        const reason = error instanceof EventImageKeyUnavailableError ? ` key_reason=${error.reason}` : "";
+        const reason = error instanceof EventImageKeyUnavailableError || error instanceof EventImageKeyLookupError
+          ? ` key_reason=${error.reason}` : "";
         throw new Error(`event image decode failed: format=v8 result=${result}${reason}`);
       }
       try {
