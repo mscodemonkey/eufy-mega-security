@@ -1523,11 +1523,17 @@ export class GatewayServer {
         if (!this.provider.nvrSharedLensViewsAdmitted?.(segments[2]!)) return json(response, 409, { error: "Select the admitted NVR Both view before opening a lens" });
         if (segments[3]!.startsWith("snapshot-")) {
           const snapshot = await this.snapshots.read(segments[2]!);
+          const liveRevision = url.searchParams.get("live_revision");
+          if (liveRevision !== null && (snapshot?.info.source !== "live" || String(snapshot.info.revision) !== liveRevision)) {
+            return json(response, 409, { error: "The captured camera frame is no longer available" });
+          }
           const image = snapshot?.info.contentType === "image/jpeg" ? await this.#lensSnapshotCache.read(segments[2]!, JSON.stringify([snapshot.info.revision, snapshot.info.capturedAt]), snapshot.data, lens) : null;
           if (response.destroyed) return;
           if (!this.provider.nvrSharedLensViewsAdmitted?.(segments[2]!)) return json(response, 409, { error: "Shared lens views are unavailable" });
+          if (liveRevision !== null && !image) return json(response, 409, { error: "The captured camera frame has no usable lens image" });
           if (!image) return this.#waitingImage(response);
-          response.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": image.length, "Cache-Control": "no-store" });
+          response.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": image.length, "Cache-Control": "no-store",
+            ...(liveRevision === null ? {} : { ETag: `"${liveRevision}"` }) });
           response.end(image); return;
         }
         if (segments[3]!.endsWith("-native.annexb")) {

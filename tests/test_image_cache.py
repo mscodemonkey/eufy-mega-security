@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from contextlib import asynccontextmanager
 import importlib.util
 from pathlib import Path
 import sys
@@ -153,16 +154,19 @@ class ImageCacheTest(unittest.IsolatedAsyncioTestCase):
         source = ROOT / "camera.py"
         model = ast.parse(source.read_text())
         camera = next(node for node in model.body if getattr(node, "name", "") == "EufyGatewayCamera")
-        method = next(node for node in camera.body if getattr(node, "name", "") == "async_capture_snapshot")
+        methods = [node for node in camera.body if getattr(node, "name", "") in (
+            "async_capture_snapshot", "_async_capture_snapshot_image"
+        )]
         env = {"HomeAssistantError": RuntimeError, "GatewayClientError": CLIENT.GatewayClientError,
                "_atomic_write": object(), "usable_image": MODULE.usable_image}
-        exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), env)
+        exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), env)
         image = b"\xff\xd8live\xff\xd9"
         client = SimpleNamespace(capture_snapshot=AsyncMock(return_value=image))
         executor = AsyncMock()
         ha = SimpleNamespace(config=SimpleNamespace(is_allowed_path=lambda _: True), async_add_executor_job=executor)
         entity = SimpleNamespace(camera={"streamSupported": True}, serial="synthetic",
                                  coordinator=SimpleNamespace(client=client), hass=ha)
+        entity._async_capture_snapshot_image = env["_async_capture_snapshot_image"].__get__(entity)
 
         await env["async_capture_snapshot"](entity, "snapshot.jpg")
         executor.assert_awaited_once_with(env["_atomic_write"], "snapshot.jpg", image)
@@ -171,3 +175,38 @@ class ImageCacheTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "complete JPEG"):
             await env["async_capture_snapshot"](entity, "snapshot.jpg")
         executor.assert_not_awaited()
+
+    async def test_fresh_capture_fetches_only_the_requested_pane_revision(self) -> None:
+        """Keep fresh pane captures on the cropped endpoint even if bytes disappear."""
+        source = ROOT / "client.py"
+        tree = ast.parse(source.read_text())
+        client_class = next(node for node in tree.body if getattr(node, "name", "") == "GatewayClient")
+        methods = [node for node in client_class.body if getattr(node, "name", "") in (
+            "capture_snapshot", "shared_lens_snapshot"
+        )]
+        env = {"GatewayClientError": CLIENT.GatewayClientError, "ClientError": OSError,
+               "quote": lambda value, **_: value}
+        exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), env)
+        image = b"\xff\xd8pane\xff\xd9"
+        reply = SimpleNamespace(headers={"ETag": '"22"'}, read=AsyncMock(return_value=image))
+
+        @asynccontextmanager
+        async def get(path, *, headers):
+            self.assertEqual(path, "/api/cameras/synthetic/snapshot-movable?live_revision=22")
+            yield reply
+
+        client = SimpleNamespace(
+            _json=AsyncMock(return_value={"snapshot": {"source": "live", "revision": 22}}),
+            snapshot=AsyncMock(),
+            _session=SimpleNamespace(get=get),
+            _headers={},
+            _url=lambda path: path,
+            _raise_for_status=lambda reply: None,
+        )
+        client.shared_lens_snapshot = env["shared_lens_snapshot"].__get__(client)
+        self.assertEqual(await env["capture_snapshot"](client, "synthetic", lens="movable"), image)
+        reply.headers["ETag"] = '"23"'
+        with self.assertRaisesRegex(CLIENT.GatewayClientError, "no longer available"):
+            await env["capture_snapshot"](client, "synthetic", lens="movable")
+        reply.read.assert_awaited_once()
+        client.snapshot.assert_not_awaited()

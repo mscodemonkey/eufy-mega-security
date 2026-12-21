@@ -89,7 +89,8 @@ class SharedLensCameraTests(unittest.IsolatedAsyncioTestCase):
         row = {"model": "T8E00", "nvrLiveControlsSupported": True,
                "nvrViewOptions": ["Fixed", "Movable", "Both"], "nvrSelectedView": 2}
         client = SimpleNamespace(shared_lens_stream_url=AsyncMock(return_value="signed-pane"),
-                                 shared_lens_snapshot=AsyncMock(return_value=b"pane"))
+                                 shared_lens_snapshot=AsyncMock(return_value=b"pane"),
+                                 capture_snapshot=AsyncMock(return_value=b"fresh pane"))
         async def image(serial, kind, fetch):
             return await fetch()
         cache = SimpleNamespace(async_image=AsyncMock(side_effect=image))
@@ -106,6 +107,8 @@ class SharedLensCameraTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(entity.available)
             self.assertEqual(await entity._async_stream_url(), "signed-pane")
             self.assertEqual(await entity.async_camera_image(), b"pane")
+            self.assertEqual(await entity._async_capture_snapshot_image(), b"fresh pane")
+            client.capture_snapshot.assert_awaited_with("test", lens=lens)
             client.shared_lens_stream_url.assert_awaited_with("test", lens, native=True)
             self.assertEqual(cache.async_image.call_args.args[:2], ("test", f"snapshot-{lens}"))
             with self.assertRaisesRegex(GatewayError, "camera.record"):
@@ -115,6 +118,10 @@ class SharedLensCameraTests(unittest.IsolatedAsyncioTestCase):
             before = client.shared_lens_stream_url.await_count
             with self.assertRaises(GatewayError):
                 await entity._async_stream_url()
+            captures = client.capture_snapshot.await_count
+            with self.assertRaisesRegex(GatewayError, "Both view"):
+                await entity._async_capture_snapshot_image()
+            self.assertEqual(client.capture_snapshot.await_count, captures)
             self.assertEqual(client.shared_lens_stream_url.await_count, before)
             row["nvrSelectedView"] = 2
         coordinator.last_update_success = False
