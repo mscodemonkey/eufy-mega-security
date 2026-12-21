@@ -6,13 +6,15 @@ HA runtime, vendor connection, real device identifier or private image is used.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import importlib.util
 from pathlib import Path
 import sys
 import tempfile
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock
 
 
 ROOT = Path(__file__).parents[1] / "custom_components/eufy_event_gateway"
@@ -144,3 +146,28 @@ class ImageCacheTest(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(await cache.async_image("synthetic", "snapshot", invalid), placeholder)
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+
+    async def test_fresh_snapshot_save_never_uses_ha_fallback(self) -> None:
+        """Write complete live bytes only and leave an existing file alone on failure."""
+        source = ROOT / "camera.py"
+        model = ast.parse(source.read_text())
+        camera = next(node for node in model.body if getattr(node, "name", "") == "EufyGatewayCamera")
+        method = next(node for node in camera.body if getattr(node, "name", "") == "async_capture_snapshot")
+        env = {"HomeAssistantError": RuntimeError, "GatewayClientError": CLIENT.GatewayClientError,
+               "_atomic_write": object(), "usable_image": MODULE.usable_image}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), env)
+        image = b"\xff\xd8live\xff\xd9"
+        client = SimpleNamespace(capture_snapshot=AsyncMock(return_value=image))
+        executor = AsyncMock()
+        ha = SimpleNamespace(config=SimpleNamespace(is_allowed_path=lambda _: True), async_add_executor_job=executor)
+        entity = SimpleNamespace(camera={"streamSupported": True}, serial="synthetic",
+                                 coordinator=SimpleNamespace(client=client), hass=ha)
+
+        await env["async_capture_snapshot"](entity, "snapshot.jpg")
+        executor.assert_awaited_once_with(env["_atomic_write"], "snapshot.jpg", image)
+        executor.reset_mock()
+        client.capture_snapshot.return_value = b"invalid"
+        with self.assertRaisesRegex(RuntimeError, "complete JPEG"):
+            await env["async_capture_snapshot"](entity, "snapshot.jpg")
+        executor.assert_not_awaited()

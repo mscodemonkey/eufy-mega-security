@@ -87,10 +87,14 @@ test("an attached T8420X never serves a live snapshot from before camera-route v
     assert.equal(state.getCamera(identity.serial).snapshot?.revision, info.revision);
     assert.deepEqual(await read("snapshot"), current);
     assert.deepEqual(await read("event-image"), event);
+    assert.deepEqual(await read(`snapshot?live_revision=${info.revision}`), current);
+    const readRevision = `http://127.0.0.1:${server.port}/api/cameras/floodlight/snapshot?live_revision=`;
+    assert.equal((await fetch(readRevision + (info.revision - 1))).status, 409);
 
     state.registerCamera({ ...identity, stationSerial: "station-b" });
     assert.equal(state.getCamera(identity.serial).snapshot, null);
     assert.deepEqual(await read("snapshot"), event);
+    assert.equal((await fetch(readRevision + info.revision)).status, 409);
   } finally {
     state.close();
     await server.close();

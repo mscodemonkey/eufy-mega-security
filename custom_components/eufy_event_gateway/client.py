@@ -450,15 +450,18 @@ class GatewayClient:
             f"/api/stations/{serial}/siren", {"duration": duration}
         )
 
-    async def snapshot(self, serial: str) -> bytes | None:
-        """Read the last retained still, returning None when no image exists."""
+    async def snapshot(self, serial: str, *, live_revision: int | None = None) -> bytes | None:
+        """Read a retained still, or verify the exact revision requested by a fresh save."""
+        path = f"/api/cameras/{quote(serial, safe='')}/snapshot"
+        if live_revision is not None:
+            path += f"?live_revision={live_revision}"
         try:
-            async with self._session.get(
-                self._url(f"/api/cameras/{serial}/snapshot"), headers=self._headers
-            ) as response:
+            async with self._session.get(self._url(path), headers=self._headers) as response:
                 if response.status == 404:
                     return None
                 self._raise_for_status(response)
+                if live_revision is not None and response.headers.get("ETag") != f'"{live_revision}"':
+                    raise GatewayClientError("The captured camera frame is no longer available")
                 return await response.read()
         except (ClientError, TimeoutError) as error:
             raise GatewayClientError(str(error)) from error
@@ -677,9 +680,17 @@ class GatewayClient:
         )
         return payload.get("held") is True
 
-    async def capture_snapshot(self, serial: str) -> None:
-        """Ask the gateway to wake a supported camera and retain a new JPEG."""
-        await self._json(f"/api/cameras/{serial}/capture-snapshot", method="POST")
+    async def capture_snapshot(self, serial: str) -> bytes:
+        """Capture and fetch the new live frame without using HA's retained fallback."""
+        response = await self._json(f"/api/cameras/{quote(serial, safe='')}/capture-snapshot", method="POST")
+        snapshot = response.get("snapshot")
+        revision = snapshot.get("revision") if isinstance(snapshot, dict) and snapshot.get("source") == "live" else None
+        if type(revision) is not int or revision < 1:
+            raise GatewayClientError("Gateway did not report a fresh camera frame")
+        data = await self.snapshot(serial, live_revision=revision)
+        if data is None:
+            raise GatewayClientError("The captured camera frame is no longer available")
+        return data
 
     async def live_talkback_offer(self, serial: str, sdp: str) -> dict[str, str]:
         """Negotiate one transient browser peer without retaining its SDP."""
