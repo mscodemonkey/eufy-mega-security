@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.309
+
+- Show the reported AI tracking setting for an opted-in NVR S4 camera without enabling tracking writes. (#433)
+- Explain failed read-only checks in Diagnostics without showing an unrelated siren warning. (#344)
+- Show reported camera power for the exact T8E00 and S350 on the owning NVR S4. (#310)
+- Require a configured gateway API token to read cloud recording history. (#287)
+- Ignore ambiguous T8910 inventory timestamps to prevent false motion events. (#250)
+
 ## 0.1.308
 
 - Update the support documentation for reporter-confirmed shared-account E50 discovery and read-only observations. (#839)
