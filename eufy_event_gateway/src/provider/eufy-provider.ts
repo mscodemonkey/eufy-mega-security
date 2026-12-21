@@ -9123,8 +9123,9 @@ export function isSupportedMegaCamera(device: Pick<MegaInventoryDevice, "categor
  *
  * A HomeBase child uses its parent station. A parentless row or a row that
  * names itself as its station is a standalone camera and owns its own peer
- * connection. A missing non-self parent remains unavailable rather than being
- * guessed as a direct camera.
+ * connection. An unresolved parent leaves the route unavailable. The T8420X
+ * through HomeBase 3 also requires an uncontested channel, including claims
+ * from inventory devices without streaming support.
  */
 export function ppcsStreamRoute(
   device: MegaInventoryDevice,
@@ -9135,8 +9136,7 @@ export function ppcsStreamRoute(
   if (device.channel !== null && usesT8420XHomeBase3Route(device, route)) {
     for (const other of devicesBySerial.values()) {
       if (other.serial !== device.serial && other.serial !== device.parentSerial
-        && other.parentSerial === device.parentSerial && other.channel === device.channel
-        && isSupportedMegaCamera(other)) return null;
+        && other.parentSerial === device.parentSerial && other.channel === device.channel) return null;
     }
   }
   if (isT8442Camera(device) && (!route?.homeBaseAttached || route.peer.model !== "T8030" || route.peer.deviceType !== 18

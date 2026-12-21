@@ -126,7 +126,12 @@ test("T8420X does not open a HomeBase channel claimed by another camera", () => 
   assert.equal(isPpcsStreamSupported(floodlight, bySerial, keys), false);
   assert.equal(ppcsStreamRoute(sibling, bySerial)?.peer, base);
 
-  bySerial.set(sibling.serial, { ...sibling, channel: 1 });
+  const unsupportedSibling = { ...sibling, model: "T8203", deviceType: 93 };
+  assert.equal(isSupportedMegaCamera(unsupportedSibling), false);
+  bySerial.set(sibling.serial, unsupportedSibling);
+  assert.equal(isPpcsStreamSupported(floodlight, bySerial, keys), false);
+
+  bySerial.set(sibling.serial, { ...unsupportedSibling, channel: 1 });
   assert.equal(isPpcsStreamSupported(floodlight, bySerial, keys), true);
 
   bySerial.set(sibling.serial, { ...sibling, parentSerial: "different-base" });
