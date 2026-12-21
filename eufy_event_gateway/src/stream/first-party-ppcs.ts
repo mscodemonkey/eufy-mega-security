@@ -2198,12 +2198,10 @@ export class FirstPartyPpcsSession {
       }
       if (this.#options.homeBaseAttached && this.#level2Key) {
 
-        // Once the selected peer acknowledges our first media start, the
-        // existing first-frame deadline owns its slow encoder startup. A
-        // heartbeat must not STOP that start before it can produce a picture.
-        const awaitingAcknowledgedStartup = this.#options.purpose !== "control" && this.#options.purpose !== "passive"
-          && this.stats.videoOutputFrames === 0 && this.stats.mediaStartAttempts === 1
-          && this.stats.mediaStartAcknowledged === 1;
+        // Delta frames can arrive before a viewer can start decoding. Leave
+        // an acknowledged first start alone while its decoder deadline is armed.
+        const awaitingAcknowledgedStartup = this.#firstFrameTimer !== null
+          && this.stats.mediaStartAttempts === 1 && this.stats.mediaStartAcknowledged === 1;
         const recovery = awaitingAcknowledgedStartup ? null : attachedMediaStallRecoveryAction(
           this.#lastDeliveredMediaFrameAt,
           this.#lastAttachedMediaReassertAt,

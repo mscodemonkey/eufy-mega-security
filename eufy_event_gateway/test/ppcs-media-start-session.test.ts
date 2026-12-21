@@ -101,8 +101,8 @@ async function peer(context: TestContext, attached = true, model = "T8113-Z", pu
     receive(packet, variant === "peer" ? 12346 : 12345);
   };
   const negotiate = async (cipherId = 1) => { frame(1100, gateway(cipherId), 0, false, 1); await new Promise(resolve => setImmediate(resolve)); };
-  const video = (channel = 1, format?: { width: number; height: number; timestamp: number; keyframe?: boolean }) => {
-    const data = Buffer.from("000000016742001e898b600000000168ce3c8000000001658884000000010940", "hex");
+  const video = (channel = 1, format?: { width: number; height: number; timestamp: number; keyframe?: boolean },
+    data = Buffer.from("000000016742001e898b600000000168ce3c8000000001658884000000010940", "hex")) => {
     const header = Buffer.alloc(22); header.writeUInt32LE(data.length); header[4] = 1; header[5] = 1;
     if (format) {
       header[4] = format.keyframe === false ? 0 : 1;
@@ -208,6 +208,26 @@ test("T8171 acknowledged startup leaves a slow encoder alive until its first fra
       context.mock.timers.tick(8500);
       assert.equal(f.session.stats.mediaStartAttempts, 1);
     } finally { clearTimeout(firstFrame); }
+  } finally { f.session.close(); }
+});
+
+test("an acknowledged start with early delta frames keeps waiting for its first decodable picture", async context => {
+  const f = await peer(context, true, "T8171", "media", "T8030");
+  try {
+    await f.negotiate();
+    f.ack(f.sent.at(-1)!.readUInt16BE(6));
+    context.mock.timers.tick(3_000);
+    f.video(1, { width: 1920, height: 1080, timestamp: 1, keyframe: false },
+      Buffer.from("00000001418884000000010940", "hex"));
+    assert.ok(f.session.stats.videoOutputFrames > 0);
+    assert.equal(f.session.stats.videoNalTypes.includes(5), false);
+    context.mock.timers.tick(16_000);
+    assert.equal(f.session.stats.mediaStopAttempts, 0);
+    assert.equal(f.session.stats.mediaStartAttempts, 1);
+    f.video();
+    assert.ok(f.session.stats.videoNalTypes.includes(5));
+    context.mock.timers.tick(1_001);
+    assert.equal(f.session.stats.closeReason, "open");
   } finally { f.session.close(); }
 });
 
