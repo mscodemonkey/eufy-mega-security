@@ -1233,6 +1233,29 @@ test("releases its state listener after a capture timeout", async () => {
   await manager.close();
 });
 
+test("an ended video source fails a pending fresh snapshot before its deadline", async context => {
+  const state = new GatewayState();
+  state.registerCamera(camera);
+  const source = new PassThrough();
+  const manager = new LiveStreamManager(state, {} as never, {
+    async startStream() { manager.attachSource(camera.serial, source); },
+    async stopStream() {},
+  }, 5);
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const failed = assert.rejects(manager.captureSnapshot(camera.serial, 30), /Camera video ended before a fresh snapshot/);
+    await new Promise(resolve => setImmediate(resolve));
+    source.end();
+    await new Promise(resolve => setImmediate(resolve));
+    context.mock.timers.tick(30);
+    await failed;
+    assert.equal(state.listenerCount("event"), 0);
+    assert.equal(manager.listenerCount("source-ended"), 0);
+  } finally {
+    await manager.close();
+  }
+});
+
 test("starts a live viewer after the provider closes a timed-out snapshot", async () => {
   const state = new GatewayState();
   state.registerCamera(camera);
