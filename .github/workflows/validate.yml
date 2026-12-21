@@ -34,7 +34,14 @@ jobs:
             fi
           done
           echo "Rewrote ${rewritten} apt source file(s)"
-          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          # FFmpeg and its dependencies come from the runner's signed Ubuntu archive.
+          apt_options=(
+            -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+            -o Dir::Etc::sourceparts=-
+            -o Acquire::Retries=2
+            -o Acquire::http::Timeout=30
+            -o Acquire::https::Timeout=30
+          )
           sudo apt-get "${apt_options[@]}" update
           sudo apt-get "${apt_options[@]}" install --yes ffmpeg
       - run: npm ci
