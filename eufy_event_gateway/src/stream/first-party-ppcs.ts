@@ -1805,6 +1805,7 @@ export class FirstPartyPpcsSession {
   readonly stats = {
     camId: 0,
     localLookupCandidates: 0,
+    localLookupSendErrors: 0,
     directLookupCandidates: 0,
     alternateLookupCandidates: 0,
 
@@ -1933,6 +1934,7 @@ export class FirstPartyPpcsSession {
   #videoClockFormat: { width: number; height: number } | undefined;
   #lastDeliveredMediaFrameAt: number | null = null;
   #lastAttachedMediaReassertAt: number | null = null;
+  #lookupBroadcastEnabled = false;
   #heartbeat: ReturnType<typeof setInterval> | null = null;
   #attachedMediaRestartTimer: ReturnType<typeof setTimeout> | null = null;
   #lookupTimer: ReturnType<typeof setInterval> | null = null;
@@ -2149,7 +2151,12 @@ export class FirstPartyPpcsSession {
 
           // Some hosts cap the UDP receive buffer below the requested size.
         }
-        this.#socket.setBroadcast(true);
+        try {
+          this.#socket.setBroadcast(true);
+          this.#lookupBroadcastEnabled = true;
+        } catch {
+          this.stats.localLookupSendErrors++;
+        }
         const port = this.#socket.address().port;
         void detectLocalIpv4().then((host) => {
           if (host && !this.#closed) this.#selfAddress = { host, port };
@@ -3653,8 +3660,16 @@ export class FirstPartyPpcsSession {
   #lookup(): void {
     if (this.#remote) return;
     const local = Buffer.from([0, 0]);
-    for (const address of ppcsLocalLookupTargets(this.#options.localAddress)) {
-      this.#send(REQ.localLookup, local, address);
+    for (const address of ppcsLocalLookupTargets(this.#options.localAddress, this.#lookupBroadcastEnabled)) {
+
+      // A failed discovery destination must not retire the shared lookup socket.
+      try {
+        this.#send(REQ.localLookup, local, address, this.#socket, error => {
+          if (error) this.stats.localLookupSendErrors++;
+        });
+      } catch {
+        this.stats.localLookupSendErrors++;
+      }
     }
     for (const socket of this.#lookupSockets?.sockets ?? [this.#socket]) {
       const lookup = buildPpcsCloudLookup(
@@ -4959,8 +4974,9 @@ export class FirstPartyPpcsSession {
   }
 
   /** Add the outer PPCS type and length header, then write one UDP datagram. */
-  #send(type: Buffer, payload: Buffer, address: { host: string; port: number }, socket: Socket = this.#socket): void {
-    socket.send(Buffer.concat([type, u16(payload.length), payload]), address.port, address.host);
+  #send(type: Buffer, payload: Buffer, address: { host: string; port: number }, socket: Socket = this.#socket,
+    callback?: (error: Error | null) => void): void {
+    socket.send(Buffer.concat([type, u16(payload.length), payload]), address.port, address.host, callback);
   }
 }
 
