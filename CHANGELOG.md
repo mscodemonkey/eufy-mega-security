@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.308
+
+- Update the support documentation for reporter-confirmed shared-account E50 discovery and read-only observations. (#839)
+- Expose Sound notifications from the exact E210 attached to HomeBase 3. (#770, #1067)
+- Accept authenticated saved-reply lists that include both preset and custom entries. (#630)
+- Show the configured guard mode reported by an opted-in HomeBase Professional S1 without enabling mode changes. (#628)
+- Show the reported manual light override on the exact T8426 attached to HomeBase 3. (#481)
+
 ## 0.1.307
 
 - Keep a late event picture attached to the right standalone T8200 doorbell press. (#961)
