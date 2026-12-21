@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.311
+
+- Offer one opt-in retry after a reported wait timeout on the qualified T8210 HomeBase 3 route. (#854, #878)
+- Keep a manual HomeBase address lookup running when broadcast fails. (#1069)
+- Reject legacy live lookup on RTC-only stations instead of waiting for video on the wrong route. (#1080)
+- Keep experimental live audio off unless a client explicitly requests it. (#1067)
+- Keep a T8420X still tied to the HomeBase that supplied its stream. (#1045)
+
 ## 0.1.310
 
 - Withhold older live stills whose HomeBase route cannot be verified for the attached T8420X. (#1045)
