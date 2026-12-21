@@ -201,3 +201,21 @@ for (const reason of ["no_reply", "not_decoded", "invalid_json", "invalid_schema
     assert.deepEqual(JSON.parse(posts[0]!.body!), { action: "spotlightState", enabled: false });
   });
 }
+
+for (const name of ["motion", "spotlight", "siren"]) {
+  test(`failed Diagnostics ${name} shows matching guidance and clears consent`, async () => {
+    const h = harness();
+    h.respond(async () => ({ actions: [name] }));
+    await h.el("trial-load").onclick!();
+    const label = h.el("trial-consent-label").textContent;
+    if (name !== "siren") assert.doesNotMatch(label, /siren/);
+    h.respond(async () => ({ httpFailure: true, error: "Initial state could not be read." }));
+    h.el("trial-consent").checked = true;
+    await h.el("trial-send").onclick!();
+    const status = h.el("trial-status").textContent;
+    assert.match(status, /model_control_trial_failed/);
+    if (name === "siren") assert.match(status, /stop it in the Eufy app/);
+    else assert.doesNotMatch(status, /siren|sounding/);
+    assert.equal(h.el("trial-consent").checked, false);
+  });
+}
