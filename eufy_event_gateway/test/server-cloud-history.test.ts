@@ -14,6 +14,24 @@ import { GatewayServer } from "../src/server.js";
 import { SnapshotStore } from "../src/storage/snapshot-store.js";
 import type { LiveStreamManager } from "../src/stream/live-stream-manager.js";
 
+test("keeps cloud history disabled until a gateway API token is configured", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "eufy-history-disabled-"));
+  let calls = 0;
+  const provider = { cloudHistory: async () => { calls++; return []; } } as unknown as CameraProvider;
+  const server = new GatewayServer({ ...loadConfig({}), port: 0 }, new GatewayState(), new SnapshotStore(directory), {} as LiveStreamManager, provider, null);
+  try {
+    await server.listen();
+    const base = `http://127.0.0.1:${server.port}/api/cameras/synthetic/cloud-history`;
+    const response = await fetch(`${base}?start=100&end=200`);
+    assert.equal(response.status, 409);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(calls, 0);
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("requires bearer authentication and validates history bounds before contacting the provider", async () => {
   const directory = await mkdtemp(join(tmpdir(), "eufy-history-http-"));
   let calls = 0;

@@ -1044,7 +1044,9 @@ action('cloud-list', async () => {
     const params = new URLSearchParams({ start: query.startTime, end: query.endTime, timezone_offset: query.timezoneOffset, count: 1000 });
     const result = await fetch('api/cameras/' + encodeURIComponent(serial) + '/cloud-history?' + params, {
       signal: job.signal, cache: 'no-store', headers: { Authorization: 'Bearer ' + el('token').value } });
-    if(!result.ok) throw Error('Cloud history returned HTTP ' + result.status + '.');
+    if(!result.ok) throw Error(result.status === 409 ? 'Configure a gateway API token to read cloud history.'
+      : result.status === 401 ? 'Enter the gateway API token to read cloud history.'
+      : 'Cloud history returned HTTP ' + result.status + '.');
     const value = await result.json();
     if(generation !== cloudGeneration || job.signal.aborted) return;
     if(!Array.isArray(value.records) || value.records.length > 1000) throw Error('Cloud history did not return a valid list.');
