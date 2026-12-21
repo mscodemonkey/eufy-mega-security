@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.304
+
+- Refuse T8420X playback when two cameras claim the same HomeBase 3 channel. Stop open floodlight video if inventory later reveals that conflict.
+
 ## 0.1.303
 
 - Keep E340 main-lens playback in eight-bit H.264 compatibility format, including when the input has ten-bit video. Report an allowlisted reason if the crop process exits.
