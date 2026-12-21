@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createCipheriv, createECDH, createHmac } from "node:crypto";
 import { encode, decode } from "jpeg-js";
-import { EventImageKeyUnavailableError } from "../src/mega/event-image-key-error.js";
+import { EventImageKeyLookupError, EventImageKeyUnavailableError } from "../src/mega/event-image-key-error.js";
 import { parseV8EventImage, decodeV8EventImage } from "../src/mega/v8-image.js";
 import { downloadPushSnapshot } from "../src/provider/eufy-provider.js";
 import { EventImageCapture } from "../src/diagnostics/event-image-capture.js";
@@ -168,4 +168,9 @@ test("V8 reports only a fixed key-refusal reason and never a server response", a
     { pictureUrl: "https://example.invalid/private", stationSerial: station },
     new Map([[station, { p2pDid: null, adminUserId: "synthetic-owner" }]])),
     /^Error: event image decode failed: format=v8 result=key_lookup_failed$/);
+  const refused = { ...client, getEventImageKey: async () => { throw new EventImageKeyLookupError("service_rejected"); } };
+  await assert.rejects(downloadPushSnapshot(refused,
+    { pictureUrl: "https://example.invalid/private", stationSerial: station },
+    new Map([[station, { p2pDid: null, adminUserId: "synthetic-owner" }]])),
+    /^Error: event image decode failed: format=v8 result=key_lookup_failed key_reason=service_rejected$/);
 });

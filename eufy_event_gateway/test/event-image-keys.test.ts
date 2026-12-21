@@ -8,13 +8,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { EventImageKeyUnavailableError } from "../src/mega/event-image-key-error.js";
+import { EventImageKeyLookupError, EventImageKeyUnavailableError } from "../src/mega/event-image-key-error.js";
 import { MegaClient } from "../src/mega/client.js";
 import { credentialVerifier, decryptEnvelope, sharedAesKey } from "../src/mega/crypto.js";
 
 /** Supply one cached fake session and a request observer to the test owner. */
 async function fixture(run: (client: MegaClient, state: {
   data: unknown; code: number; calls: Array<{ path: string; body: unknown }>;
+  status?: number;
   beforeResponse?: () => void | Promise<void>;
 }) => Promise<void>): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "picture-keys-"));
@@ -40,7 +41,7 @@ async function fixture(run: (client: MegaClient, state: {
         assert.ok(init?.signal);
         state.calls.push({ path: url.pathname, body: JSON.parse(decryptEnvelope(String(init?.body), sharedAesKey(sharedKey))) });
         await state.beforeResponse?.();
-        return new Response(JSON.stringify({ code: state.code, data: state.data }));
+        return new Response(JSON.stringify({ code: state.code, data: state.data }), { status: state.status ?? 200 });
       },
     });
     await client.connect();
@@ -100,6 +101,30 @@ test("picture key has no automatic identity retry and discards cancelled work", 
     await assert.rejects(client.getEventImageKey(10, "synthetic-owner"), /^Error: Event picture key lookup failed$/);
     assert.equal(state.calls.length, 2);
   });
+});
+
+test("owner picture lookup distinguishes failure stages without including response details", async () => {
+  for (const scenario of [
+    { status: 463, code: 4404, data: {}, reason: "http_rejected" },
+    { status: 200, code: 4404, data: {}, reason: "service_rejected" },
+    { status: 200, code: 0, data: "private-invalid-envelope", reason: "response_invalid" },
+    { status: 200, code: 0, data: {}, transportFailure: true, reason: "request_failed" },
+  ]) {
+    await fixture(async (client, state) => {
+      state.status = scenario.status;
+      state.code = scenario.code;
+      state.data = scenario.data;
+      if (scenario.transportFailure) state.beforeResponse = () => { throw new Error("private-transport-detail"); };
+      await assert.rejects(client.getEventImageKey(10, "synthetic-owner"), error => {
+        assert.ok(error instanceof EventImageKeyLookupError);
+        assert.equal(error.reason, scenario.reason);
+        assert.equal(error.message, "Event picture key lookup failed");
+        assert.deepEqual(Object.keys(error), ["reason"]);
+        return true;
+      });
+      assert.equal(state.calls.length, 1);
+    });
+  }
 });
 
 test("burst picture reads are serialized and return separate caller-owned buffers", async () => {

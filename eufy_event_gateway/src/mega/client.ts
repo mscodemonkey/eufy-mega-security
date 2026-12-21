@@ -10,7 +10,7 @@
  * SSE, or the PPCS packet stream. Keeping those concerns out of this class is
  * what makes the Mega layer reusable by a probe or another application.
  */
-import { EventImageKeyUnavailableError } from "./event-image-key-error.js";
+import { EventImageKeyLookupError, EventImageKeyUnavailableError } from "./event-image-key-error.js";
 import { observeRawFetch } from "../diagnostics/raw-network.js";
 import { megaTransportStage } from "./transport-failure.js";
 import { ParameterCheckError, projectReportedParameters, type ParameterCheckModel, type ParameterCheckSummary } from "../provider/reported-parameter-check.js";
@@ -929,17 +929,27 @@ export class MegaClient {
     if (ownerId !== this.#session!.userId) throw new EventImageKeyUnavailableError("owner_mismatch");
     const token = this.#session!.authToken;
     const signal = this.#requestLifetime.signal;
-    let decoded: unknown;
+    let httpStatus: number | undefined;
+    let result: MegaResult;
     try {
-      const result = await this.#call("security", "/v2/commerce/get_current_subscription", {
+      result = await this.#call("security", "/v2/commerce/get_current_subscription", {
         new_etoe_version: 1, service_code: "all.service", is_new_version: 1,
         has_eufy_protection_pro: 2, transaction: `${this.#now()}`,
-      }, false);
+      }, false, undefined, undefined, { onResponseStatus: status => { httpStatus = status; } });
+    } catch {
+      if (signal.aborted) throw new EventImageKeyLookupError("cancelled");
+      if (httpStatus === undefined) throw new EventImageKeyLookupError("request_failed");
+      throw new EventImageKeyLookupError(httpStatus === 200 ? "response_invalid" : "http_rejected");
+    }
+    if (signal.aborted) throw new EventImageKeyLookupError("cancelled");
+    if (httpStatus !== 200) throw new EventImageKeyLookupError("http_rejected");
+    if (!isSuccess(result.code)) throw new EventImageKeyLookupError("service_rejected");
+    let decoded: unknown;
+    try {
       decoded = this.#decodeResult(result);
     } catch {
-      throw new Error("Event picture key lookup failed");
+      throw new EventImageKeyLookupError("response_invalid");
     }
-    if (signal.aborted) throw new Error("Event picture key lookup failed");
     if (signal !== this.#requestLifetime.signal || this.#session?.authToken !== token ||
       this.#session.userId !== ownerId) {
       throw new Error("Event picture key session changed");
