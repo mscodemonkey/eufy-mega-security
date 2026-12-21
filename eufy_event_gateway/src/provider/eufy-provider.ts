@@ -2179,6 +2179,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (!this.#nvrBinding(device, station) && !this.#nvrLiveAdmitted(device, station)) return null;
     const profile = this.#normalNvrLiveBinding(device, station) && this.#nvrLiveAdmitted(device, station) ? this.#nvrProfile(device) : null;
     const values = this.#nvrCachedSettings(device);
+    const inventoryTracking = profile && station?.model === "T8N00" && station.deviceType === 300
+      && device.model === "T8E00" && device.deviceType === 301 ? device.reads.aiTrackingEnabled : undefined;
     const view = this.#nvrView(device), lensOptions = this.#nvrMultiViewLensOptions(device);
     return {
       serial: device.serial, name: device.name, model: device.model, deviceType: device.deviceType, stationSerial: device.parentSerial,
@@ -2191,7 +2193,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       nvrViewOptions: profile?.views ?? [], nvrSelectedView: profile?.views.length ? view : null, nvrLiveControlsSupported: !!profile,
       nvrMultiViewLensOptions: lensOptions, nvrMultiViewLens: lensOptions.length ? this.#nvrMultiViewLens(device) : null,
       nvrLayoutLenses: this.#nvrLayoutLenses(device),
-      autoNightVisionEnabled: null, aiTrackingEnabled: values.tracking === null ? null : values.tracking === 1, battery: batteryState(device),
+      autoNightVisionEnabled: null, aiTrackingEnabled: values.tracking === null ? inventoryTracking ?? null : values.tracking === 1,
+      battery: batteryState(device),
       streamSupported: this.#normalNvrLiveBinding(device, station), startupSnapshotSupported: false,
       hlsIdleHandoverSupported: this.#normalNvrLiveBinding(device, station),
       mainLensViewSupported: false,

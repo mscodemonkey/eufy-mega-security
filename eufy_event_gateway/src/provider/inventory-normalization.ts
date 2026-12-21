@@ -463,6 +463,10 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
   const c37Tracking = standaloneChannelZero && deviceType === 10_037 && model === "T814X";
   const soloAiTracking = soloE30 || (deviceType === 10_031 && model === "T817L") || c37Tracking
     ? finiteNumber(params.get(6016)) : null;
+  const s4TrackingRows = model === "T8E00" && deviceType === 301
+    ? settingRows.filter(row => row.param_type === 6016) : [];
+  const s4Tracking = s4TrackingRows.length === 1 ? s4TrackingRows[0]!.param_value : undefined;
+  const aiTracking = soloAiTracking ?? (s4Tracking === "0" || s4Tracking === "1" ? Number(s4Tracking) : s4Tracking);
   const speakerVolume = percentage(1230);
 
   // These reads have model-specific evidence. Shared parameter IDs alone do not
@@ -628,7 +632,7 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
     ...(soloE30 && !standaloneChannelZero && t8171OutdoorMode !== undefined ? { t8171OutdoorMode } : {}),
     ...(motionSwitch === 0 || motionSwitch === 1 ? { motionDetectionEnabled: motionSwitch === 1 } : {}),
     ...(attachedT8171Settings ? typeof attachedTracking === "boolean" ? { aiTrackingEnabled: attachedTracking } : {}
-      : soloAiTracking === 0 || soloAiTracking === 1 ? { aiTrackingEnabled: soloAiTracking === 1 } : {}),
+      : aiTracking === 0 || aiTracking === 1 ? { aiTrackingEnabled: aiTracking === 1 } : {}),
     ...(guardMode !== null && [0, 1, 2, 3, 4, 5, 6, 47, 63].includes(guardMode) ? { guardMode } : {}),
     ...(autoNightVision === 0 || autoNightVision === 1 ? { autoNightVisionEnabled: autoNightVision === 1 } : {}),
     ...(nightVisionMode === 0 || nightVisionMode === 1 || nightVisionMode === 2

@@ -15,7 +15,7 @@ T8E00 Both shows the Fixed and Movable lenses together, Fixed above Movable, as 
 
 T8416 AI tracking is a persistent setting like night vision. The gateway sends 6016 on the PTZ transport, accepts the receipt, and then requires the channel row to read back the requested value before reporting success. The Home Assistant enable and disable buttons appear once a live start or capability refresh has read the current value. On an owner-tested S350 the eufy app showed each change.
 
-T8E00 AI tracking has no control here, but the camera does have the feature in the eufy app. While it is on, the camera can move with no request, so a shift in the picture alone doesn't show that a pan worked.
+For an owned T8E00 on T8N00, the camera shows `reported_ai_tracking_enabled` when Eufy's inventory supplies the setting. This is read-only and does not report whether the camera is currently tracking. Use the Eufy app to change it. While tracking is on, the camera can move without a pan request.
 
 ## Using the controls
 
