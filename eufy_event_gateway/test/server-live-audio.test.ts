@@ -23,6 +23,8 @@ test("live audio tokens remain limited to the requested camera's live endpoints"
     state.registerCamera({ serial, name: "Synthetic", model: "T8171", stationSerial: serial,
       streamSupported: true, doorbellSupported: false, liveAudioSupported: audio });
   }
+  state.registerCamera({ serial: "e210", name: "Synthetic E210", model: "T8442", deviceType: 46,
+    stationSerial: "base", streamSupported: true, doorbellSupported: false, liveAudioSupported: true, liveAudioExperimental: true });
   let calls = 0;
   const streams = {
     async addTransportClient(serial: string, response: ServerResponse) {
@@ -53,6 +55,15 @@ test("live audio tokens remain limited to the requested camera's live endpoints"
     assert.equal((await fetch(`${base}/api/cameras/video/live.ts`, { headers })).status, 409);
     const legacy = await (await fetch(`${base}/api/cameras/video/stream-token`, { method: "POST", headers })).json() as { path: string };
     assert.ok(legacy.path.startsWith("/api/cameras/video/live.h264?access_token="));
+    for (const [body, endpoint] of [[{}, "live.h264"], [{ audio: "off" }, "live.h264"], [{ audio: "on" }, "live.ts"],
+      [{ profile: "native" }, "live-native.annexb"], [{ audio: "on", profile: "native" }, "live-native.ts"]] as const) {
+      const result = await fetch(`${base}/api/cameras/e210/stream-token`, {
+        method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      assert.equal(result.status, 200);
+      const issued = await result.json() as { path: string };
+      assert.ok(issued.path.startsWith(`/api/cameras/e210/${endpoint}?access_token=`));
+    }
     assert.equal(calls, 1);
   } finally {
     await server.close();

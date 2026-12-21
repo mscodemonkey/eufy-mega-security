@@ -2049,8 +2049,10 @@ export class GatewayServer {
       ? profile === "native" ? createNativeStreamToken(serial, expiresAt, this.config.apiToken)
         : createStreamToken(serial, expiresAt, this.config.apiToken)
       : null;
-    const audio = this.state.getCamera(serial).liveAudioSupported === true
-      && (requestedAudio === "on" || requestedAudio === undefined && profile !== "native");
+    const camera = this.state.getCamera(serial);
+    const audio = camera.liveAudioSupported === true
+      && (requestedAudio === "on" || requestedAudio === undefined && profile !== "native"
+        && camera.liveAudioExperimental !== true);
     const media = lens ? profile === "native" ? `live-${lens}-native.annexb` : `live-${lens}.h264` : profile === "native" ? audio ? "live-native.ts" : "live-native.annexb" : audio ? "live.ts" : "live.h264";
     const path = `/api/cameras/${encodeURIComponent(serial)}/${media}${token ? `?${STREAM_TOKEN_QUERY}=${encodeURIComponent(token)}` : ""}`;
     if (profile === "native" || lens) response.setHeader("Cache-Control", "no-store");
