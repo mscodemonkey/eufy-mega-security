@@ -435,8 +435,12 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
   const contact = finiteNumber(params.get(1550));
   const rssi = finiteNumber(params.get(1141));
   const contactLastSeen = validUnixSeconds(params.get(1551));
-  const motionValue = params.get(1605);
-  const milliseconds = deviceType === 10 && model === "T8910"
+
+  // Conflicting T8910 timestamps must not advance the clock or publish motion.
+  const exactT8910 = deviceType === 10 && model === "T8910";
+  const motionRows = exactT8910 ? settingRows.filter(row => row.param_type === 1605) : [];
+  const motionValue = exactT8910 ? (motionRows.length === 1 ? motionRows[0]!.param_value : undefined) : params.get(1605);
+  const milliseconds = exactT8910
     && (typeof motionValue === "number" || typeof motionValue === "string" && /^\d+$/.test(motionValue))
     && Number.isSafeInteger(Number(motionValue)) && Number(motionValue) >= 946_684_800_000
     ? Number(motionValue) / 1_000 : undefined;
