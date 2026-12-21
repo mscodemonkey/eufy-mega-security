@@ -70,7 +70,7 @@ test("exact T8442/46 creates separate cameras without enabling controls or start
     assert.equal(camera.startupSnapshotSupported, false); assert.equal(camera.liveAudioSupported, true);
     assert.equal(camera.liveAudioExperimental, true);
     assert.equal(f.state.getCamera(child.device_sn).liveAudioExperimental, true);
-    assert.deepEqual(camera.supportedDetections, ["motion", "person", "pet", "vehicle"]);
+    assert.deepEqual(camera.supportedDetections, ["motion", "person", "pet", "vehicle", "sound"]);
     for (const [name, value] of Object.entries(camera)) if (name.endsWith("ControlSupported")) assert.equal(value, false, name);
     for (const write of [() => f.provider.setCameraEnabled(child.device_sn, false),
       () => f.provider.setCameraMotionDetection(child.device_sn, false), () => f.provider.setCameraNightVision(child.device_sn, 0),
@@ -103,6 +103,18 @@ test("reported person, pet and vehicle pushes retain only the owning camera's pi
   assert.equal(f.images.get("synthetic-5")?.[2], 3);
   f.deliver(person); f.deliver({ ...pet, stationSerial: "foreign-parent", eventId: "foreign-event" }); await settle();
   assert.equal(f.detections.length, 3); assert.equal(requests.length, 3);
+});
+
+test("an attached E210 sound event only reaches its own HomeBase child", async context => {
+  const f = await fixture(context);
+  await f.provider.start(f.events);
+  const own = parsePushEvent({ device_sn: "synthetic-3", station_sn: f.parent.device_sn, a: 3105, msg_type: 18,
+    notification_style: 2, unique_id: "synthetic-sound" })!;
+  f.deliver({ ...own, stationSerial: "foreign-parent" });
+  assert.deepEqual(f.detections, []);
+  f.deliver(own);
+  f.deliver(own);
+  assert.deepEqual(f.detections, [["synthetic-3", "sound"]]);
 });
 
 test("HomeBase provider media starts remain separated by child camera", async context => {
