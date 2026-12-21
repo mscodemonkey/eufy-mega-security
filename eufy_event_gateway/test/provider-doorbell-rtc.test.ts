@@ -28,10 +28,11 @@ async function fixture(context: TestContext, mode = "valid", withManager = false
   const network = context.mock.method(globalThis, "fetch", async () => { throw new Error("Network forbidden"); });
   context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
   context.mock.getter(MegaClient.prototype, "isAuthenticated", () => mode !== "unauthenticated");
+  const c31 = mode.startsWith("c31");
   context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [{
-    device_sn: "synthetic-doorbell", device_model: mode === "wrong-model" ? "T8223" : "T8224",
-    device_type: mode === "wrong-type" ? 95 : 96, category: "eufy_security", device_channel: 0,
-    parent_sn: mode === "attached" ? "other-station" : "synthetic-doorbell",
+    device_sn: "synthetic-doorbell", device_model: c31 || mode === "wrong-model" ? "T8223" : "T8224",
+    device_type: c31 || mode === "wrong-type" ? 95 : 96, category: "eufy_security", device_channel: 0,
+    parent_sn: mode === "attached" || mode === "c31-attached" ? "other-station" : "synthetic-doorbell",
     ...(mode === "ppcs-ready" ? { p2p_conn: "synthetic-route", p2p_did: "synthetic-peer" } : {}),
     member: mode === "missing-owner" ? {} : { admin_user_id: "synthetic-owner" },
   }] }));
@@ -45,7 +46,8 @@ async function fixture(context: TestContext, mode = "valid", withManager = false
     camera: (camera: Parameters<ProviderEvents["camera"]>[0]) => state.registerCamera(camera) },
     { get: (target, key) => Reflect.get(target, key) ?? (() => undefined) }) as unknown as ProviderEvents;
   const provider = new EufyProvider({ username: "synthetic", password: "synthetic", country: "AU",
-    persistentDirectory: directory, maxStreamSeconds: 120, experimentalDoorbellRtc: mode !== "disabled" });
+    persistentDirectory: directory, maxStreamSeconds: 120,
+    experimentalDoorbellRtc: mode !== "disabled" && mode !== "c31-disabled" });
   if (withManager) {
     manager = new LiveStreamManager(state, {} as never, provider, 10_000);
     manager.on("warning", () => {});
@@ -59,7 +61,8 @@ async function fixture(context: TestContext, mode = "valid", withManager = false
   } };
 }
 
-for (const mode of ["disabled", "unauthenticated", "wrong-model", "wrong-type", "attached", "missing-owner", "ppcs-ready", "aborted"]) {
+for (const mode of ["disabled", "unauthenticated", "wrong-model", "wrong-type", "attached", "missing-owner",
+  "ppcs-ready", "aborted", "c31-disabled", "c31-attached"]) {
   test(`native doorbell refuses ${mode} without a cloud call`, async context => {
     const f = await fixture(context, mode);
     const sign = context.mock.method(MegaClient.prototype, "nvrSignallingContext", async () => contextValue);
@@ -91,6 +94,23 @@ test("normal media uses the opted-in RTC path and cleanup retains the exclusive 
     const next = f.provider.reserveDoorbellRtcTrial("synthetic-doorbell", new AbortController().signal); await next();
     assert.equal(f.state.getCamera("synthetic-doorbell").streamSupported, true);
   } finally { finish(); await f.close(); }
+});
+
+test("standalone C31 uses the opted-in call from its existing shared inventory", async context => {
+  const f = await fixture(context, "c31");
+  const start = context.mock.method(DoorbellRtcSession.prototype, "start", async () => undefined);
+  const sign = context.mock.method(MegaClient.prototype, "nvrSignallingContext", async (serial: string) => {
+    assert.equal(serial, "synthetic-doorbell");
+    return contextValue;
+  });
+  try {
+    assert.equal(f.state.getCamera("synthetic-doorbell").streamSupported, true);
+    assert.equal(f.state.getCamera("synthetic-doorbell").talkbackSupported, false);
+    await f.provider.startStream("synthetic-doorbell");
+    assert.equal(start.mock.callCount(), 1);
+    assert.equal(sign.mock.callCount(), 1);
+    await f.provider.stopStream("synthetic-doorbell");
+  } finally { await f.close(); }
 });
 
 test("disabled doorbell option keeps normal live media unavailable", async context => {

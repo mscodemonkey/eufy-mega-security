@@ -107,7 +107,7 @@ export function diagnosticsPage(): string {
 <a id="general-download" hidden download="eufy-private-video-test.mp4">Download private test clip</a>
 <p>The clip stays in this browser. Keep it private. If the test fails, share only the general_rtc_trial_failed log line.</p></details>
 <details><summary>Experimental standalone doorbell video test</summary>
-<p>Enable this test in the app options first, then select one standalone Video Doorbell C30. Stop other viewers before testing. Normal Home Assistant live view stays unchanged.</p>
+<p>Enable this test in the app options first, then select one standalone Video Doorbell C30 or C31. Close other viewers before requesting the private clip. The same app option enables experimental Home Assistant live view for these doorbells.</p>
 <label><input id="doorbell-consent" type="checkbox"> I agree to request a ten-second private video clip from the selected doorbell.</label>
 <button id="doorbell-test">Try doorbell video once</button><button id="doorbell-stop">Cancel doorbell test</button>
 <pre id="doorbell-status" role="status">No doorbell video test started.</pre>
