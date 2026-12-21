@@ -764,6 +764,7 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
         }
         reported = self.camera.get("reportedSettings") or {}
         for field, attribute in (
+            ("cameraEnabled", "reported_camera_enabled"),
             ("imageFlipped", "reported_image_flipped"),
             ("statusLedEnabled", "reported_status_indicator_enabled"),
             ("soundDetectionEnabled", "reported_sound_detection_enabled"),

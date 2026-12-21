@@ -57,6 +57,8 @@ T8E00 optical levels 1x to 3x deliberately restrict the vendor's 1x to 8x range 
 
 A fresh inventory that omits explicit ownership withdraws control admission until membership returns. Raw ownership is mandatory for these controls and the manual guard/power writes. T8416 live video itself needs only `experimental_nvr_live`: without control admission it plays the Wide view and offers no controls. Legacy video and diagnostic playback admission are unchanged.
 
+The opt-in camera entity can show `reported_camera_enabled` for an owned T8E00 or T8416 on T8N00 when Eufy supplies its configured setting. A missing value stays unknown. It is a read-only setting independent of video availability or recorder activity.
+
 ## Changing camera on the NVR
 
 The NVR serves one live call at a time. When a Home Assistant view opens another camera on the same T8N00, the gateway moves the call to the new camera instead of refusing it until the old view has closed. The old view ends, and the newest view wins, because the gateway cannot tell a closed view from one that is still being watched.

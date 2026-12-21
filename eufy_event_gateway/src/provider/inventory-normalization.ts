@@ -155,6 +155,9 @@ export interface MegaInventoryReads {
 
   /** Raw parameter 6250 value, retained without assigning privacy-mode polarity. */
   readonly privacy6250Value?: 0 | 1;
+
+  /** The configured power setting from an exact NVR child's own inventory. */
+  readonly nvrCameraEnabled?: boolean;
   readonly batteryLevel?: number;
   readonly backupBatteryLevel?: number;
   readonly batteryCharging?: boolean;
@@ -554,6 +557,9 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
   const autoNightVision = finiteNumber(params.get(1013));
   const nightVisionMode = finiteNumber(params.get(1277));
   const privacy6250 = finiteNumber(params.get(6250));
+  const nvrPowerRows = (model === "T8E00" && deviceType === 301 || model === "T8416" && deviceType === 104)
+    ? settingRows.filter(row => row.param_type === 6250) : [];
+  const nvrPower = nvrPowerRows.length === 1 ? nvrPowerRows[0]!.param_value : undefined;
   const attachedT8171Settings = soloE30 && !standaloneChannelZero && t8171OutdoorMode === false;
   const attachedAudio = attachedT8171Settings ? readCameraSetting(settingRows, model, deviceType, false, "audioRecording") : undefined;
   const attachedTracking = attachedT8171Settings ? readCameraSetting(settingRows, model, deviceType, false, "aiTracking") : undefined;
@@ -634,6 +640,8 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
     ...(nightVisionMode === 0 || nightVisionMode === 1 || nightVisionMode === 2
       || (deviceType === 88 && model === "T8171" && nightVisionMode === 3) ? { nightVisionMode } : {}),
     ...(privacy6250 === 0 || privacy6250 === 1 ? { privacy6250Value: privacy6250 } : {}),
+    ...(nvrPower === 0 || nvrPower === "0" ? { nvrCameraEnabled: true }
+      : nvrPower === 1 || nvrPower === "1" ? { nvrCameraEnabled: false } : {}),
     ...(batteryLevel !== undefined ? { batteryLevel } : {}),
     ...(backupBatteryLevel !== undefined ? { backupBatteryLevel } : {}),
     ...(batteryStatus !== null ? { batteryCharging: batteryStatus !== 0 && batteryStatus !== 2 } : {}),

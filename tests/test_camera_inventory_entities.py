@@ -152,6 +152,15 @@ class CameraInventoryEntitiesTest(unittest.IsolatedAsyncioTestCase):
                                           "soundDetectionSensitivity": invalid}}
             self.assertEqual(getter(SimpleNamespace(camera=state)), {})
 
+    async def test_nvr_reported_camera_enabled_keeps_false_and_omits_unknown(self) -> None:
+        """Expose reported NVR camera power only when inventory has a boolean."""
+        getter = load_function("camera.py", "extra_state_attributes", {}, "EufyGatewayCamera")
+        for value, expected in ((True, {"reported_camera_enabled": True}),
+                                (False, {"reported_camera_enabled": False}),
+                                (None, {}), (0, {}), ("false", {})):
+            state = {"reportedSettings": {"cameraEnabled": value}}
+            self.assertEqual(getter(SimpleNamespace(camera=state)), expected)
+
     async def test_c31_sound_attributes_preserve_the_native_settings(self) -> None:
         """Keep every admitted C31 step and type visible to HA automations."""
         getter = load_function("camera.py", "extra_state_attributes", {}, "EufyGatewayCamera")

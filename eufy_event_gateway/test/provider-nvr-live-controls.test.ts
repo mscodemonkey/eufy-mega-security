@@ -9,6 +9,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { MegaClient } from "../src/mega/client.js";
 import { MegaPushReceiver } from "../src/mega/push.js";
+import type { MegaDevice } from "../src/mega/types.js";
 import { EufyProvider } from "../src/provider/eufy-provider.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
 import { NvrRtcSession } from "../src/stream/nvr-rtc-session.js";
@@ -20,7 +21,7 @@ async function fixture(context: TestContext, model = "T8E00", type = 301, flags 
   let missing = false;
   let clock = 1000, viewer = true, recording = false, active = false, mismatch = false, partial = false;
   let night = 1, quality = 0, tracking: 0 | 1 = 1;
-  const raw = { devices: [
+  const raw: { devices: { -readonly [Key in keyof MegaDevice]: MegaDevice[Key] }[] } = { devices: [
     ...parent ? [{ device_sn: "synthetic-parent", device_model: parent[0], device_type: parent[1], category: "eufy_security", member: { admin_user_id: "synthetic-owner" } }] : [],
     { device_sn: "synthetic-camera", ...parent ? { parent_sn: "synthetic-parent", device_channel: 3 } : {}, device_model: model, device_type: type,
       category: "eufy_security", member: inherited ? {} : { admin_user_id: "synthetic-owner" } },
@@ -174,6 +175,25 @@ test("104 streams with only the video flag but offers no NVR controls", async co
   assert.equal(value.writes.length, 0);
 });
 
+
+for (const [model, type] of [["T8E00", 301], ["T8416", 104]] as const) {
+  test(`${model} reports exact NVR camera power without enabling a switch`, async context => {
+    const value = await fixture(context, model, type);
+    const camera = () => value.state.getCamera("synthetic-camera");
+    assert.equal(camera().reportedSettings?.cameraEnabled, null);
+    for (const [raw, expected] of [["0", true], ["1", false], ["2", null]] as const) {
+      value.raw.devices[1]!.params = [{ param_type: 6250, param_value: raw }];
+      await value.refresh();
+      assert.equal(camera().reportedSettings?.cameraEnabled, expected);
+      assert.equal(camera().enableControlSupported, false);
+    }
+    value.raw.devices[1]!.params = [{ param_type: 6250, param_value: "0" }, { param_type: 6250, param_value: "0" }];
+    await value.refresh();
+    assert.equal(camera().reportedSettings?.cameraEnabled, null);
+    await assert.rejects(async () => value.provider.setCameraEnabled("synthetic-camera", false));
+    assert.deepEqual(value.writes, []);
+  });
+}
 
 test("native cache expires to unknown and refresh restores it", async context => {
   const value = await fixture(context);
