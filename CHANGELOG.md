@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.319
+
+- Keep camera stall recovery on schedule when the host clock is corrected. (#888)
+- Stop temporary HomeBase video when a doorbell control session finishes. (#630)
+- Release the eufyCam 2C spotlight's video lease when its source stops or is replaced.
+- Wait for the previous camera source to close before taking a fresh snapshot, within the existing capture deadline. (#1027)
+
 ## 0.1.318
 
 - Keep live-view startup active if the first picture arrives before the video settings it needs. (#1039)
