@@ -239,23 +239,23 @@ class HlsIdleTest(unittest.IsolatedAsyncioTestCase):
     async def test_compatible_2c_low_latency_startup_is_limited_to_reviewed_routes(self):
         """Only new, video-only 2C views on the two verified stations use shorter segments."""
         scenarios = (
-            ("homebase-2", "T8010", 0, 8, None, "live.h264", True, 1.9),
-            ("homebase-3", "T8030", 18, 8, None, "live.h264", True, 1.9),
-            ("disabled", "T8030", 18, 8, False, "live.h264", True, 5.9),
-            ("unknown-station", "T8001", 18, 8, None, "live.h264", True, 5.9),
-            ("wrong-station-type", "T8030", 0, 8, None, "live.h264", True, 5.9),
-            ("wrong-camera-type", "T8030", 18, 9, None, "live.h264", True, 5.9),
-            ("audio-transport", "T8030", 18, 8, None, "live.ts", True, 5.9),
-            ("ordinary-hls", "T8030", 18, 8, None, "live.h264", False, 5.9),
-            ("recording-pending", "T8030", 18, 8, None, "live.h264", True, 5.9),
+            ("homebase-2", "T8010", 8, None, "live.h264", True, 1.9),
+            ("homebase-3", "T8030", 8, None, "live.h264", True, 1.9),
+            ("disabled", "T8030", 8, False, "live.h264", True, 5.9),
+            ("unknown-station", "T8001", 8, None, "live.h264", True, 5.9),
+            ("no-station", None, 8, None, "live.h264", True, 5.9),
+            ("wrong-camera-type", "T8030", 9, None, "live.h264", True, 5.9),
+            ("audio-transport", "T8030", 8, None, "live.ts", True, 5.9),
+            ("ordinary-hls", "T8030", 8, None, "live.h264", False, 5.9),
+            ("recording-pending", "T8030", 8, None, "live.h264", True, 5.9),
         )
-        for scenario, station, station_type, camera_type, option, path, low_latency, target in scenarios:
+        for scenario, station, camera_type, option, path, low_latency, target in scenarios:
             with self.subTest(scenario=scenario):
                 global_settings, own_settings = self._settings(), self._settings()
                 own_settings.ll_hls = low_latency
                 self.camera.hass = SimpleNamespace(data={"stream": {"settings": global_settings}})
                 self.camera.camera = {"model": "T8113-Z", "deviceType": camera_type, "stationSerial": "base"}
-                self.camera.coordinator.stations = {"base": {"model": station, "deviceType": station_type}}
+                self.camera.coordinator.stations = {"base": {"model": station}} if station else {}
                 self.camera.coordinator.recording_holds = {object()} if scenario == "recording-pending" else set()
                 self.camera._fast_native_hls = option
                 self.camera._hls_idle_stream = None

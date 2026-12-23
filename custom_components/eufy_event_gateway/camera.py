@@ -511,7 +511,7 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
                 and (self.camera.get("model"), self.camera.get("deviceType")) == ("T8113-Z", 8)
                 and urlsplit(stream.source).path.endswith("/live.h264")):
             station = self.coordinator.stations.get(self.camera.get("stationSerial"), {})
-            compatible_2c = (station.get("model"), station.get("deviceType")) in (("T8010", 0), ("T8030", 18))
+            compatible_2c = station.get("model") in ("T8010", "T8030")
         fast_hls = (c31_hls or fast_native and self._native_video or compatible_2c) and stream is not cached
         add_provider = stream.add_provider
 
