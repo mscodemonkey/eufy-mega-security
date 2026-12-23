@@ -236,6 +236,39 @@ class HlsIdleTest(unittest.IsolatedAsyncioTestCase):
                 self.stream.add_provider("recorder" if scenario == "recorder" else "hls", 120 if scenario == "explicit-timeout" else None)
                 self.assertEqual(own_settings.min_segment_duration, before)
 
+    async def test_compatible_2c_low_latency_startup_is_limited_to_reviewed_routes(self):
+        """Only new, video-only 2C views on the two verified stations use shorter segments."""
+        scenarios = (
+            ("homebase-2", "T8010", 8, None, "live.h264", True, 1.9),
+            ("homebase-3", "T8030", 8, None, "live.h264", True, 1.9),
+            ("disabled", "T8030", 8, False, "live.h264", True, 5.9),
+            ("unknown-station", "T8001", 8, None, "live.h264", True, 5.9),
+            ("no-station", None, 8, None, "live.h264", True, 5.9),
+            ("wrong-camera-type", "T8030", 9, None, "live.h264", True, 5.9),
+            ("audio-transport", "T8030", 8, None, "live.ts", True, 5.9),
+            ("ordinary-hls", "T8030", 8, None, "live.h264", False, 5.9),
+            ("recording-pending", "T8030", 8, None, "live.h264", True, 5.9),
+        )
+        for scenario, station, camera_type, option, path, low_latency, target in scenarios:
+            with self.subTest(scenario=scenario):
+                global_settings, own_settings = self._settings(), self._settings()
+                own_settings.ll_hls = low_latency
+                self.camera.hass = SimpleNamespace(data={"stream": {"settings": global_settings}})
+                self.camera.camera = {"model": "T8113-Z", "deviceType": camera_type, "stationSerial": "base"}
+                self.camera.coordinator.stations = {"base": {"model": station}} if station else {}
+                self.camera.coordinator.recording_holds = {object()} if scenario == "recording-pending" else set()
+                self.camera._fast_native_hls = option
+                self.camera._hls_idle_stream = None
+                self.camera.stream = None
+                self.stream.source = f"http://gateway/api/cameras/demo/{path}?access_token=fixture"
+                self.stream.add_provider = self.original
+                self.stream.outputs.return_value = {}
+                self.original.return_value.stream_settings = own_settings
+                await self.camera.async_create_stream()
+                self.stream.add_provider("hls")
+                self.assertEqual(own_settings.min_segment_duration, target)
+                self.assertEqual(global_settings.min_segment_duration, 5.9)
+
     async def test_fast_native_hls_preserves_existing_owners_and_unknown_contracts(self):
         """Keep compatible video, cached workers, recordings, preload and shared settings unchanged."""
         for scenario in ("disabled", "compatible", "cached", "recording-active", "preload", "recorder", "explicit-timeout", "global-shared", "unknown-class", "missing-hls-mode", "invalid-minimum", "missing-global"):

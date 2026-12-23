@@ -444,8 +444,8 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
         Recorders, explicit timeouts and preload keep HA's own behaviour. The
         entry reload replaces this camera on opt-out.
 
-        Faster native startup is a separate opt-in. It adjusts only the public
-        settings on the first ordinary HLS output of a new stream, after proving
+        Faster startup applies to qualified camera profiles. It adjusts only the
+        public settings on the first ordinary HLS output, after proving
         that HA's global settings are a different object. Active outputs,
         recordings, preload and unknown HA settings contracts retain defaults.
         """
@@ -506,7 +506,13 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
             fast_native = (station.get("model") == "T9000"
                            and (self.camera.get("model"), self.camera.get("deviceType"))
                            in (("T8172", 89), ("T8162", 26)))
-        fast_hls = (c31_hls or fast_native and self._native_video) and stream is not cached
+        compatible_2c = False
+        if (not self._native_video and self._fast_native_hls is not False
+                and (self.camera.get("model"), self.camera.get("deviceType")) == ("T8113-Z", 8)
+                and urlsplit(stream.source).path.endswith("/live.h264")):
+            station = self.coordinator.stations.get(self.camera.get("stationSerial"), {})
+            compatible_2c = station.get("model") in ("T8010", "T8030")
+        fast_hls = (c31_hls or fast_native and self._native_video or compatible_2c) and stream is not cached
         add_provider = stream.add_provider
 
         def add_output(fmt: str, timeout: int | None = None) -> StreamOutput:
@@ -517,6 +523,7 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
                 stream.source = _with_view(stream.source, None)
             tune_first_output = (fast_hls and fmt == "hls" and timeout is None
                                  and not stream.outputs()
+                                 and (not compatible_2c or not self.coordinator.recording_holds)
                                  and not stream.dynamic_stream_settings.preload_stream)
             provider = add_provider(
                 fmt,
