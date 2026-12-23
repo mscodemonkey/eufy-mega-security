@@ -937,6 +937,26 @@ test("recognizes the first slice of an HEVC clean random-access picture", () => 
   assert.equal(normalizer.decoderReady, true);
 });
 
+test("requires a new random-access picture when codec setup arrives after the first one", () => {
+  for (const [setup, first, continuation] of [
+    ["00000001674200000168ce", "0000016588", "0000016540"],
+    ["00000001400100000142010000014401", "0000012a0180", "0000012a0140"],
+  ] as const) {
+    const parameters = Buffer.from(setup, "hex");
+    const opening = Buffer.from(first, "hex");
+    const laterSlice = Buffer.from(continuation, "hex");
+    for (const chunks of [[opening, parameters], [Buffer.concat([opening, parameters])]]) {
+      const normalizer = new PpcsVideoStreamNormalizer();
+      for (const chunk of chunks) normalizer.push(chunk);
+      assert.equal(normalizer.decoderReady, false);
+      normalizer.push(laterSlice);
+      assert.equal(normalizer.decoderReady, false);
+      normalizer.push(opening);
+      assert.equal(normalizer.decoderReady, true);
+    }
+  }
+});
+
 test("converts a length-prefixed NAL split across PPCS video frames", () => {
   const normalizer = new PpcsVideoStreamNormalizer();
   const first = Buffer.from([0, 0, 0, 0xfc, 0x21, 0xe6, 0x03, 0x04]);

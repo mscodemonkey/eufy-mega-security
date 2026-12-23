@@ -1298,8 +1298,8 @@ export class PpcsVideoStreamNormalizer {
   // Only the first byte after each Annex-B start code is retained. That is
   // enough to derive the codec-specific NAL type without logging image data.
   readonly #nalHeaderBytes: number[] = [];
-  #hasH264PictureStart = false;
-  #hasH265PictureStart = false;
+  #h264DecoderReady = false;
+  #h265DecoderReady = false;
 
   // Access-unit metadata is a fallback only. Parameter-set NAL units observed
   // in emitted bytes take precedence because they prove the actual codec.
@@ -1335,11 +1335,10 @@ export class PpcsVideoStreamNormalizer {
     )))];
   }
 
-  /** Require codec setup and the first slice of a random-access picture. */
+  /** Require codec setup before the first slice of a random-access picture. */
   get decoderReady(): boolean {
     const codec = this.codec;
-    const hasPictureStart = codec === "h264" ? this.#hasH264PictureStart : codec === "h265" && this.#hasH265PictureStart;
-    return hasPictureStart && hasDecoderReadyKeyframe(codec, this.nalTypes);
+    return codec === "h264" ? this.#h264DecoderReady : codec === "h265" && this.#h265DecoderReady;
   }
 
   /**
@@ -1437,7 +1436,8 @@ export class PpcsVideoStreamNormalizer {
    * output chunks. The diagnostic set remains capped at 16 distinct headers.
    */
   #recordNalTypes(output: Buffer): Buffer {
-    const data = this.#nalScanTail.length > 0
+    const overlapLength = this.#nalScanTail.length;
+    const data = overlapLength > 0
       ? Buffer.concat([this.#nalScanTail, output])
       : output;
 
@@ -1465,12 +1465,18 @@ export class PpcsVideoStreamNormalizer {
       if (!this.#nalHeaderBytes.includes(headerByte) && this.#nalHeaderBytes.length < 16) {
         this.#nalHeaderBytes.push(headerByte);
       }
-      if ((headerByte & 0x1f) === 5 && ((data[payloadOffset + 1] ?? 0) & 0x80) !== 0) {
-        this.#hasH264PictureStart = true;
+      // A previous slice can reappear in the overlap after parameters were
+      // seen. Qualify it only when its first slice-header byte is new.
+      const h264Slice = payloadOffset + 1;
+      if (!this.#h264DecoderReady && (headerByte & 0x1f) === 5
+          && h264Slice >= overlapLength && ((data[h264Slice] ?? 0) & 0x80) !== 0) {
+        this.#h264DecoderReady = hasDecoderReadyKeyframe("h264", this.#nalHeaderBytes.map(byte => byte & 0x1f));
       }
       const h265Type = (headerByte >> 1) & 0x3f;
-      if (h265Type >= 19 && h265Type <= 21 && ((data[payloadOffset + 2] ?? 0) & 0x80) !== 0) {
-        this.#hasH265PictureStart = true;
+      const h265Slice = payloadOffset + 2;
+      if (!this.#h265DecoderReady && h265Type >= 19 && h265Type <= 21
+          && h265Slice >= overlapLength && ((data[h265Slice] ?? 0) & 0x80) !== 0) {
+        this.#h265DecoderReady = hasDecoderReadyKeyframe("h265", this.#nalHeaderBytes.map(byte => (byte >> 1) & 0x3f));
       }
       offset = payloadOffset + 1;
     }
