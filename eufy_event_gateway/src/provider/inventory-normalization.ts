@@ -335,6 +335,8 @@ function partialT8224BatteryReads(existing: MegaInventoryDevice, fresh: MegaInve
  * retires sessions and route-local overlays before publishing a changed binding.
  * A primary-only confirmation may retain an existing charging-days value for
  * the same binding because that optional metadata was deliberately not queried.
+ * The last Wi-Fi signal is also kept for the same binding, because a refresh may
+ * report only the legacy signal.
  */
 export function mergeInventoryMetadata(existing: MegaInventoryDevice, fresh: MegaInventoryDevice, preserveChargingDays = false): MegaInventoryDevice {
   if (existing.serial !== fresh.serial) throw new Error("Inventory metadata ownership changed");
@@ -346,8 +348,13 @@ export function mergeInventoryMetadata(existing: MegaInventoryDevice, fresh: Meg
     firmwareSubVersion: fresh.firmwareSubVersion ?? null,
     firmwareUpdateAvailable: fresh.firmwareUpdateAvailable ?? null,
   };
-  return preserveChargingDays && !inventoryBindingChanged(existing, merged) && existing.reads.lastChargingDays !== undefined
-    ? { ...merged, reads: { ...merged.reads, lastChargingDays: existing.reads.lastChargingDays } } : merged;
+  if (inventoryBindingChanged(existing, merged)) return merged;
+  const { lastChargingDays, wifiRssi } = existing.reads;
+  return { ...merged, reads: {
+    ...(wifiRssi !== undefined ? { wifiRssi } : {}),
+    ...merged.reads,
+    ...(preserveChargingDays && lastChargingDays !== undefined ? { lastChargingDays } : {}),
+  } };
 }
 
 /** Identify changes that invalidate an already owned camera session or local parameter overlay. */

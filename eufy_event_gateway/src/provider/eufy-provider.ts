@@ -6905,6 +6905,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     this.#liveDeviceReads.set(serial, remaining);
   }
 
+  /** Merge a direct camera read, keeping values an inventory refresh published while it was open. */
   #mergeCameraInfo(
     device: MegaInventoryDevice,
     params: readonly { readonly param_type: number; readonly param_value: string | number | boolean }[],
@@ -6913,10 +6914,12 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       (!device.parentSerial || device.parentSerial === device.serial) && device.channel === 0);
     const paramTypes = [...new Set(params.map(({ param_type }) => param_type))]
       .sort((left, right) => left - right);
+    const known = this.#devices.get(device.serial);
+    const current = known && !inventoryBindingChanged(device, known) ? known : device;
     const merged = {
-      ...device,
-      paramTypes: [...new Set([...device.paramTypes, ...paramTypes])].sort((left, right) => left - right),
-      reads: { ...device.reads, ...reads },
+      ...current,
+      paramTypes: [...new Set([...current.paramTypes, ...paramTypes])].sort((left, right) => left - right),
+      reads: { ...current.reads, ...reads },
     };
     this.#liveDeviceReads.set(device.serial, reads);
     this.#liveDeviceParamTypes.set(device.serial, paramTypes);
