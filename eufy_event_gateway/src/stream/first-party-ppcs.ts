@@ -3637,7 +3637,7 @@ export class FirstPartyPpcsSession {
     this.#receiveTimeline.close();
     this.#pendingByType.clear();
     this.#updatePendingBytes();
-    if (this.#options.purpose !== "control" && this.#options.purpose !== "passive" && this.#options.homeBaseAttached) {
+    if (this.#options.homeBaseAttached && this.stats.mediaStartAttempts > 0) {
       if (this.#originalHomeBase) this.#stopOriginalHomeBaseMedia();
       else this.#stopAttachedMedia();
     }
