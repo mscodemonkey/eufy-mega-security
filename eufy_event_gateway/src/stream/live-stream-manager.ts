@@ -325,6 +325,7 @@ interface Session {
   sourceQuietTimer: NodeJS.Timeout | null;
   owned: boolean;
   leases: number;
+  sourceRetirementWaiters: Set<() => void>;
   privateTrial: boolean;
   suppressSnapshots: boolean;
   generation: number;
@@ -1103,22 +1104,22 @@ export class LiveStreamManager extends EventEmitter {
       abort = () => reject(new Error("Manual light source released"));
       signal.addEventListener("abort", abort, { once: true });
     });
-    let cleanup = (): void => {};
+    let sourceRetired: (() => void) | undefined;
     try {
       await Promise.race([this.#ensureStarted(serial, session), cancelled]);
       await Promise.race([snapshot.promise, cancelled]);
       const source = session.source;
       if (!source || source.destroyed || source.readableEnded || signal.aborted) throw new Error("Manual light source unavailable");
       const ended = new Promise<void>(resolve => {
-        const finish = (): void => resolve();
-        source.once("end", finish); source.once("close", finish);
-        cleanup = () => { source.off("end", finish); source.off("close", finish); };
+        sourceRetired = resolve;
+        session.sourceRetirementWaiters.add(resolve);
       });
       ready();
       try { await Promise.race([ended, cancelled]); }
       catch (error) { if (!signal.aborted) throw error; }
     } finally {
-      cleanup(); snapshot.cancel(); signal.removeEventListener("abort", abort);
+      if (sourceRetired) session.sourceRetirementWaiters.delete(sourceRetired);
+      snapshot.cancel(); signal.removeEventListener("abort", abort);
       session.leases--; this.#scheduleStopIfUnused(serial, session);
     }
   }
@@ -2023,6 +2024,8 @@ export class LiveStreamManager extends EventEmitter {
   }
 
   #cleanupSource(session: Session): void {
+    for (const resolve of session.sourceRetirementWaiters) resolve();
+    session.sourceRetirementWaiters.clear();
     delete session.plannedHls;
     session.suppressSnapshots = false;
     if (session.sourceQuietTimer) clearTimeout(session.sourceQuietTimer);
@@ -2243,6 +2246,7 @@ export class LiveStreamManager extends EventEmitter {
         sourceQuietTimer: null,
         owned: false,
         leases: 0,
+        sourceRetirementWaiters: new Set(),
         privateTrial: false,
         suppressSnapshots: false,
         generation: 0,
