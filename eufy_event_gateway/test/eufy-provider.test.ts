@@ -758,6 +758,20 @@ test("accepts only plausible finite RSSI measurements", () => {
   assert.equal(read("-58"), -58);
 });
 
+test("prefers camera Wi-Fi signal and keeps accessories on their Sub-1G signal", () => {
+  const read = (wifi: unknown, sub1g: unknown, type: number) => safeInventoryReads([
+    { param_type: 1141, param_value: sub1g }, { param_type: 1142, param_value: wifi },
+  ], type).rssi;
+  for (const type of [7, 15, 10008]) {
+    assert.equal(read("-67", "0", type), -67);
+    assert.equal(read("-67", "-58", type), -67);
+    assert.equal(read("0", "-58", type), -58);
+    assert.equal(read("0", "0", type), undefined);
+  }
+  assert.equal(read("-67", "-58", 2), -58);
+  assert.equal(read("-67", "0", 10), undefined);
+});
+
 test("reports camera configuration without treating a missing or invalid setting as false", () => {
   const params = [
     { param_type: 1207, param_value: "0" },

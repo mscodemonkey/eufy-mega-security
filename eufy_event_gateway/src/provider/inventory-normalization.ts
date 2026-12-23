@@ -433,7 +433,13 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
   const temperature = finiteNumber(params.get(1138));
   const batteryStatus = finiteNumber(params.get(2111));
   const contact = finiteNumber(params.get(1550));
-  const rssi = finiteNumber(params.get(1141));
+  const signal = (type: number): number | undefined => {
+    const parsed = finiteNumber(params.get(type));
+    return parsed !== null && parsed >= -150 && parsed <= -1 ? parsed : undefined;
+  };
+  // Cameras report Wi-Fi signal in 1142. Accessories report their Sub-1G radio in 1141.
+  const accessory = deviceType !== null && [2, 10, 20, 21, 22, 123, 126, 127].includes(deviceType);
+  const rssi = accessory ? signal(1141) : signal(1142) ?? signal(1141);
   const contactLastSeen = validUnixSeconds(params.get(1551));
 
   // Conflicting T8910 timestamps must not advance the clock or publish motion.
@@ -656,7 +662,7 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
     ...(batteryHealth !== undefined ? { batteryHealth } : {}),
     ...(temperature !== null && temperature >= -50 && temperature <= 100 ? { batteryTemperature: temperature } : {}),
     ...(contact === 0 || contact === 1 ? { contactOpen: contact === 1 } : {}),
-    ...(rssi !== null && rssi >= -150 && rssi <= -1 ? { rssi } : {}),
+    ...(rssi !== undefined ? { rssi } : {}),
     ...(lastSeen !== undefined
       ? { lastSeen: new Date(lastSeen * 1_000).toISOString() }
       : {}),
