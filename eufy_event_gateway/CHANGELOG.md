@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.318
+
+- Keep live-view startup active if the first picture arrives before the video settings it needs. (#1039)
+
 ## 0.1.317
 
 - Preserve the first camera video header across chunks and recognize valid HEVC opening pictures. (#1039)
