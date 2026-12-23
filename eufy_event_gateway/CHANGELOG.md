@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.320
+
+- Shorten Home Assistant low-latency HLS startup for compatible, video-only eufyCam 2C streams on HomeBase 2 and 3. (#935)
+- Keep hyphenated camera model names such as T8113-Z in Home Assistant playback diagnostics. (#935)
+
 ## 0.1.319
 
 - Keep camera stall recovery on schedule when the host clock is corrected. (#888)
