@@ -437,6 +437,7 @@ export function safeInventoryReads(value: unknown, deviceType: number | null = n
     const parsed = finiteNumber(params.get(type));
     return parsed !== null && parsed >= -150 && parsed <= -1 ? parsed : undefined;
   };
+
   // Cameras report Wi-Fi signal in 1142. Accessories report their Sub-1G radio in 1141.
   const accessory = deviceType !== null && [2, 10, 20, 21, 22, 123, 126, 127].includes(deviceType);
   const rssi = accessory ? signal(1141) : signal(1142) ?? signal(1141);

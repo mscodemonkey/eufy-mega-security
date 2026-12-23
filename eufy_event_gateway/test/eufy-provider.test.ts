@@ -772,6 +772,22 @@ test("prefers camera Wi-Fi signal and keeps accessories on their Sub-1G signal",
   assert.equal(read("-67", "0", 10), undefined);
 });
 
+test("falls back to 1141 when a camera has no usable 1142 value", () => {
+  const sub1g = { param_type: 1141, param_value: "-58" };
+  for (const type of [7, 15, 10008]) {
+    assert.equal(safeInventoryReads([sub1g], type).rssi, -58, "missing");
+    for (const value of ["", "unknown", "-67 dBm", null, undefined, {}, Number.NaN]) {
+      assert.equal(safeInventoryReads([sub1g, { param_type: 1142, param_value: value }], type).rssi, -58, `malformed: ${String(value)}`);
+    }
+    for (const value of ["-151", "0", "1", "67", "-0.5"]) {
+      assert.equal(safeInventoryReads([sub1g, { param_type: 1142, param_value: value }], type).rssi, -58, `out of range: ${value}`);
+    }
+    for (const value of ["-150", "-1"]) {
+      assert.equal(safeInventoryReads([sub1g, { param_type: 1142, param_value: value }], type).rssi, Number(value), `range edge: ${value}`);
+    }
+  }
+});
+
 test("reports camera configuration without treating a missing or invalid setting as false", () => {
   const params = [
     { param_type: 1207, param_value: "0" },
