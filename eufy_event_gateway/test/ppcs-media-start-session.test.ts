@@ -1142,8 +1142,11 @@ for (const model of ["T8210", "T8214"]) {
       f.frame(1706, Buffer.alloc(132), 3, true); await flush(); assert.equal(finished, false);
       f.frame(1706, Buffer.alloc(4), 4, true); await flush(); assert.equal(finished, false);
       f.frame(1706, Buffer.alloc(132), 4, true); await flush();
-      context.mock.timers.tick(15_000); await playing;
+      context.mock.timers.tick(8_000);
+      f.video(4);
+      context.mock.timers.tick(7_000); await playing;
       assert.equal(commands(1706).length, 1);
+      assert.equal(f.session.stats.mediaStopAttempts, 0);
       f.session.close(); assert.equal(f.session.stats.mediaStopAttempts, 1);
     } finally { f.session.close(); }
   });
