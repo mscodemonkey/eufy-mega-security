@@ -1887,7 +1887,7 @@ test("H.264 snapshot delivery keeps its existing path when backpressure is follo
   } finally { response.destroy(); await manager.close(); }
 });
 
-for (const mode of ["release", "source-end", "shared-viewer"] as const) {
+for (const mode of ["release", "source-end", "shared-viewer", "provider-stop", "replacement", "gateway-close"] as const) {
   test(`manual-light lease respects manager ownership: ${mode}`, async () => {
     const state = new GatewayState(); state.registerCamera(camera);
     const source = new PassThrough();
@@ -1909,7 +1909,15 @@ for (const mode of ["release", "source-end", "shared-viewer"] as const) {
       await readiness;
       if (mode === "shared-viewer") await manager.addClient(camera.serial, viewer);
       await new Promise(resolve => setTimeout(resolve, 15)); assert.equal(stops, 0);
-      if (mode === "source-end") { source.end(); } else controller.abort();
+      let released = false;
+      void held.then(() => { released = true; });
+      if (mode === "source-end") source.end();
+      else if (mode === "provider-stop") manager.markStopped(camera.serial);
+      else if (mode === "replacement") manager.attachSource(camera.serial, new PassThrough());
+      else if (mode === "gateway-close") await manager.close();
+      else controller.abort();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(released, true, "the lease must end with the manager's source even if the readable stays open");
       await held;
       await new Promise(resolve => setTimeout(resolve, 15));
       if (mode === "shared-viewer") {
