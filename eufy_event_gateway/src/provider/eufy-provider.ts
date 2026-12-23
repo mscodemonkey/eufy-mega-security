@@ -2205,7 +2205,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return {
       serial: device.serial, name: device.name, model: device.model, deviceType: device.deviceType, stationSerial: device.parentSerial,
       catalogueStatus: profile ? "ready_to_test" : "recognised", firmware: device.firmware, hardwareVersion: device.hardwareVersion ?? null, firmwareSubVersion: device.firmwareSubVersion ?? null,
-      firmwareUpdateAvailable: device.firmwareUpdateAvailable ?? null, rssi: device.reads.rssi ?? null, audioSettings: null,
+      firmwareUpdateAvailable: device.firmwareUpdateAvailable ?? null, rssi: cameraSignal(device.reads), audioSettings: null,
       reportedSettings: profile ? {
         streamingQualityTier: values.quality, imageFlipped: null, statusLedEnabled: null, soundDetectionEnabled: null,
         ...(station?.model === "T8N00" && station.deviceType === 300 ? { cameraEnabled: device.reads.nvrCameraEnabled ?? null } : {}),
@@ -7199,7 +7199,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       hardwareVersion: device.hardwareVersion ?? null,
       firmwareSubVersion: device.firmwareSubVersion ?? null,
       firmwareUpdateAvailable: device.firmwareUpdateAvailable ?? null,
-      rssi: device.reads.rssi ?? null,
+      rssi: cameraSignal(device.reads),
       audioSettings: {
         microphoneEnabled: device.reads.microphoneEnabled ?? null,
         speakerEnabled: device.reads.speakerEnabled ?? null,
@@ -9006,6 +9006,11 @@ export function resolveHomeBaseContactObservation(
     paramTypes: [...new Set([...device.paramTypes, 1550])],
     reads: { ...device.reads, contactOpen: observation.open },
   };
+}
+
+/** Prefer Wi-Fi for cameras, whichever source reported it. Fall back to 1141 for those that send nothing else. */
+function cameraSignal(reads: MegaInventoryReads): number | null {
+  return reads.wifiRssi ?? reads.rssi ?? null;
 }
 
 function securitySensorState(device: MegaInventoryDevice): SecuritySensorState | null {
