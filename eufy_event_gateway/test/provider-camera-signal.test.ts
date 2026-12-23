@@ -20,7 +20,7 @@ type Signals = Readonly<Record<number, string>>;
 
 /** One refresh from either source, and the signal the camera should publish after it. */
 interface Refresh {
-  readonly from: "inventory" | "homeBase" | "camera";
+  readonly from: "inventory" | "homeBase" | "camera" | "guardModeWrite";
   readonly signals: Signals;
   readonly expected: number | null;
 
@@ -41,7 +41,7 @@ const wifi = (value: number): Signals => ({ 1142: `${value}` });
 const legacy = (value: number): Signals => ({ 1141: `${value}` });
 
 /** The first inventory refresh of each case is the one made at startup. */
-const cases: readonly { readonly name: string; readonly standalone?: true; readonly refreshes: readonly Refresh[] }[] = [
+const cases: readonly { readonly name: string; readonly standalone?: true; readonly model?: string; readonly refreshes: readonly Refresh[] }[] = [
   { name: "inventory Wi-Fi stays ahead of a legacy HomeBase refresh", refreshes: [
     { from: "inventory", signals: wifi(-67), expected: -67 },
     { from: "homeBase", signals: legacy(-58), expected: -67 },
@@ -111,9 +111,22 @@ const cases: readonly { readonly name: string; readonly standalone?: true; reado
     { from: "camera", signals: legacy(-59), inventoryDuringRead: wifi(-67), expected: -67 },
     { from: "inventory", signals: legacy(-58), expected: -67 },
   ] },
-  { name: "a standalone camera that moves to a HomeBase during its read drops that Wi-Fi value", standalone: true, refreshes: [
+  { name: "a camera that moves during its standalone read discards that read", standalone: true, refreshes: [
     { from: "inventory", signals: legacy(-58), expected: -58 },
-    { from: "camera", signals: wifi(-67), inventoryDuringRead: legacy(-59), binding: { parent_sn: "station", device_channel: 2 }, expected: -67 },
+    { from: "camera", signals: wifi(-67), inventoryDuringRead: legacy(-59), binding: { parent_sn: "station", device_channel: 2 }, expected: -59 },
+    { from: "inventory", signals: legacy(-59), expected: -59 },
+  ] },
+  { name: "a camera that moves during its standalone read is on its new HomeBase and channel at once", standalone: true, refreshes: [
+    { from: "inventory", signals: legacy(-58), expected: -58 },
+    { from: "camera", signals: wifi(-67), inventoryDuringRead: legacy(-59), binding: { parent_sn: "station", device_channel: 2 }, expected: -59 },
+
+    // The synthetic HomeBase reports this camera on channel 2 only.
+    { from: "homeBase", signals: legacy(-60), expected: -60 },
+  ] },
+  { name: "a guard mode write is not confirmed by a camera that moved meanwhile", standalone: true, model: "T8170", refreshes: [
+    { from: "inventory", signals: { ...legacy(-58), 1224: "0" }, expected: -58 },
+    { from: "guardModeWrite", signals: { ...wifi(-67), 1224: "1" }, inventoryDuringRead: { ...legacy(-59), 1224: "1" },
+      binding: { parent_sn: "station", device_channel: 2 }, expected: -59 },
     { from: "inventory", signals: legacy(-59), expected: -59 },
   ] },
   ...([["channel", { device_channel: 3 }], ["HomeBase", { parent_sn: "other-station" }]] as const).map(([what, binding]) => ({
@@ -133,7 +146,7 @@ const inventoryParams = (signals: Signals) => Object.entries(signals).map(([type
 const childParams = (channel: number, signals: Signals) => Object.entries(signals)
   .map(([type, value]): HomeBaseChildParam => ({ channel, type: Number(type), value }));
 
-for (const { name, standalone, refreshes } of cases) {
+for (const { name, standalone, model = "T8142-Z", refreshes } of cases) {
   test(`camera signal: ${name}`, async context => {
     const directory = await mkdtemp(join(tmpdir(), "camera-signal-"));
     let refreshInventory: (() => void) | undefined;
@@ -153,8 +166,8 @@ for (const { name, standalone, refreshes } of cases) {
       const station = { device_model: "T8030", device_type: 18, category: "eufy_security",
         p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic", member: { admin_user_id: "owner" } };
       const camera =
-        { device_sn: "camera", device_model: "T8142-Z", device_type: 15, category: "eufy_security", parent_sn: "station", device_channel: 2,
-          member: { admin_user_id: "owner" }, ...(omit === "model" ? { device_model: undefined } : {}),
+        { device_sn: "camera", device_model: model, device_type: 15, category: "eufy_security", parent_sn: "station", device_channel: 2,
+          member: { admin_user_id: "owner", nick_name: "synthetic" }, ...(omit === "model" ? { device_model: undefined } : {}),
           ...(standalone ? { parent_sn: "camera", device_channel: 0, p2p_did: "TEST-87654321-TEST", p2p_conn: "synthetic" } : {}),
           ...binding,
           params: inventoryParams(inventory) };
@@ -180,6 +193,7 @@ for (const { name, standalone, refreshes } of cases) {
     }));
     let readCamera = async (): Promise<ReturnType<typeof inventoryParams>> => [];
     context.mock.method(FirstPartyPpcsSession.prototype, "start", async () => {});
+    context.mock.method(FirstPartyPpcsSession.prototype, "writeStandaloneGuardMode", async () => {});
     context.mock.method(FirstPartyPpcsSession.prototype, "readCameraInfo", () => readCamera());
     const state = new GatewayState();
     const events = new Proxy({ camera: (identity: Parameters<ProviderEvents["camera"]>[0]) => state.registerCamera(identity),
@@ -201,12 +215,13 @@ for (const { name, standalone, refreshes } of cases) {
         if (refresh.from === "homeBase") {
           homeBase = refresh.signals;
           await provider.refreshStation("station");
-        } else if (refresh.from === "camera") {
+        } else if (refresh.from === "camera" || refresh.from === "guardModeWrite") {
           readCamera = async () => {
             if (refresh.inventoryDuringRead) await nextInventory(refresh.inventoryDuringRead);
             return inventoryParams(refresh.signals);
           };
-          await provider.refreshCameraCapabilities("camera");
+          if (refresh.from === "camera") await provider.refreshCameraCapabilities("camera");
+          else await assert.rejects(provider.setCameraGuardMode("camera", 1), /not confirmed by local readback/);
         } else {
           omit = refresh.omit;
           if (index === 0 || refresh.restart) {
@@ -215,6 +230,7 @@ for (const { name, standalone, refreshes } of cases) {
           } else await nextInventory(refresh.signals);
         }
         assert.equal(state.getCamera("camera").rssi, refresh.expected, `after refresh ${index + 1} from ${refresh.from}`);
+        assert.equal(state.getCamera("camera").stationSerial, binding.parent_sn ?? (standalone ? "camera" : "station"), `HomeBase after refresh ${index + 1}`);
         assert.equal(state.getCamera(neighbour.serial).rssi, neighbour.expected, "neighbouring camera");
         const accessorySignal = state.listSensors().find(({ serial }) => serial === accessory.serial)?.rssi;
         assert.ok(accessorySignal === -50 || accessorySignal === -51, `accessory keeps 1141, not ${accessorySignal}`);

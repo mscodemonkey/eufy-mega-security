@@ -5823,7 +5823,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         for (let attempt = 0; attempt < 6; attempt += 1) {
           await delay(1_000);
           const params = await session.readCameraInfo();
-          const refreshed = this.#mergeCameraInfo(this.#devices.get(serial) ?? device, params);
+          const refreshed = this.#mergeCameraInfo(device, params);
+
+          // Inventory values from a new binding must not confirm a write made through the old one.
+          if (inventoryBindingChanged(device, refreshed)) break;
           if (refreshed.reads.guardMode === mode) return this.#cameraIdentity(refreshed);
         }
       } finally {
@@ -6905,17 +6908,20 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     this.#liveDeviceReads.set(serial, remaining);
   }
 
-  /** Merge a direct camera read, keeping values an inventory refresh published while it was open. */
+  /**
+   * Merge a direct camera read, keeping values an inventory refresh published while it was open.
+   * A read that outlived its camera's binding is discarded, and the current device is returned unchanged.
+   */
   #mergeCameraInfo(
     device: MegaInventoryDevice,
     params: readonly { readonly param_type: number; readonly param_value: string | number | boolean }[],
   ): MegaInventoryDevice {
+    const current = this.#devices.get(device.serial);
+    if (!current || inventoryBindingChanged(device, current)) return current ?? device;
     const reads = safeInventoryReads(params, device.deviceType, device.model,
       (!device.parentSerial || device.parentSerial === device.serial) && device.channel === 0);
     const paramTypes = [...new Set(params.map(({ param_type }) => param_type))]
       .sort((left, right) => left - right);
-    const known = this.#devices.get(device.serial);
-    const current = known && !inventoryBindingChanged(device, known) ? known : device;
     const merged = {
       ...current,
       paramTypes: [...new Set([...current.paramTypes, ...paramTypes])].sort((left, right) => left - right),
