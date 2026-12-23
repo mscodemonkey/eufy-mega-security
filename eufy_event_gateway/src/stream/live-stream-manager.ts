@@ -1037,7 +1037,7 @@ export class LiveStreamManager extends EventEmitter {
     await this.#addClient(serial, muxer.videoInput, "compatible", requestedAtMilliseconds, view);
   }
 
-  /** Capture one fresh JPEG through the shared source and return its metadata. */
+  /** Capture one fresh JPEG within the caller's deadline, including any prior source retirement. */
   async captureSnapshot(
     serial: string,
     timeoutMilliseconds = SNAPSHOT_CAPTURE_TIMEOUT_MILLISECONDS,
@@ -1045,11 +1045,16 @@ export class LiveStreamManager extends EventEmitter {
     if (this.#closed) throw new Error("Gateway closed before snapshot capture started");
     const session = this.#session(serial);
     this.#assertShareable(session);
+    let captureTimeout = timeoutMilliseconds;
+    if (session.stop) {
+      captureTimeout = await this.#waitForSnapshotStop(session.stop, timeoutMilliseconds);
+      this.#assertShareable(session);
+    }
     const previousRevision = this.state.getCamera(serial).snapshot?.revision ?? 0;
     this.#cancelStop(session);
     session.leases += 1;
     this.#updateState(serial, session);
-    const nextSnapshot = this.#waitForSnapshot(serial, previousRevision, timeoutMilliseconds,
+    const nextSnapshot = this.#waitForSnapshot(serial, previousRevision, captureTimeout,
       () => this.#ensureStarted(serial, session));
 
     try {
@@ -1595,6 +1600,28 @@ export class LiveStreamManager extends EventEmitter {
     const stopped = await session.stop;
     if (!stopped || this.#closed) { response.destroy(); return false; }
     return !response.destroyed && !response.writableEnded;
+  }
+
+  /** Budget for source retirement before observing frames from its replacement. */
+  async #waitForSnapshotStop(stop: Promise<boolean>, timeoutMilliseconds: number): Promise<number> {
+    const deadline = this.nowMilliseconds() + timeoutMilliseconds;
+    const timedOut = new Error("Timed out waiting for a fresh camera frame");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let closed!: () => void;
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(timedOut), timeoutMilliseconds);
+      closed = () => reject(new Error("Gateway closed while waiting for a fresh camera frame"));
+      this.once("closed", closed);
+    });
+    try {
+      if (!await Promise.race([stop, interrupted])) throw new Error("Previous camera stream has not stopped");
+      const remaining = deadline - this.nowMilliseconds();
+      if (remaining <= 0) throw timedOut;
+      return remaining;
+    } finally {
+      clearTimeout(timer);
+      this.off("closed", closed);
+    }
   }
 
   /** Share a pending provider start while keeping its settlement inside the owning session. */

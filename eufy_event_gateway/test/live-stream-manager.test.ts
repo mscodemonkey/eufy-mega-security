@@ -1301,6 +1301,75 @@ test("ignores an event image while an on-demand live snapshot is pending", async
   await manager.close();
 });
 
+for (const mode of ["completed", "stop timeout", "capture timeout", "failed"] as const) {
+  test(`fresh snapshot handles previous source retirement: ${mode}`, async context => {
+    const state = new GatewayState();
+    state.registerCamera(camera);
+    const retirement = Promise.withResolvers<void>();
+    const oldSource = new PassThrough();
+    let starts = 0;
+    let now = 0;
+    const publish = (revision: number): void => {
+      state.updateSnapshot(camera.serial, {
+        capturedAt: new Date().toISOString(), contentType: "image/jpeg", source: "live", revision,
+      });
+    };
+    const manager = new LiveStreamManager(state, {} as never, {
+      async startStream() {
+        starts++;
+        if (starts === 1) manager.attachSource(camera.serial, oldSource);
+        else if (mode === "completed") publish(2);
+      },
+      stopStream: () => retirement.promise,
+    }, 5, undefined, undefined, undefined, undefined, () => now);
+    const viewer = new PassThrough() as unknown as ServerResponse;
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      await manager.addClient(camera.serial, viewer);
+      viewer.emit("close");
+      now += 5;
+      context.mock.timers.tick(5);
+      assert.equal(state.getCamera(camera.serial).stream.state, "stopping");
+      const capture = manager.captureSnapshot(camera.serial, 30);
+      const checked = mode === "completed" ? capture : assert.rejects(capture, mode === "failed"
+        ? /Previous camera stream has not stopped/ : /Timed out waiting for a fresh camera frame/);
+      void checked.catch(() => undefined);
+      let settled = false;
+      void capture.finally(() => { settled = true; }).catch(() => undefined);
+      publish(1);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(settled, false);
+      assert.equal(starts, 1);
+      if (mode === "stop timeout") {
+        now += 30;
+        context.mock.timers.tick(30);
+        await checked;
+      }
+      if (mode === "capture timeout") {
+        now += 20;
+        context.mock.timers.tick(20);
+      }
+      if (mode === "failed") retirement.reject(new Error("Could not stop the old source"));
+      else retirement.resolve();
+      if (mode === "capture timeout") {
+        await new Promise(resolve => setImmediate(resolve));
+        now += 10;
+        context.mock.timers.tick(10);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(settled, true, "source retirement consumes part of the capture deadline");
+      }
+      if (mode === "completed") assert.equal((await capture).revision, 2);
+      else await checked;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(starts, mode === "completed" || mode === "capture timeout" ? 2 : 1);
+      assert.equal(manager.listenerCount("closed"), 0);
+    } finally {
+      retirement.resolve();
+      await manager.close();
+    }
+  });
+}
+
 test("releases its state listener after a capture timeout", async () => {
   const state = new GatewayState();
   state.registerCamera(camera);
