@@ -159,7 +159,9 @@ class CameraPlaybackDiagnosticTest(unittest.TestCase):
         client = SimpleNamespace(stream_url=AsyncMock(), capture_snapshot=AsyncMock())
         for model, number, expected_model, expected_number in [
             ("T8214", 94, "T8214", 94),
+            ("T8113-Z", 8, "T8113-Z", 8),
             ("private-name-canary", True, None, None),
+            ("T8113-Z entrance", 8, None, 8),
             ("T8", -1, None, None),
             (None, 65536, None, None),
             ("T" + "A" * 16, "94", None, None),
