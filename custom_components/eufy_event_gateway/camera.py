@@ -385,7 +385,7 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
             return {
                 **serialize_stream(self.stream),
                 "hls_activity": activity,
-                "model": model if isinstance(model, str) and re.fullmatch(r"T[0-9A-Z]{3,15}", model) else None,
+                "model": model if isinstance(model, str) and re.fullmatch(r"T[A-Z0-9-]{3,15}", model) else None,
                 "device_type": device_type if type(device_type) is int and 0 <= device_type <= 65535 else None,
                 "native_video": bool(self._native_video),
                 "short_hls_idle": bool(self._short_hls_idle),
