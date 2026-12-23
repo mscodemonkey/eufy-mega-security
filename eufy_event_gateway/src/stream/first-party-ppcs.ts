@@ -2230,12 +2230,13 @@ export class FirstPartyPpcsSession {
         // station-channel nudge while child-channel media continues flowing.
         this.#sendCommand(1139, voidPayload(255));
       }
+      const now = performance.now();
       if (this.#originalHomeBase) {
 
         // v4 never restarts this encoder in place. End a stalled source after the
         // reassert and recovery windows that newer attached routes receive.
         if (this.#lastDeliveredMediaFrameAt !== null
-          && Date.now() - this.#lastDeliveredMediaFrameAt >= ATTACHED_MEDIA_STALL_MILLISECONDS * 2) this.close("media_stall");
+          && now - this.#lastDeliveredMediaFrameAt >= ATTACHED_MEDIA_STALL_MILLISECONDS * 2) this.close("media_stall");
         return;
       }
       if (this.#options.homeBaseAttached && this.#level2Key) {
@@ -2247,7 +2248,7 @@ export class FirstPartyPpcsSession {
         const recovery = awaitingAcknowledgedStartup ? null : attachedMediaStallRecoveryAction(
           this.#lastDeliveredMediaFrameAt,
           this.#lastAttachedMediaReassertAt,
-          Date.now(),
+          now,
         );
         if (recovery === "close") {
           this.close("media_stall");
@@ -2258,7 +2259,7 @@ export class FirstPartyPpcsSession {
       else if (needsStandaloneMediaReassert(
         Boolean(this.#options.homeBaseAttached),
         this.#lastDeliveredMediaFrameAt,
-        Date.now(),
+        now,
       )) {
         this.#startOwnMedia();
       }
@@ -4168,7 +4169,7 @@ export class FirstPartyPpcsSession {
       this.#recordS340MediaStage("video_command");
       if (this.#writeVideo(payload, signCode)) {
         this.#mediaStart.mediaReceived();
-        this.#lastDeliveredMediaFrameAt = Date.now();
+        this.#lastDeliveredMediaFrameAt = performance.now();
         if ((!this.#options.homeBaseAttached || this.stats.videoDecoderReady) && this.#firstFrameTimer) {
           clearTimeout(this.#firstFrameTimer);
           this.#firstFrameTimer = null;
@@ -4838,7 +4839,7 @@ export class FirstPartyPpcsSession {
     this.#attachedMediaRestartTimer = setTimeout(() => {
       this.#attachedMediaRestartTimer = null;
       if (!this.#closed && !this.#mediaStart.pending) {
-        this.#lastAttachedMediaReassertAt = Date.now();
+        this.#lastAttachedMediaReassertAt = performance.now();
         this.#sendAttachedMediaControl(1003);
       }
     }, ATTACHED_MEDIA_RESTART_DELAY_MILLISECONDS);

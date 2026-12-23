@@ -299,6 +299,7 @@ test("closing an acknowledged T8171 startup stops once and retires its timers", 
 
 test("T8171 media-stall recovery remains active after the first real output", async context => {
   const f = await peer(context, true, "T8171", "media", "T8030");
+  context.mock.method(performance, "now", () => Date.now());
   try {
     await f.negotiate();
     f.ack(f.sent.at(-1)!.readUInt16BE(6));
@@ -312,6 +313,31 @@ test("T8171 media-stall recovery remains active after the first real output", as
     assert.equal(f.session.stats.mediaStartAttempts, 2);
     f.ack(f.sent.at(-1)!.readUInt16BE(6));
     f.video();
+    assert.equal(f.session.stats.closeReason, "open");
+  } finally { f.session.close(); }
+});
+
+test("T8171 media-stall recovery follows elapsed time across wall-clock changes", async context => {
+  const f = await peer(context, true, "T8171", "media", "T8030");
+  const timerNow = Date.now.bind(Date);
+  const timerOrigin = timerNow();
+  let wallClockOffset = 0;
+  context.mock.method(performance, "now", () => timerNow() - timerOrigin);
+  context.mock.method(Date, "now", () => timerNow() + wallClockOffset);
+  try {
+    await f.negotiate();
+    f.ack(f.sent.at(-1)!.readUInt16BE(6));
+    context.mock.timers.tick(5_000);
+    f.video();
+    assert.ok(f.session.stats.videoOutputFrames > 0);
+
+    wallClockOffset = 60_000;
+    context.mock.timers.tick(5_000);
+    assert.equal(f.session.stats.mediaStopAttempts, 0);
+
+    wallClockOffset = -60_000;
+    context.mock.timers.tick(5_000);
+    assert.equal(f.session.stats.mediaStopAttempts, 1);
     assert.equal(f.session.stats.closeReason, "open");
   } finally { f.session.close(); }
 });
@@ -1106,6 +1132,7 @@ test("retiring a T8420 during cipher resolution cannot dispatch the alternative"
 for (const model of ["T8210", "T8214"]) {
   test(`${model} saved replies use the child query and dispatch playback once`, async context => {
     const f = await peer(context, true, model, "control", "T8030", undefined, 4);
+    context.mock.method(performance, "now", () => Date.now());
     const flush = async () => { await new Promise(resolve => setImmediate(resolve)); };
     const seal = (plain: Buffer) => {
       const cipher = createCipheriv("aes-256-gcm", Buffer.alloc(32, 9), Buffer.alloc(12, 7));
