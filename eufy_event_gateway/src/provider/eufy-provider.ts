@@ -2205,7 +2205,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     return {
       serial: device.serial, name: device.name, model: device.model, deviceType: device.deviceType, stationSerial: device.parentSerial,
       catalogueStatus: profile ? "ready_to_test" : "recognised", firmware: device.firmware, hardwareVersion: device.hardwareVersion ?? null, firmwareSubVersion: device.firmwareSubVersion ?? null,
-      firmwareUpdateAvailable: device.firmwareUpdateAvailable ?? null, rssi: device.reads.rssi ?? null, audioSettings: null,
+      firmwareUpdateAvailable: device.firmwareUpdateAvailable ?? null, rssi: cameraSignal(device.reads), audioSettings: null,
       reportedSettings: profile ? {
         streamingQualityTier: values.quality, imageFlipped: null, statusLedEnabled: null, soundDetectionEnabled: null,
         ...(station?.model === "T8N00" && station.deviceType === 300 ? { cameraEnabled: device.reads.nvrCameraEnabled ?? null } : {}),
@@ -5823,7 +5823,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         for (let attempt = 0; attempt < 6; attempt += 1) {
           await delay(1_000);
           const params = await session.readCameraInfo();
-          const refreshed = this.#mergeCameraInfo(this.#devices.get(serial) ?? device, params);
+          const refreshed = this.#mergeCameraInfo(device, params);
+
+          // Inventory values from a new binding must not confirm a write made through the old one.
+          if (inventoryBindingChanged(device, refreshed)) break;
           if (refreshed.reads.guardMode === mode) return this.#cameraIdentity(refreshed);
         }
       } finally {
@@ -6905,18 +6908,24 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     this.#liveDeviceReads.set(serial, remaining);
   }
 
+  /**
+   * Merge a direct camera read, keeping values an inventory refresh published while it was open.
+   * A read that outlived its camera's binding is discarded, and the current device is returned unchanged.
+   */
   #mergeCameraInfo(
     device: MegaInventoryDevice,
     params: readonly { readonly param_type: number; readonly param_value: string | number | boolean }[],
   ): MegaInventoryDevice {
+    const current = this.#devices.get(device.serial);
+    if (!current || inventoryBindingChanged(device, current)) return current ?? device;
     const reads = safeInventoryReads(params, device.deviceType, device.model,
       (!device.parentSerial || device.parentSerial === device.serial) && device.channel === 0);
     const paramTypes = [...new Set(params.map(({ param_type }) => param_type))]
       .sort((left, right) => left - right);
     const merged = {
-      ...device,
-      paramTypes: [...new Set([...device.paramTypes, ...paramTypes])].sort((left, right) => left - right),
-      reads: { ...device.reads, ...reads },
+      ...current,
+      paramTypes: [...new Set([...current.paramTypes, ...paramTypes])].sort((left, right) => left - right),
+      reads: { ...current.reads, ...reads },
     };
     this.#liveDeviceReads.set(device.serial, reads);
     this.#liveDeviceParamTypes.set(device.serial, paramTypes);
@@ -7199,7 +7208,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       hardwareVersion: device.hardwareVersion ?? null,
       firmwareSubVersion: device.firmwareSubVersion ?? null,
       firmwareUpdateAvailable: device.firmwareUpdateAvailable ?? null,
-      rssi: device.reads.rssi ?? null,
+      rssi: cameraSignal(device.reads),
       audioSettings: {
         microphoneEnabled: device.reads.microphoneEnabled ?? null,
         speakerEnabled: device.reads.speakerEnabled ?? null,
@@ -9006,6 +9015,11 @@ export function resolveHomeBaseContactObservation(
     paramTypes: [...new Set([...device.paramTypes, 1550])],
     reads: { ...device.reads, contactOpen: observation.open },
   };
+}
+
+/** Prefer Wi-Fi for cameras, whichever source reported it. Fall back to 1141 for those that send nothing else. */
+function cameraSignal(reads: MegaInventoryReads): number | null {
+  return reads.wifiRssi ?? reads.rssi ?? null;
 }
 
 function securitySensorState(device: MegaInventoryDevice): SecuritySensorState | null {

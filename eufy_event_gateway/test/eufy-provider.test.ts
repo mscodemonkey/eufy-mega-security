@@ -758,6 +758,17 @@ test("accepts only plausible finite RSSI measurements", () => {
   assert.equal(read("-58"), -58);
 });
 
+test("reads Wi-Fi and Sub-1G signal as separate values", () => {
+  const read = (wifi: unknown) => safeInventoryReads([
+    { param_type: 1141, param_value: "-58" }, { param_type: 1142, param_value: wifi },
+  ]);
+  assert.deepEqual(safeInventoryReads([{ param_type: 1141, param_value: "-58" }]), { rssi: -58 });
+  for (const value of ["-150", "-67", "-1"]) assert.deepEqual(read(value), { rssi: -58, wifiRssi: Number(value) });
+  for (const value of ["", "unknown", "-67 dBm", null, undefined, {}, Number.NaN, "-151", "0", "1", "67", "-0.5"]) {
+    assert.deepEqual(read(value), { rssi: -58 }, `unusable 1142: ${String(value)}`);
+  }
+});
+
 test("reports camera configuration without treating a missing or invalid setting as false", () => {
   const params = [
     { param_type: 1207, param_value: "0" },
