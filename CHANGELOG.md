@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.321
+
+- Show Wi-Fi signal strength for cameras when the reported value is available. (#1125)
+- Report recording-list page coverage when an E340 event picture cannot be recovered. This adds diagnostics and does not fix the missing pictures. (#626)
+- Add an off-by-default live-view trial for E340 T8214 doorbells paired with HomeBase S1 T9000. Playback on this pairing remains unconfirmed. Live audio and talkback remain unavailable. (#1115)
+- Compare empty House discovery with the existing Security inventory read without changing camera discovery or bindings. (#1020)
+- Add a separate read-only spotlight check for standalone C37 T814X cameras in Diagnostics. The initial-read failure and physical light control remain unresolved. (#1034)
+
 ## 0.1.320
 
 - Shorten Home Assistant low-latency HLS startup for compatible, video-only eufyCam 2C streams on HomeBase 2 and 3. (#935)
