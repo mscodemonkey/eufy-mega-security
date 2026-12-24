@@ -1,6 +1,7 @@
 /**
  * Verifies provider admission and awaited NVR lease retirement using synthetic
- * inventory. Mocked transports never contact Eufy or report hardware support.
+ * inventory. Mocked transports never contact Eufy or report hardware support. GatewayState
+ * consumes the resulting capabilities while the provider owns lease cleanup.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -17,7 +18,7 @@ import { FirstPartyPpcsSession } from '../src/stream/first-party-ppcs.js';
 import { NvrRtcSession } from '../src/stream/nvr-rtc-session.js';
 import { GatewayState } from '../src/domain/gateway-state.js';
 
-const additional = new Map<string, number>([['T8140', 14], ['T8140-Z', 14], ['T8113-V', 8], ['T8172', 89], ['T8215', 97], ['T8210', 7], ['T8162', 26], ['T8170', 48], ['T81A0', 10005], ['T8425', 47]]);
+const additional = new Map<string, number>([['T8140', 14], ['T8140-Z', 14], ['T8113-V', 8], ['T8172', 89], ['T8215', 97], ['T8214', 94], ['T8210', 7], ['T8162', 26], ['T8170', 48], ['T81A0', 10005], ['T8425', 47]]);
 
 for (const mode of [...additional.keys(), 'state-read', 'state-read-failure', 'state-read-reason', 'live-reason', 'completed-log', 'cancelled-log', 'valid', 'pending-sign', 'binding-change', 'valid-t9000', 'channel-zero', 'channel-last', 'equal-owner', 'close-failure', 'disabled', 'unauthenticated', 'wrong-camera', 'wrong-type', 'wrong-station', 'missing-channel', 'missing-owner', 'wrong-parent-type', 't9000-cross-type', 'suffix-parent', 'case-parent', 'child-owner-mismatch', 'channel-negative', 'channel-over', 'channel-fraction']) test(`NVR provider ${mode} admits only an explicit exact-model lease`, async context => {
   const logLines: string[] = [];
@@ -148,6 +149,7 @@ for (const route of [
   { cameraModel: "T8113-V", cameraType: 8, stationModel: "T9000", stationType: 27 },
   { cameraModel: "T8172", cameraType: 89, stationModel: "T9000", stationType: 27 },
   { cameraModel: "T8215", cameraType: 97, stationModel: "T9000", stationType: 27 },
+  { cameraModel: "T8214", cameraType: 94, stationModel: "T9000", stationType: 27 },
   { cameraModel: "T8210", cameraType: 7, stationModel: "T9000", stationType: 27 },
   { cameraModel: "T8162", cameraType: 26, stationModel: "T9000", stationType: 27 },
 ]) {
@@ -213,6 +215,9 @@ for (const route of [
       if (route.cameraModel === "T8416" || route.cameraModel === "T8214") {
         assert.equal(discovered?.catalogueStatus, "supported");
         assert.equal(discovered?.doorbellSupported, route.cameraModel === "T8214");
+        assert.equal(discovered?.liveTalkbackSupported, false);
+        assert.equal(discovered?.enableControlSupported, false);
+        assert.equal(discovered?.cameraLightControlSupported, false);
         assert.deepEqual(discovered?.nvrViewOptions ?? [], []);
       }
 
@@ -259,10 +264,10 @@ for (const route of [
   ...[{ model: "T8416", type: 104 }, { model: "T8214", type: 94 }].flatMap(camera => [
     { ...camera, parent: "T8N00", parentType: 300, enabled: false },
     { ...camera, type: camera.type + 1, parent: "T8N00", parentType: 300, enabled: true },
-    { ...camera, parent: "T9000", parentType: 27, enabled: true },
+    ...(camera.model === "T8416" ? [{ ...camera, parent: "T9000", parentType: 27, enabled: true }] : []),
     { ...camera, parent: "T8030", parentType: 18, enabled: true },
   ]),
-  ...[{ model: "T8162", type: 26 }, { model: "T8140", type: 14 }, { model: "T8113-V", type: 8 }, { model: "T8172", type: 89 }, { model: "T8215", type: 97 }, { model: "T8210", type: 7 }]
+  ...[{ model: "T8214", type: 94 }, { model: "T8162", type: 26 }, { model: "T8140", type: 14 }, { model: "T8113-V", type: 8 }, { model: "T8172", type: 89 }, { model: "T8215", type: 97 }, { model: "T8210", type: 7 }]
     .flatMap(camera => [
       { ...camera, parent: "T9000", parentType: 27, enabled: false },
       { ...camera, type: camera.type + 1, parent: "T9000", parentType: 27, enabled: true },
@@ -300,7 +305,7 @@ for (const route of [
     if (["T8215", "T8210"].includes(route.model) && route.parent !== "T9000") {
       assert.throws(() => provider.reserveNvrLiveTrial("synthetic-camera", new AbortController().signal), NvrTrialError);
     }
-    if (["T8P10", "T8416", "T8214"].includes(route.model) && route.parent !== "T8N00") {
+    if (["T8P10", "T8416"].includes(route.model) && route.parent !== "T8N00") {
       assert.throws(() => provider.reserveNvrLiveTrial("synthetic-camera", new AbortController().signal), NvrTrialError);
     }
   } finally {
