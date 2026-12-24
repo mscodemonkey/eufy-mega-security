@@ -1588,3 +1588,22 @@ for (const order of ["reply-first", "ack-first", "wrong-ack", "clear-reply"] as 
     } finally { f.session.close(); }
   });
 }
+
+
+test("accepted video commands and output populate detached session timing", async context => {
+  const f = await peer(context, true, "T817L", "media", "T8030", undefined, 1, 10031);
+  try {
+    await f.negotiate();
+    f.video();
+    const first = f.session.stats.videoTiming!;
+    assert.equal(first.maximumCommandGapMs, null);
+    assert.equal(first.outputGap, null);
+    f.video();
+    assert.ok(f.session.stats.videoTiming!.maximumCommandGapMs !== null);
+    assert.equal(f.session.stats.videoTiming!.outputGap?.commands, 1);
+    assert.equal(first.outputGap, null);
+    const final = f.session.stats.videoTiming;
+    f.session.close();
+    assert.deepEqual(f.session.stats.videoTiming, final);
+  } finally { f.session.close(); }
+});

@@ -10,6 +10,7 @@
  * stream plus safe counters, so the rest of the gateway never handles PPCS
  * packet layout or camera encryption directly.
  */
+import { PpcsVideoTiming, type PpcsVideoTimingSnapshot } from "./ppcs-video-timing.js";
 import { PpcsReceiveTimeline, type PpcsReceiveObservation } from "./ppcs-receive-timeline.js";
 import { PpcsQueryTrace, type PpcsControlDecodeOutcome } from "./ppcs-query-trace.js";
 import { PanTiltAcknowledgementTimeout, type PanTiltController, type PpcsControlTransport, type PanTiltDirection } from "./pan-tilt-controller.js";
@@ -1847,6 +1848,9 @@ export class FirstPartyPpcsSession {
     videoFrames: 0,
     videoOutputFrames: 0,
 
+    /** Monotonic video intervals, copied for stream-close diagnosis without media bytes. */
+    videoTiming: undefined as PpcsVideoTimingSnapshot | undefined,
+
     /** Complete audio frames across channels. The format counts below exclude foreign channels. */
     audioFrames: 0,
     audioClearFrames: 0,
@@ -1958,6 +1962,9 @@ export class FirstPartyPpcsSession {
   // would manufacture false gaps when command and video datagrams interleave.
   readonly #datagramOrder: PpcsDatagramReorderBuffer;
   readonly #receiveTimeline: PpcsReceiveTimeline;
+
+  /** Session-owned passive counters, independent of optional raw recording. */
+  readonly #videoTiming = new PpcsVideoTiming();
   readonly #videoNormalizer = new PpcsVideoStreamNormalizer();
   readonly #videoAssembler: PpcsAccessUnitAssembler;
   readonly #videoClockEpoch = Symbol();
@@ -2072,6 +2079,8 @@ export class FirstPartyPpcsSession {
     const receiveTimeline = options.cameraModel === "T86P2" && options.cameraDeviceType === 111
       && options.homeBaseAttached !== true && (options.purpose ?? "media") === "media";
     this.#receiveTimeline = new PpcsReceiveTimeline(receiveTimeline);
+    Object.defineProperty(this.stats, "videoTiming", { enumerable: true,
+      get: () => this.#videoTiming.snapshot() });
     Object.defineProperty(this.stats, "receiveTimeline", { enumerable: true,
       get: () => receiveTimeline ? this.#receiveTimeline.snapshot() : undefined });
     this.#datagramOrder = new PpcsDatagramReorderBuffer(
@@ -4166,6 +4175,7 @@ export class FirstPartyPpcsSession {
     }
     else if (command === 1300 && (!this.#options.homeBaseAttached || acceptsAttachedCameraMedia(command, frameChannel ?? -1, this.#options.channel))) {
       this.stats.videoFrames++;
+      this.#videoTiming.command();
       this.#recordS340MediaStage("video_command");
       if (this.#writeVideo(payload, signCode)) {
         this.#mediaStart.mediaReceived();
@@ -4254,6 +4264,7 @@ export class FirstPartyPpcsSession {
         markS340LiveFrameClock(normalized, unit.timestamp, this.#videoClockEpoch, formatChanged);
       }
       this.output.write(normalized);
+      this.#videoTiming.output();
       this.stats.videoOutputFrames++;
       this.#recordS340MediaStage("video_output");
       const framing = this.#videoNormalizer.framing;

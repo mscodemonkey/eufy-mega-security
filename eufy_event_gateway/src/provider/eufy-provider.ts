@@ -9434,9 +9434,10 @@ export function isPpcsRouteReady(
 export function ppcsStreamLogSummary(
   model: string,
   route: PpcsStreamRoute | null,
-  stats: Pick<FirstPartyPpcsSession["stats"], "camId" | "dataDatagrams" | "frameHeaders" | "videoFrames"> & Partial<Pick<FirstPartyPpcsSession["stats"], "audioFrames" | "audioClearFrames" | "audioAdtsFrames" | "audioProtectedFrames" | "foreignAudioFrames" | "alternateLookupCandidates" | "batteryHistory" | "closeReason" | "commands" | "directLookupCandidates" | "duplicateDatagrams" | "foreignVideoFrames" | "gatewayInfoAcknowledged" | "gatewayInfoRetransmitted" | "gatewayInfoExpired" | "frameShapes" | "incompleteAccessUnitBytes" | "incompleteAccessUnits" | "localLookupCandidates" | "mediaStartAttempts" | "mediaStartResult" | "mediaStartLowPower" | "mediaStartAcknowledged" | "mediaStartRetransmitted" | "mediaStartExpired" | "mediaStartProtocols" | "originalHomeBaseGatewaySign" | "originalHomeBaseKey" | "mediaStopAttempts" | "mediaStopProtocol" | "parserBlocked" | "parserResyncs" | "pendingBytes" | "sequenceGaps" | "sequenceRestarts" | "sequenceChannels" | "staleDatagrams" | "types" | "videoCodec" | "videoDecoderReady" | "videoNalTypes" | "videoOutputFrames" | "videoResults">>,
+  stats: Pick<FirstPartyPpcsSession["stats"], "camId" | "dataDatagrams" | "frameHeaders" | "videoFrames"> & Partial<Pick<FirstPartyPpcsSession["stats"], "audioFrames" | "audioClearFrames" | "audioAdtsFrames" | "audioProtectedFrames" | "foreignAudioFrames" | "alternateLookupCandidates" | "batteryHistory" | "closeReason" | "commands" | "directLookupCandidates" | "duplicateDatagrams" | "foreignVideoFrames" | "gatewayInfoAcknowledged" | "gatewayInfoRetransmitted" | "gatewayInfoExpired" | "frameShapes" | "incompleteAccessUnitBytes" | "incompleteAccessUnits" | "localLookupCandidates" | "mediaStartAttempts" | "mediaStartResult" | "mediaStartLowPower" | "mediaStartAcknowledged" | "mediaStartRetransmitted" | "mediaStartExpired" | "mediaStartProtocols" | "originalHomeBaseGatewaySign" | "originalHomeBaseKey" | "mediaStopAttempts" | "mediaStopProtocol" | "parserBlocked" | "parserResyncs" | "pendingBytes" | "sequenceGaps" | "sequenceRestarts" | "sequenceChannels" | "staleDatagrams" | "types" | "videoCodec" | "videoDecoderReady" | "videoNalTypes" | "videoOutputFrames" | "videoResults" | "videoTiming">>,
   error?: unknown,
 ): string {
+  const videoTiming = stats.videoTiming;
   const stage = stats.camId === 0 ? "lookup" : stats.videoFrames === 0 ? "first_frame" : "media";
   const nalTypes = stats.videoNalTypes ?? [];
   const codec = stats.videoCodec ?? "unknown";
@@ -9498,6 +9499,13 @@ export function ppcsStreamLogSummary(
     `audio_protected_frames=${stats.audioProtectedFrames ?? 0}`,
     `foreign_audio_frames=${stats.foreignAudioFrames ?? 0}`,
     `battery_history=${stats.batteryHistory ?? "not-reported"}`,
+    ...(videoTiming === undefined ? [] : [
+      `video_command_gap_ms=${videoTiming.maximumCommandGapMs ?? "unknown"}`,
+      `video_output_gap_ms=${videoTiming.outputGap?.milliseconds ?? "unknown"}`,
+      `video_output_gap_start_ms=${videoTiming.outputGap?.startMs ?? "unknown"}`,
+      `video_output_gap_end_ms=${videoTiming.outputGap?.endMs ?? "unknown"}`,
+      `video_output_gap_commands=${videoTiming.outputGap?.commands ?? "unknown"}`,
+    ]),
     ...(stats.originalHomeBaseGatewaySign === undefined ? [] : [
       `original_gateway_sign=${stats.originalHomeBaseGatewaySign}`,
       `original_key=${stats.originalHomeBaseKey ?? "pending"}`,
