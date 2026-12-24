@@ -605,6 +605,7 @@ export class MegaClient {
    */
   async inventory(cancellation?: AbortSignal, options: { includeChargingDays?: boolean; allowPartial?: boolean } = {}): Promise<MegaInventory> {
     this.#requireAuthentication();
+    const bound = this.authenticatedBinding();
     const lifetime = cancellation ? AbortSignal.any([this.#requestLifetime.signal, cancellation]) : this.#requestLifetime.signal;
     const result = await this.#call("house", "/app/house/get_devs_list", { house_id: "", device_sns: {} }, true, undefined, cancellation);
     if (result.code === 10003 && result.msg === "Failed to request.") {
@@ -624,10 +625,18 @@ export class MegaClient {
     const value = fallback ? await this.#inventoryByHouse(lifetime, options.allowPartial === true) : direct;
     if (!isRecord(value) || !Array.isArray(value.devices)) throw new Error("Mega returned an invalid device inventory");
     lifetime.throwIfAborted();
-    const chargingDays = options.includeChargingDays === false ? new Map<string, unknown>()
-      : await this.#legacyChargingDays(cancellation).catch(() => new Map<string, unknown>());
+    const metadata = options.includeChargingDays === false
+      ? { chargingDays: new Map<string, unknown>(), diagnostic: "security_status=skipped security_devices=unknown security_page_full=unknown e50=unknown" }
+      : await this.#legacyInventoryMetadata(lifetime).catch(() => ({ chargingDays: new Map<string, unknown>(),
+        diagnostic: "security_status=unavailable security_devices=unknown security_page_full=unknown e50=unknown" }));
     lifetime.throwIfAborted();
-    const projected = projectMegaInventory(value, chargingDays);
+    if (fallback && value.devices.length === 0 && bound?.()) {
+
+      // Compare only reads from this inventory call and account lifetime. The
+      // Security reply supplies no discovery rows or new ownership bindings.
+      createLogger("mega").info("inventory_empty_comparison", `house_devices=0 ${metadata.diagnostic}`);
+    }
+    const projected = projectMegaInventory(value, metadata.chargingDays);
     return fallback && options.allowPartial === true && value.complete === false
       ? { ...projected, complete: false } : projected;
   }
@@ -807,8 +816,12 @@ export class MegaClient {
     return await readBoundedResponse(response, 32 * 1024 * 1024, signal);
   }
 
-  /** Read the established Security inventory field without retaining its other device data. */
-  async #legacyChargingDays(cancellation?: AbortSignal): Promise<ReadonlyMap<string, unknown>> {
+  /**
+   * Reuse the charging-history read for an aggregate empty-inventory comparison.
+   * Other Security fields never enter discovery or persisted device state. A
+   * full first page and missing model fields remain qualified in the diagnostic.
+   */
+  async #legacyInventoryMetadata(cancellation: AbortSignal): Promise<{ chargingDays: ReadonlyMap<string, unknown>; diagnostic: string }> {
     const result = await this.#call("security", "/v2/house/device_list", {
       device_sn: "",
       num: 1_000,
@@ -819,7 +832,8 @@ export class MegaClient {
       transaction: `${this.#now()}`,
     }, true, undefined, cancellation);
     const decoded = this.#decodeResult(result);
-    const rows = Array.isArray(decoded)
+    const validShape = Array.isArray(decoded) || (isRecord(decoded) && Array.isArray(decoded.devices));
+    const rows: unknown[] = Array.isArray(decoded)
       ? decoded
       : isRecord(decoded) && Array.isArray(decoded.devices) ? decoded.devices : [];
     const values = new Map<string, unknown>();
@@ -828,7 +842,13 @@ export class MegaClient {
         values.set(row.device_sn, row.charging_days);
       }
     }
-    return values;
+    const validRows = validShape && rows.length <= 1_000 && rows.every(isRecord);
+    const knownModels = validRows && rows.every(row => isRecord(row) && typeof row.device_model === "string" && row.device_model.length > 0);
+    const e50 = validRows && rows.some(row => isRecord(row) && row.device_model === "T8180") ? "present" : knownModels ? "absent" : "unknown";
+    const diagnostic = validRows
+      ? `security_status=ok security_devices=${rows.length} security_page_full=${rows.length === 1_000} e50=${e50}`
+      : "security_status=invalid security_devices=unknown security_page_full=unknown e50=unknown";
+    return { chargingDays: values, diagnostic };
   }
 
   /**
