@@ -20,6 +20,7 @@ export EUFY_GATEWAY_HOMEBASE_LOCAL_ADDRESSES="$(jq -c '.homebase_local_addresses
 export EUFY_VERIFY_CODE="$(jq -r '.verification_code // empty' "$options")"
 export EUFY_GATEWAY_EXPERIMENTAL_EVENT_IMAGE_REQUEST="$(jq -r '.experimental_event_image_request // false' "$options")"
 export EUFY_GATEWAY_EXPERIMENTAL_HOMEBASE_EVENT_IMAGES="$(jq -r '.experimental_homebase_event_images // false' "$options")"
+export EUFY_GATEWAY_EXPERIMENTAL_E50_EVENT_PICTURES="$(jq -r '.experimental_e50_event_pictures // false' "$options")"
 export EUFY_GATEWAY_EXPERIMENTAL_HOMEBASE_EVENT_NAMES="$(jq -r '.experimental_homebase_event_names // false' "$options")"
 export EUFY_RAW_HISTORY="$(jq -r '.raw_message_history // false' "$options")"
 export EUFY_GATEWAY_CAPTURE_FAILED_EVENT_IMAGES="$(jq -r '.capture_failed_event_images // false' "$options")"

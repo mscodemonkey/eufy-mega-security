@@ -35,7 +35,7 @@ afterEach(async () => {
 });
 
 /** Own one synthetic provider with no camera peer capable of opening a socket. */
-function fixture(context: TestContext, directory = "/nonexistent/fixture", experimentalModelControls = false) {
+function fixture(context: TestContext, directory = "/nonexistent/fixture", experimentalModelControls = false, experimentalE50EventPictures = false) {
   const network = context.mock.method(globalThis, "fetch", async () => { throw new Error("Network forbidden"); });
   networkMocks.push(network);
   context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
@@ -51,8 +51,8 @@ function fixture(context: TestContext, directory = "/nonexistent/fixture", exper
     eventReceiverState: (status: Parameters<ProviderEvents["eventReceiverState"]>[0]) => state.recordEventReceiverState(status),
   }, { get: (target, key) => Reflect.get(target, key) ?? (() => undefined) }) as unknown as ProviderEvents;
   const provider = new EufyProvider({ username: "fixture", password: "redacted", country: "AU",
-    persistentDirectory: directory, maxStreamSeconds: 120, apiAuthenticationConfigured: experimentalModelControls,
-    experimentalModelControls });
+    persistentDirectory: directory, maxStreamSeconds: 120, apiAuthenticationConfigured: experimentalModelControls || experimentalE50EventPictures,
+    experimentalModelControls, experimentalE50EventPictures });
   return { provider, events, state, connections, network };
 }
 
@@ -786,6 +786,74 @@ test("shared SoloCam E50 publishes inventory and only station-attributed person 
     await settleDiscovery();
     assert.equal(f.state.getCamera("e50").motionDetectionEnabled, null);
     assert.equal(f.state.getCamera("e50").motionDetectionControlSupported, false);
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
+test("opt-in E50 pictures follow only identified standalone owner or administrator visits", async context => {
+  const f = fixture(context, undefined, false, true);
+  const camera = { device_sn: "e50", device_model: "T8180", device_type: 315, category: "eufy_security",
+    parent_sn: "e50", member: { admin_user_id: "owner", member_user_id: "viewer", member_type: 1 } };
+  context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (id: string) => id === "viewer");
+  context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [
+    camera,
+    { ...camera, device_sn: "guest", parent_sn: "guest", member: { ...camera.member, member_type: 0 } },
+    { ...camera, device_sn: "attached", parent_sn: "base" },
+    { device_sn: "base", device_model: "T8030", device_type: 18, category: "eufy_security" },
+  ] }));
+  let deliver!: (event: MegaPushEvent) => void;
+  context.mock.method(MegaPushReceiver.prototype, "start", async function(this: MegaPushReceiver) {
+    deliver = Reflect.get(this, "onEvent") as (event: MegaPushEvent) => void;
+  });
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  let resolvePicture!: (data: Buffer) => void;
+  const download = context.mock.method(MegaClient.prototype, "download",
+    async () => new Promise<Buffer>(resolve => { resolvePicture = resolve; }));
+  const persons: string[] = [];
+  const images: string[] = [];
+  f.events.person = serial => { persons.push(serial); };
+  f.events.snapshot = (serial, data, type) => {
+    assert.deepEqual(data, jpeg);
+    assert.equal(type, "image/jpeg");
+    images.push(serial);
+  };
+
+  const person = { device_sn: "e50", station_sn: "e50", msg_type: 18, a: 3102, unique_id: "first" };
+  const picture = { pic_url: "https://example.invalid/picture.jpg" };
+  const push = (row: Record<string, unknown>) => {
+    const event = parsePushEvent(row);
+    assert.ok(event);
+    deliver(event);
+  };
+  try {
+    await f.provider.start(f.events);
+    for (const payload of [
+      { ...person, ...picture, device_sn: "guest", station_sn: "guest" },
+      { ...person, ...picture, device_sn: "attached", station_sn: "base" },
+      { ...person, ...picture, station_sn: "base" },
+      { ...person, ...picture, unique_id: undefined },
+      person,
+    ]) push(payload);
+    await settleDiscovery();
+    assert.deepEqual(persons, ["guest", "attached", "e50", "e50"]);
+    assert.equal(download.mock.callCount(), 0);
+
+    push({ ...person, ...picture });
+    push({ ...person, ...picture });
+    await settleDiscovery();
+    assert.equal(download.mock.callCount(), 1);
+    push({ ...person, unique_id: "replacement" });
+    resolvePicture(Buffer.from(jpeg));
+    await settleDiscovery();
+    assert.deepEqual(images, []);
+
+    push({ ...person, ...picture, unique_id: "replacement" });
+    await settleDiscovery();
+    assert.equal(download.mock.callCount(), 2);
+    resolvePicture(Buffer.from(jpeg));
+    await settleDiscovery();
+    assert.deepEqual(images, ["e50"]);
+    assert.deepEqual(persons, ["guest", "attached", "e50", "e50", "e50"]);
+    assert.equal(f.state.getCamera("e50").streamSupported, false);
   } finally { await f.provider.close(); f.state.close(); }
 });
 

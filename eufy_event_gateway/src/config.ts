@@ -33,6 +33,9 @@ export interface GatewayConfig {
   /** Default-off exact-record thumbnail recovery on the observed HomeBase 3 route. */
   readonly experimentalHomeBaseEventImages: boolean;
 
+  /** Default-off use of picture links in attributed standalone E50 person alerts. */
+  readonly experimentalE50EventPictures: boolean;
+
   /** Default-off exact-visit familiar-name recovery on the observed doorbell history route. */
   readonly experimentalHomeBaseEventNames: boolean;
 
@@ -116,6 +119,9 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Gatewa
   if (experimentalHomeBaseEventNames && !apiToken) throw new Error("Experimental HomeBase name recovery requires EUFY_GATEWAY_API_TOKEN");
   const experimentalHomeBaseEventImages = captureBoolean(environment.EUFY_GATEWAY_EXPERIMENTAL_HOMEBASE_EVENT_IMAGES, "EUFY_GATEWAY_EXPERIMENTAL_HOMEBASE_EVENT_IMAGES");
   if (experimentalHomeBaseEventImages && !apiToken) throw new Error("Experimental HomeBase picture recovery requires EUFY_GATEWAY_API_TOKEN");
+  const e50PicturesVariable = "EUFY_GATEWAY_EXPERIMENTAL_E50_EVENT_PICTURES";
+  const experimentalE50EventPictures = captureBoolean(environment[e50PicturesVariable], e50PicturesVariable);
+  if (experimentalE50EventPictures && !apiToken) throw new Error("Experimental E50 event pictures require EUFY_GATEWAY_API_TOKEN");
   const captureFailedEventImages = captureBoolean(environment.EUFY_GATEWAY_CAPTURE_FAILED_EVENT_IMAGES);
   const experimentalModelControls = captureBoolean(environment.EUFY_GATEWAY_EXPERIMENTAL_MODEL_CONTROLS, "EUFY_GATEWAY_EXPERIMENTAL_MODEL_CONTROLS");
   const experimentalHb2StartupRecovery = captureBoolean(environment.EUFY_GATEWAY_EXPERIMENTAL_HB2_STARTUP_RECOVERY, "EUFY_GATEWAY_EXPERIMENTAL_HB2_STARTUP_RECOVERY");
@@ -180,6 +186,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Gatewa
     captureFailedEventImages,
     experimentalEventImageRequest,
     experimentalHomeBaseEventImages,
+    experimentalE50EventPictures,
     experimentalHomeBaseEventNames,
     experimentalModelControls,
     experimentalHb2StartupRecovery,
