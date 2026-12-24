@@ -17,6 +17,7 @@ to run an owner-account experiment.
 | Saved positions | HA buttons for occupied slots | Fresh slot occupancy before selecting a position and a matching command acknowledgement. |
 | Directional movement | HA pan buttons or Diagnostics | One directional click and a matching acknowledgement. Observe actual movement. |
 | Spotlight | HA light buttons or Diagnostics | Fresh original manual-light setting and matching reported setting after the write. |
+| Spotlight state | Diagnostics, Read spotlight state (no light command) | One existing settings query. Returns the reported manual setting or a fixed failure reason without sending a light change. |
 
 Unknown preset replies fail visibly. They are not reported as a successful empty
 list. Scene names, pictures and coordinates are discarded. These controls do not
@@ -34,6 +35,13 @@ reported spotlight read failure and movement returning to its default position
 when the connection closes remain separate, unresolved limitations.
 
 ## Before a physical test
+
+To investigate the unresolved spotlight read, use **Read spotlight state (no
+light command)** in Diagnostics. Keep the light in its usual state and close live
+views first. The result does not prove that light controls work or that the lamp
+is physically lit. An unavailable result leaves the state unknown. Share only
+the `model_control_trial_failed` line on failure. There is no need to try the
+on/off buttons or change a camera setting for this check.
 
 Use a build that includes these controls. Close live views first. C37 controls
 refuse an existing viewer instead of interrupting it. Check the current setting

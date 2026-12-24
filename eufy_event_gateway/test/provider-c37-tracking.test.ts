@@ -16,6 +16,7 @@ import { HomeBasePpcsSession } from "../src/stream/homebase-ppcs.js";
 import type { ModelControlTrial, ModelControlRoute } from "../src/provider/model-control-trials.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
 import type { CameraIdentity } from "../src/domain/types.js";
+import { CameraInfoReadError } from "../src/stream/camera-info-failure.js";
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 
@@ -84,6 +85,82 @@ async function fixture(context: TestContext, mode = "ready") {
       await rm(directory, { recursive: true, force: true });
     } };
 }
+
+for (const mode of ["off", "on", "missing", "invalid", "no-reply", "private-error", "rebound"] as const) {
+  test(`C37 spotlight state read never writes or publishes: ${mode}`, async context => {
+    const f = await fixture(context);
+    const read = context.mock.method(FirstPartyPpcsSession.prototype, "readCameraInfo", async (profile?: string) => {
+      assert.equal(profile, undefined);
+      if (mode === "no-reply") throw new CameraInfoReadError("no_reply");
+      if (mode === "private-error") throw Error("private-response-content");
+      if (mode === "rebound") await f.rebind("did");
+      return mode === "missing" ? [] : [{ param_type: 1400, param_value: mode === "on" ? "1" : mode === "invalid" ? "2" : "0" }];
+    });
+    const warnings: string[] = [];
+    context.mock.method(process.stderr, "write", ((value: string | Uint8Array) => {
+      warnings.push(String(value)); return true;
+    }) as typeof process.stderr.write);
+    const write = context.mock.method(FirstPartyPpcsSession.prototype, "writeModelControlTrial", async () => {
+      assert.fail("A spotlight state read cannot write");
+    });
+    try {
+      const before = f.cameras.get("synthetic-camera");
+      const result = await f.provider.performModelControlTrial("synthetic-camera", { action: "spotlightState", enabled: false });
+      const reason = mode === "no-reply" ? "no_reply" : mode === "missing" || mode === "invalid" ? "setting_missing" : "unavailable";
+      assert.deepEqual(result, mode === "off" || mode === "on"
+        ? { outcome: "reported", readOnly: true, spotlightEnabled: mode === "on" }
+        : { outcome: "unavailable", readOnly: true, reason });
+      assert.equal(read.mock.callCount(), 1);
+      assert.equal(write.mock.callCount(), 0);
+      assert.equal(f.close.mock.callCount(), 1);
+      if (mode !== "rebound") assert.equal(f.cameras.get("synthetic-camera"), before);
+      assert.doesNotMatch(warnings.join(""), /private-response-content/);
+    } finally { await f.dispose(); }
+  });
+}
+
+for (const mode of ["disabled", "guest", "attached", "model", "type", "channel", "route", "no-api-auth"]) {
+  test(`C37 spotlight state read preserves admission: ${mode}`, async context => {
+    const f = await fixture(context, mode);
+    try {
+      await assert.rejects(f.provider.performModelControlTrial("synthetic-camera", { action: "spotlightState", enabled: false }));
+      assert.equal(f.start.mock.callCount(), 0);
+    } finally { await f.dispose(); }
+  });
+}
+
+test("C37 spotlight state read cannot displace an existing viewer", async context => {
+  const f = await fixture(context);
+  try {
+    await f.provider.startStream("synthetic-camera");
+    await assert.rejects(f.provider.performModelControlTrial("synthetic-camera", { action: "spotlightState", enabled: false }), /live view/);
+    assert.equal(f.start.mock.callCount(), 1);
+    assert.equal(f.close.mock.callCount(), 0);
+  } finally { await f.dispose(); }
+});
+
+test("C37 cancelled spotlight read retires its session and cannot overlap another trial", async context => {
+  const f = await fixture(context);
+  let enter!: () => void, cancel!: (error: Error) => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const abort = new AbortController();
+  context.mock.method(FirstPartyPpcsSession.prototype, "readCameraInfo", async () => {
+    enter(); return new Promise<never>((_resolve, reject) => { cancel = reject; });
+  });
+  context.mock.method(FirstPartyPpcsSession.prototype, "close", function(this: FirstPartyPpcsSession) {
+    cancel?.(new CameraInfoReadError("unavailable"));
+    this.stats.closeReason = "client_stop"; this.output.end();
+  });
+  try {
+    const pending = f.provider.performModelControlTrial("synthetic-camera", { action: "spotlightState", enabled: false }, abort.signal);
+    await entered;
+    await assert.rejects(f.provider.performModelControlTrial("synthetic-camera", { action: "spotlightState", enabled: false }), /wait/i);
+    abort.abort();
+    assert.deepEqual(await pending, { outcome: "unavailable", readOnly: true, reason: "unavailable" });
+    assert.equal(f.start.mock.callCount(), 1);
+    assert.deepEqual(f.writes, []);
+  } finally { await f.dispose(); }
+});
 
 test("queued C37 actions cannot follow a replacement connection binding", async context => {
   const f = await fixture(context);
@@ -358,7 +435,7 @@ test("C37 movement is an explicitly armed one-click trial without guessed positi
     current?.(); requests.push(request);
   });
   try {
-    assert.deepEqual(f.provider.modelControlTrials("synthetic-camera"), ["ptz", "spotlight", "aiTracking"]);
+    assert.deepEqual(f.provider.modelControlTrials("synthetic-camera"), ["ptz", "spotlight", "aiTracking", "spotlightState"]);
     const result = await f.provider.performModelControlTrial("synthetic-camera", { action: "ptz", direction: "left" });
     assert.equal(result.outcome, "acknowledged");
     assert.equal(result.physicalConfirmationRequired, true);
