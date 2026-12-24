@@ -15,7 +15,7 @@ import { MegaPushReceiver, parsePushEvent, type MegaPushEvent } from "../src/meg
 import type { PushRecordingReference } from "../src/mega/push-recording-reference.js";
 import { MediaHttpError } from "../src/mega/media-request-diagnostic.js";
 import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
-import { EventPictureResponseError } from "../src/stream/homebase-event-picture.js";
+import { EventPictureResponseError, EventPictureUnavailableError } from "../src/stream/homebase-event-picture.js";
 import { EventNameHistoryError } from "../src/stream/homebase-event-names.js";
 import { HomeBasePpcsSession } from "../src/stream/homebase-ppcs.js";
 
@@ -74,6 +74,7 @@ async function fixture(context: TestContext, mode = "success", recoveryEnabled =
   const recovery = context.mock.method(FirstPartyPpcsSession.prototype, "recoverEventPicture", async (reference: PushRecordingReference, operationSignal: AbortSignal) => {
     assert.equal(reference.id, "42"); assert.equal(reference.storagePath, path); signal = operationSignal;
     if (mode.startsWith("recovery-")) {
+      if (mode === "recovery-page") throw new EventPictureUnavailableError("record_not_on_page", { size: "full", target: "above" });
       if (mode === "recovery-timeout") throw new EventNameHistoryError("timeout");
       if (mode === "recovery-stage") throw new EventPictureResponseError("image_schema");
       if (mode === "recovery-invalid") throw new EventNameHistoryError("invalid_response");
@@ -311,6 +312,7 @@ for (const picture of [false, true]) {
 
 for (const picture of [false, true]) for (const [mode, result] of [
   ["recovery-timeout", "timeout"], ["recovery-invalid", "invalid_response"], ["recovery-stage", "invalid_response"],
+  ["recovery-page", "unavailable"],
   ["recovery-forged", "unknown"], ["recovery-unknown", "unknown"],
 ]) {
   test(`E340 automatic recovery keeps safe failure categories: ${mode}, cloud=${picture}`, async context => {
@@ -322,7 +324,9 @@ for (const picture of [false, true]) for (const [mode, result] of [
       const line = logs.find(value => value.includes("event=push_snapshot_recovery_unavailable"));
       assert.ok(line);
       assert.match(line, new RegExp(`reason=matching_thumbnail_unavailable recovery_result=${result}\\b`));
-      assert.match(line, new RegExp(`recovery_stage=${mode === "recovery-stage" ? "image_schema" : "unknown"}\\b`));
+      assert.match(line, new RegExp(`recovery_stage=${mode === "recovery-stage" ? "image_schema" : mode === "recovery-page" ? "record_not_on_page" : "unknown"}\\b`));
+      if (mode === "recovery-page") assert.match(line, /history_page=full history_target=above/);
+      else assert.doesNotMatch(line, /history_page=|history_target=/);
       assert.doesNotMatch(line, /private-exception-content|private-visit-value|invented-child|invented-parent|example.invalid/);
       assert.equal(f.recovery.mock.callCount(), 1);
       assert.equal(f.stationStarts.mock.callCount(), 1);

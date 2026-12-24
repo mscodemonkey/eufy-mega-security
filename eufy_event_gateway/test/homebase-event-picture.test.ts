@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { createCipheriv } from "node:crypto";
 import test from "node:test";
 import { encode } from "jpeg-js";
-import { EventPictureReader, EventPictureUnavailableError, decodeEventPictureReply, decodeLegacyEventPictureReply, eventPictureReceiveKey, projectEventPictureSummary } from "../src/stream/homebase-event-picture.js";
+import { EventPictureReader, EventPictureUnavailableError, decodeEventPictureReply, decodeLegacyEventPictureReply, eventPictureReceiveKey, projectEventPictureSummary, eventPicturePageDiagnostic, type EventPicturePageEvidence } from "../src/stream/homebase-event-picture.js";
 import { supportsEventPictureHistory, type MegaInventoryDevice } from "../src/provider/eufy-provider.js";
 
 const serial = "invented-child", station = "InventedParent01", date = "2026-11-02", file = "/recordings/camera0/fixture.jpg";
@@ -25,9 +25,9 @@ function encrypted(clear: Buffer, account = "inventedaccount", owner = station):
 
 /** Own one synthetic reader and expose its sent requests to adversarial reply tests. */
 function fixture(cameraType: 8 | 94 = 8) {
-  let transaction = "", sent: string | null = null, imageCalls = 0;
+  let transaction = "", sent: string | null = null, imageCalls = 0, queryCalls = 0;
   const reader = new EventPictureReader({ serial, stationSerial: station,
-    query: value => { transaction = value; }, image: value => { sent = value; imageCalls++; },
+    query: value => { transaction = value; queryCalls++; }, image: value => { sent = value; imageCalls++; },
     decodeHistory: value => Buffer.from(value), decodeImage: value => Buffer.from(value) }, cameraType);
   const row = { record_id: 123, device_sn: serial, station_sn: station, device_type: cameraType,
     start_time: `${date} 09:20:00`, time_zone: "+1000", thumb_path: file };
@@ -35,7 +35,7 @@ function fixture(cameraType: 8 | 94 = 8) {
     const header = Buffer.alloc(16); header.writeUInt16LE(command, 4); header[12] = channel; header[13] = 1;
     return reader.handleFrame(header, Buffer.concat([Buffer.from(JSON.stringify(value)), suffix]));
   };
-  return { reader, row, frame, sent: () => sent, imageCalls: () => imageCalls,
+  return { reader, row, frame, sent: () => sent, imageCalls: () => imageCalls, queryCalls: () => queryCalls,
     page: (rows: Record<string, unknown>[] = [row], tx = transaction) => frame(1306, { cmd: 10011, table: "history_record_info", transaction: tx,
       mIntRet: 0, data: [{ table_name: "history_record_info", payload: rows }] }) };
 }
@@ -77,6 +77,44 @@ test("changed ownership, duplicate IDs, wrong types and traversal reject before 
     const f = fixture(), result = f.reader.read(date, "0");
     f.page(rows(f.row)); await assert.rejects(result, /invalid_response/); assert.equal(f.imageCalls(), 0);
   }
+});
+
+test("missing-record evidence describes only the validated page and same-child same-day numeric range", async () => {
+  const cases: { ids: (number | string)[]; target?: string; sibling?: boolean; otherDay?: boolean; expected: EventPicturePageEvidence }[] = [
+    { ids: [], target: "123", expected: { size: "empty", target: "no_owned_rows" } },
+    { ids: [124], target: "123", expected: { size: "partial", target: "below" } },
+    { ids: [122], target: "123", expected: { size: "partial", target: "above" } },
+    { ids: [124, 122], target: "123", expected: { size: "partial", target: "within" } },
+    { ids: ["9223372036854775806", "9223372036854775804"], target: "9223372036854775805", expected: { size: "partial", target: "within" } },
+    { ids: Array.from({ length: 50 }, (_, i) => i + 200), target: "123", expected: { size: "full", target: "below" } },
+    { ids: Array.from({ length: 50 }, (_, i) => i + 200), target: "123", sibling: true, expected: { size: "full", target: "no_owned_rows" } },
+    { ids: [124], target: "123", otherDay: true, expected: { size: "partial", target: "no_owned_rows" } },
+    { ids: [], expected: { size: "empty", target: "unselected" } },
+  ];
+  for (const entry of cases) {
+    const f = fixture(94), result = f.reader.read(date, "0", entry.target);
+    f.page(entry.ids.map(id => ({ ...f.row, record_id: id, ...(entry.sibling ? { device_sn: "sibling" } : {}),
+      ...(entry.otherDay ? { start_time: "2026-11-01 09:20:00" } : {}) })));
+    await assert.rejects(result, error => {
+      assert.ok(error instanceof EventPictureUnavailableError);
+      assert.equal(error.pictureStage, "record_not_on_page");
+      assert.deepEqual(error.pageEvidence, entry.expected);
+      assert.equal(eventPicturePageDiagnostic(error), ` history_page=${entry.expected.size} history_target=${entry.expected.target}`);
+      assert.doesNotMatch(JSON.stringify(error), /922337203685477580|invented|record_id|thumb_path/);
+      return true;
+    });
+    assert.equal(f.queryCalls(), 1);
+    assert.equal(f.imageCalls(), 0);
+  }
+});
+
+test("page diagnostics discard malformed metadata and unrelated failures", () => {
+  for (const evidence of [{ size: "private-canary", target: "above" }, { size: "full", target: "private-canary" }]) {
+    assert.equal(eventPicturePageDiagnostic(new EventPictureUnavailableError("record_not_on_page", evidence as EventPicturePageEvidence)), "");
+  }
+  assert.equal(eventPicturePageDiagnostic(new EventPictureUnavailableError("history_request", { size: "full", target: "above" })), "");
+  assert.equal(eventPicturePageDiagnostic(new EventPictureUnavailableError("record_not_on_page")), "");
+  assert.equal(eventPicturePageDiagnostic({ pictureStage: "record_not_on_page", pageEvidence: { size: "full", target: "above" } }), "");
 });
 
 test("unrelated history transactions and channels remain available to their owner", async () => {
