@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.322
+
+- Add an opt-in trial for event pictures from standalone SoloCam E50 person alerts. Enable Experimental SoloCam E50 event pictures to test it. Owner or administrator access is required. Physical E50 picture delivery remains unconfirmed.
+
 ## 0.1.321
 
 - Show Wi-Fi signal strength for cameras when the reported value is available. (#1125)
