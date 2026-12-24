@@ -28,16 +28,49 @@ export class EventPictureResponseError extends EventNameHistoryError {
   }
 }
 
+/** Content-free coverage of one validated page, without claiming history ordering or completeness. */
+export interface EventPicturePageEvidence {
+
+  /** Capacity of the station's returned page before child/day filtering, relative to the fifty-row request. */
+  readonly size: "empty" | "partial" | "full";
+
+  /** Numeric relation to this child's same-day IDs, never an event time or a paging instruction. */
+  readonly target: "unselected" | "no_owned_rows" | "below" | "within" | "above";
+}
+
 /**
- * Distinguish an unavailable read from rejected data using fixed stage names.
- * The operation retains only the stage, never the inputs or a transport error.
+ * Distinguish an unavailable read from rejected data using fixed categories.
+ * The operation owns its stage and optional page coverage until the provider
+ * logs them. It retains no identifiers, rows, paths or transport error.
  */
 export class EventPictureUnavailableError extends EventNameHistoryError {
 
-  /** @param pictureStage The stage that could not provide this operation's thumbnail. */
-  constructor(readonly pictureStage: "provider_preflight" | "session_setup" | "history_request" | "record_not_on_page") {
+  /**
+   * @param pictureStage The stage that could not provide this operation's thumbnail.
+   * @param pageEvidence Fixed coverage categories from a fully validated missing-record page.
+   */
+  constructor(readonly pictureStage: "provider_preflight" | "session_setup" | "history_request" | "record_not_on_page",
+    readonly pageEvidence?: EventPicturePageEvidence) {
     super("unavailable");
   }
+}
+
+/** Project only closed page-miss categories into the provider log, including for malformed error metadata. */
+export function eventPicturePageDiagnostic(error: unknown): string {
+  if (!(error instanceof EventPictureUnavailableError) || error.pictureStage !== "record_not_on_page") return "";
+  const page = error.pageEvidence;
+  if (!page || !["empty", "partial", "full"].includes(page.size)
+    || !["unselected", "no_owned_rows", "below", "within", "above"].includes(page.target)) return "";
+  return ` history_page=${page.size} history_target=${page.target}`;
+}
+
+/** Compare validated opaque integer IDs exactly, without assuming the response rows are sorted. */
+function missingRecordPage(rows: number, owned: readonly Record<string, unknown>[], recordId?: string): EventPicturePageEvidence {
+  const size = rows === 0 ? "empty" : rows === 50 ? "full" : "partial";
+  if (recordId === undefined) return { size, target: "unselected" };
+  if (!owned.length) return { size, target: "no_owned_rows" };
+  const ids = owned.map(row => BigInt(eventHistoryId(row.record_id))), target = BigInt(recordId);
+  return { size, target: ids.every(id => target < id) ? "below" : ids.every(id => target > id) ? "above" : "within" };
 }
 
 /** Aggregate evidence for one image, excluding its bytes, path and recording ID. */
@@ -238,7 +271,7 @@ export class EventPictureReader {
           if (row.start_time.slice(0, 10) === pending.date) owned.push(row);
         }
         const row = pending.recordId === undefined ? owned[0] : owned.find(v => eventHistoryId(v.record_id) === pending.recordId);
-        if (!row) throw new EventPictureUnavailableError("record_not_on_page");
+        if (!row) throw new EventPictureUnavailableError("record_not_on_page", missingRecordPage(tables[0].payload.length, owned, pending.recordId));
         if (pending.expectedPath !== undefined && row.storage_path !== pending.expectedPath) throw new EventNameHistoryError("invalid_response");
         const path = row.thumb_path;
         if (typeof path !== "string" || path.length > 1024 || !/^\/[A-Za-z0-9._/-]+$/.test(path)
