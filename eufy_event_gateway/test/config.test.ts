@@ -141,6 +141,14 @@ test("HomeBase event picture recovery is a separate authenticated opt-in", () =>
   assert.throws(() => loadConfig({ EUFY_GATEWAY_EXPERIMENTAL_HOMEBASE_EVENT_IMAGES: "yes" }), /true or false/);
 });
 
+test("standalone E50 event pictures are a separate authenticated opt-in", () => {
+  const enabled = { EUFY_GATEWAY_EXPERIMENTAL_E50_EVENT_PICTURES: "true" };
+  assert.equal(loadConfig({}).experimentalE50EventPictures, false);
+  assert.throws(() => loadConfig(enabled), /API_TOKEN/);
+  assert.equal(loadConfig({ ...enabled, EUFY_GATEWAY_API_TOKEN: "x".repeat(32) }).experimentalE50EventPictures, true);
+  assert.throws(() => loadConfig({ EUFY_GATEWAY_EXPERIMENTAL_E50_EVENT_PICTURES: "yes" }), /true or false/);
+});
+
 test("S340 smoothing is an explicit default-off authenticated playback option", () => {
   assert.equal(loadConfig({}).experimentalS340SmoothLive, false);
   assert.throws(() => loadConfig({ EUFY_GATEWAY_EXPERIMENTAL_S340_SMOOTH_LIVE: "true" }), /requires EUFY_GATEWAY_API_TOKEN/);

@@ -251,6 +251,9 @@ export interface EufyProviderConfig {
   /** Opt-in exact-record thumbnail recovery after a terminal cloud HTTP404. */
   readonly experimentalHomeBaseEventImages?: boolean;
 
+  /** Opt-in person-alert pictures using only the standalone E50's delivered link. */
+  readonly experimentalE50EventPictures?: boolean;
+
   /** Admit only bounded, exact-visit late names on the observed T8210/HomeBase 3 route. */
   readonly experimentalHomeBaseEventNames?: boolean;
   readonly experimentalNvrRegion?: "auto" | "us" | "eu" | "ie";
@@ -6390,6 +6393,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
     const manifests = devices.map((device) => describeCameraCapabilities(device, {
       eventProfile: eventProfiles.get(device.serial) ?? null,
+      e50EventPictures: this.#e50EventPicturesAdmitted(device),
       doorbellSupported: isDoorbellDevice(device),
       streamSupported: isPpcsStreamSupported(device, this.#devices, dskPeerSerials) || this.#doorbellRtcBinding(device),
       routeReady: isPpcsRouteReady(device, this.#devices, dskPeerSerials) || this.#doorbellRtcBinding(device),
@@ -6801,6 +6805,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     this.#syncNvrModeObserver();
     events.cameraCapabilities(devices.map((device) => describeCameraCapabilities(device, {
       eventProfile: eventProfiles.get(device.serial) ?? null,
+      e50EventPictures: this.#e50EventPicturesAdmitted(device),
       doorbellSupported: isDoorbellDevice(device),
       streamSupported: isPpcsStreamSupported(device, this.#devices, dskPeers) || this.#doorbellRtcBinding(device),
       routeReady: isPpcsRouteReady(device, this.#devices, dskPeers) || this.#doorbellRtcBinding(device),
@@ -7072,6 +7077,15 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const baseline = typeof device.reads.motionDetectionEnabled === "boolean" ? "reported"
       : device.paramTypes.includes(6040) ? "invalid" : "missing";
     return `route=${route} role=${role} readback=${baseline}`;
+  }
+
+  /** Admit picture links only for a standalone E50 with a current privileged account binding. */
+  #e50EventPicturesAdmitted(device: MegaInventoryDevice): boolean {
+    if (!this.config.experimentalE50EventPictures || !this.config.apiAuthenticationConfigured
+      || !isE50(device) || device.parentSerial !== device.serial) return false;
+    const memberUserId = (device.memberType === 1 || device.memberType === 2) ? device.memberUserId : null;
+    return Boolean((device.adminUserId && this.#client.isAuthenticatedUser(device.adminUserId))
+      || (memberUserId && this.#client.isAuthenticatedUser(memberUserId)));
   }
 
   /** Publish cloud inventory and the observed alert without opening camera media or control paths. */
@@ -8158,9 +8172,13 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     );
     if (this.#locks?.acceptPushHint(event)) return;
     if (e50) {
-      if (e50PersonAccepted && this.#pushDeduplicator.observe(
-        event.cameraSerial, event.eventId, event.eventType, false,
-      ).handleState) events.person(event.cameraSerial, true, null);
+      if (!e50PersonAccepted) return;
+      const admitPicture = this.#e50EventPicturesAdmitted(device) && Boolean(event.eventId);
+      const delivery = this.#pushDeduplicator.observe(event.cameraSerial, event.eventId, event.eventType,
+        admitPicture && event.pictureUrl !== null);
+      if (delivery.handleState) events.person(event.cameraSerial, true, null);
+      if (admitPicture && delivery.handleState) this.#claimPushPicture(event, device, device, false);
+      if (delivery.retainPicture) this.#queuePushSnapshot(events, event);
       return;
     }
     if (device && isT8442Camera(device) && event.stationSerial !== (device.parentSerial || device.serial)) return;
@@ -8197,22 +8215,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         || cameraDetectionKind(event.eventType) !== null
         || event.eventType === 1 && genericSecurityDetectionKinds(event).length > 0
         || (this.config.experimentalHomeBaseEventNames || historyOnlyPicture) && isDoorbellDevice(device) && doorbellPush === "press")) {
-      const previous = this.#pictureOwners.get(device.serial);
-      const olderVisit = previous && this.#pictureOwnerCurrent(previous) && previous.event.recording && event.recording
-        && event.recording.triggerMilliseconds < previous.event.recording.triggerMilliseconds;
-      if (!olderVisit) {
-        this.#pictureOwners.get(device.serial)?.controller.abort();
-        this.#pictureOwners.delete(device.serial);
-        const route = ppcsStreamRoute(device, this.#devices);
-        const parent = route?.peer ?? this.#devices.get(device.parentSerial) ?? device;
-        const historyEligible = supportsEventPictureHistory(device, route, true) && event.stationSerial === route!.peer.serial;
-        this.#pictureOwners.set(device.serial, { event, controller: new AbortController(), generation: this.#startupGeneration,
-          device, parent, historyEligible });
-        if (this.#pictureOwners.size > 256) {
-          const first = this.#pictureOwners.keys().next().value!;
-          this.#pictureOwners.get(first)?.controller.abort(); this.#pictureOwners.delete(first);
-        }
-      }
+      const route = ppcsStreamRoute(device, this.#devices);
+      const parent = route?.peer ?? this.#devices.get(device.parentSerial) ?? device;
+      const historyEligible = supportsEventPictureHistory(device, route, true) && event.stationSerial === route!.peer.serial;
+      this.#claimPushPicture(event, device, parent, historyEligible);
     }
     if (isE21(device)) {
       if (careKind !== null && event.stationSerial === (device.parentSerial || device.serial)) {
@@ -8593,13 +8599,30 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     this.#pushSnapshotQueues.clear();
   }
 
+  /** Assign image work to this visit and stop any image read it replaces. */
+  #claimPushPicture(event: MegaPushEvent, device: MegaInventoryDevice, parent: MegaInventoryDevice, historyEligible: boolean): void {
+    const previous = this.#pictureOwners.get(device.serial);
+    if (previous && this.#pictureOwnerCurrent(previous) && previous.event.recording && event.recording
+      && event.recording.triggerMilliseconds < previous.event.recording.triggerMilliseconds) return;
+    previous?.controller.abort();
+    this.#pictureOwners.delete(device.serial);
+    this.#pictureOwners.set(device.serial, { event, controller: new AbortController(), generation: this.#startupGeneration,
+      device, parent, historyEligible });
+    if (this.#pictureOwners.size > 256) {
+      const first = this.#pictureOwners.keys().next().value!;
+      this.#pictureOwners.get(first)?.controller.abort();
+      this.#pictureOwners.delete(first);
+    }
+  }
+
   /** Require the current accepted visit, original inventory binding and provider lifetime. */
   #pictureOwnerCurrent(owner: PushPictureOwner): boolean {
     return !owner.controller.signal.aborted && owner.generation === this.#startupGeneration
       && this.#pictureOwners.get(owner.device.serial) === owner && !this.#rtcPreparation.gated
       && !!this.#devices.get(owner.device.serial) && !!this.#devices.get(owner.parent.serial)
       && !inventoryBindingChanged(owner.device, this.#devices.get(owner.device.serial)!)
-      && !inventoryBindingChanged(owner.parent, this.#devices.get(owner.parent.serial)!);
+      && !inventoryBindingChanged(owner.parent, this.#devices.get(owner.parent.serial)!)
+      && (!isE50(owner.device) || this.#e50EventPicturesAdmitted(this.#devices.get(owner.device.serial)!));
   }
 
   /**
@@ -8730,6 +8753,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (owner && !(owner.event === event || event.eventId !== null && owner.event.eventId === event.eventId
       && owner.event.eventType === event.eventType && (!owner.event.recording
         || owner.event.recording.id === event.recording?.id && owner.event.recording.storagePath === event.recording.storagePath))) return;
+    const device = this.#devices.get(event.cameraSerial);
+    if (device && isE50(device) && !owner) return;
     const previous = this.#pushSnapshotQueues.get(event.cameraSerial) ?? Promise.resolve();
     const current = previous.then(async () => {
       if (generation !== this.#startupGeneration || owner && !this.#pictureOwnerCurrent(owner)) return;
@@ -8782,8 +8807,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         events.snapshot(event.cameraSerial, picture.data, "image/jpeg");
         logger.info("push_snapshot_retained", `Eufy push snapshot retained request_style=${recovered ? "homebase_recording" : "authenticated"}`);
       }
+      if (device && isE50(device)) logger.info("e50_event_picture", `result=${picture ? "retained" : "unavailable"}`);
     }).catch((error: unknown) => {
       if (generation !== this.#startupGeneration || owner && !this.#pictureOwnerCurrent(owner)) return;
+      if (device && isE50(device)) logger.info("e50_event_picture", "result=fetch_failed");
       logger.warn("push_snapshot_unavailable", `Eufy push snapshot unavailable: ${safeError(error)} request_style=authenticated`);
     });
     this.#pushSnapshotQueues.set(event.cameraSerial, current);

@@ -127,6 +127,7 @@ export function describeCameraCapabilities(device: CapabilityInventoryRow, optio
   readonly routeReady?: boolean;
   readonly homeBaseAttached?: boolean;
   readonly standaloneNightVisionSupported?: boolean;
+  readonly e50EventPictures?: boolean;
   readonly eventProfile?: CameraEventProfileDecision | null;
 }): CameraCapabilityManifest {
   if (isCareBabyMonitor(device)) {
@@ -151,7 +152,7 @@ export function describeCameraCapabilities(device: CapabilityInventoryRow, optio
   if (acceptedAsCamera) {
     if (!e50) capabilities.push({ id: "motion", kind: "event", unit: null, evidence: "gateway" });
     capabilities.push({ id: "person", kind: "event", unit: null, evidence: "gateway" });
-    if (!e50) capabilities.push({ id: "retainedImage", kind: "image", unit: null, evidence: "gateway" });
+    if (!e50 || options.e50EventPictures) capabilities.push({ id: "retainedImage", kind: "image", unit: null, evidence: "gateway" });
     if (!e50 && options.doorbellSupported) capabilities.push({ id: "doorbellPress", kind: "event", unit: null, evidence: "gateway" });
     if (!e50 && options.streamSupported) capabilities.push({ id: "liveVideo", kind: "stream", unit: null, evidence: "ppcs-route" });
 
@@ -172,6 +173,11 @@ export function describeCameraCapabilities(device: CapabilityInventoryRow, optio
     return entry.id === "camera.night_vision" && options.homeBaseAttached !== true && options.standaloneNightVisionSupported !== true
       ? { ...row, offerable: false }
       : row;
+  });
+  if (e50 && options.e50EventPictures) matrix.push({
+    id: "camera.retained_image", family: "image", kind: "media", reportedParamIds: [],
+    deviceEvidence: "gateway-baseline", gatewaySupport: "implemented", offerable: true,
+    note: "Opt-in pictures from attributed standalone person alerts. Hardware remains unconfirmed.",
   });
   const mapped = new Set(CAMERA_CAPABILITY_CORE.flatMap(({ evidenceParamIds }) => evidenceParamIds));
   const unmapped = device.paramTypes.filter((id) => !mapped.has(id));

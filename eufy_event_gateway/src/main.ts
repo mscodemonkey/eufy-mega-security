@@ -114,6 +114,7 @@ if (config.provider === "simulated") {
     experimentalCloudRecordings: config.experimentalCloudRecordings,
     experimentalEventImageRequest: config.experimentalEventImageRequest,
     experimentalHomeBaseEventImages: config.experimentalHomeBaseEventImages,
+    experimentalE50EventPictures: config.experimentalE50EventPictures,
     experimentalHomeBaseEventNames: config.experimentalHomeBaseEventNames,
     experimentalNvrRegion: config.experimentalNvrRegion,
     ...(eventImageCapture ? { eventImageCapture } : {}),
