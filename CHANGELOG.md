@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.323
+
+- Retain monotonic video-command and output gap timings in stream-close diagnostics, including the commands received during the longest output pause. This helps investigate intermittent live-view gaps without retaining media or changing playback policy.
+
 ## 0.1.322
 
 - Add an opt-in trial for event pictures from standalone SoloCam E50 person alerts. Enable Experimental SoloCam E50 event pictures to test it. Owner or administrator access is required. Physical E50 picture delivery remains unconfirmed.
