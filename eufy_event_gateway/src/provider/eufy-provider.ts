@@ -4924,7 +4924,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       let result: ModelControlTrialResult;
       if (request.action === "spotlightState") {
         failureStage = "initial_read";
-        const params = await owned.readCameraInfo("c35-spotlight-state");
+        const params = await owned.readCameraInfo(device.model === "T8110" ? "c35-spotlight-state" : undefined);
         checkOwnership();
         const value = safeInventoryReads(params, device.deviceType, device.model,
           !route.homeBaseAttached && device.channel === 0).spotlightEnabled;

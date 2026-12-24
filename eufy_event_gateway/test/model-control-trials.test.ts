@@ -17,7 +17,7 @@ const c37: ModelControlRoute = { ...direct, model: "T814X", deviceType: 10037, p
 const transaction = 1_800_000_000_000;
 
 test("C37 trials keep one-click movement and manual light separate from the spotlight master", () => {
-  assert.deepEqual(modelControlTrialActions(c37), ["ptz", "spotlight", "aiTracking"]);
+  assert.deepEqual(modelControlTrialActions(c37), ["ptz", "spotlight", "aiTracking", "spotlightState"]);
   for (const patch of [{ model: "T814XS" }, { deviceType: 10039 }, { channel: 1 },
     { selfPeer: false }, { homeBaseAttached: true }, { peerModel: "T814XS" }]) {
     assert.deepEqual(modelControlTrialActions({ ...c37, ...patch }), []);

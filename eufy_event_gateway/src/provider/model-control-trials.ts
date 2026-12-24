@@ -203,7 +203,7 @@ export function modelControlTrialActions(route: ModelControlRoute): readonly Mod
   }
   if (!route.selfPeer || route.channel !== 0) return [];
   if (route.model === "T8110" && route.deviceType === 10035 && route.peerModel === "T8110") return ["spotlight", "spotlightState"];
-  if (route.model === "T814X" && route.deviceType === 10037 && route.peerModel === "T814X") return ["ptz", "spotlight", "aiTracking"];
+  if (route.model === "T814X" && route.deviceType === 10037 && route.peerModel === "T814X") return ["ptz", "spotlight", "aiTracking", "spotlightState"];
   if (route.model === "T8425" && route.deviceType === 47 && route.peerModel === "T8425") return ["ptz"];
   if (route.model === "T8170" && route.deviceType === 48 && route.peerModel === "T8170") {
     return isStandaloneS340ManualLightTrialRoute(route) ? ["alarmState", "manualLight"] : ["alarmState"];
