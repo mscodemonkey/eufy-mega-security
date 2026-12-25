@@ -277,7 +277,7 @@ export class DoorbellRtcSession {
       throw new DoorbellRtcError("call", "station_mismatch");
     }
     if (inner.channelId !== 0) throw new DoorbellRtcError("call", "channel_mismatch");
-    if (inner.dataType === "hangup") throw new DoorbellRtcError("call", "signalling_hangup");
+    if (inner.dataType === "hangup") throw new DoorbellRtcError(this.#stage, "signalling_hangup");
     const data = record(inner.data, "call");
     if (inner.dataType === "call") {
       this.#callProgress = data.status === 100 ? "pending" : data.status === 200 ? "accepted"
