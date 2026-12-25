@@ -15,6 +15,7 @@ const ADMISSION_REASONS = [
   "owner_binding_unavailable", "owner_account_required", "station_route_unavailable",
   "identity_unavailable", "connection_key_unavailable", "ambiguous_inventory",
   "inventory_changed", "operation_unavailable", "query_counter_exhausted",
+  "timezone_unavailable", "firmware_unsupported",
 ] as const;
 
 /** Finite, value-free explanations of an existing read-only admission check. */
@@ -36,20 +37,50 @@ export class T85V0StatusError extends Error {
   /**
    * @param boundary The last active read step, distinct from the failure category.
    * @param query Fixed progress copied from the owned query at failure.
+   * @param detail Closed standalone-lock facts that stay useful when no reading arrives.
    */
   constructor(readonly stage: T85V0StatusStage, reason?: T85V0AdmissionReason,
-    readonly boundary?: T85V0StatusBoundary, readonly query?: PpcsQueryEvidence) {
+    readonly boundary?: T85V0StatusBoundary, readonly query?: PpcsQueryEvidence,
+    readonly detail?: LockStatusFailureDetail) {
     super(stage);
     this.name = "T85V0StatusError";
     if (stage === "admission" && reason !== undefined && ADMISSION_REASONS.includes(reason)) this.reason = reason;
   }
 }
 
+/** Vendor membership of the signed-in account on one lock, never inferred from the owner's identity. */
+export type LockAccountRole = "owner" | "admin" | "guest" | "unknown";
+
+/** Protection the lock actually accepted for this connection, recorded because later work depends on it. */
+export type LockStatusProtection = "clear" | "level2";
+
+/** Value-free context attached to a failed standalone read. */
+export interface LockStatusFailureDetail {
+  readonly accountRole?: LockAccountRole;
+  readonly protection?: LockStatusProtection;
+
+  /** Signed result returned by the lock for the read itself. Zero never appears here. */
+  readonly deviceCode?: number;
+}
+
+/** Accept only the closed role names before one reaches a response or log. */
+export function isLockAccountRole(value: unknown): value is LockAccountRole {
+  return value === "owner" || value === "admin" || value === "guest" || value === "unknown";
+}
+
 /** Keep the existing failure prefix and append only fixed read progress for support. */
 export function t85v0StatusFailureSummary(failure: T85V0StatusError): string {
   const boundary = ["inventory", "connection_key", "connect", "protection", "reply", "confirmation"].includes(failure.boundary ?? "")
     ? ` boundary=${failure.boundary}` : "";
-  return `stage=${failure.stage}${failure.reason ? ` reason=${failure.reason}` : ""}${boundary}${ppcsQueryEvidenceSummary(failure.query)}`;
+  return `stage=${failure.stage}${failure.reason ? ` reason=${failure.reason}` : ""}${boundary}${detailSummary(failure.detail)}${ppcsQueryEvidenceSummary(failure.query)}`;
+}
+
+/** Format only closed names and one bounded integer. */
+function detailSummary(detail: LockStatusFailureDetail | undefined): string {
+  if (!detail) return "";
+  return `${isLockAccountRole(detail.accountRole) ? ` account_role=${detail.accountRole}` : ""}`
+    + `${detail.protection === "clear" || detail.protection === "level2" ? ` protection=${detail.protection}` : ""}`
+    + `${Number.isInteger(detail.deviceCode) && Math.abs(detail.deviceCode!) <= 0x7fffffff ? ` device_code=${detail.deviceCode}` : ""}`;
 }
 
 /** Private, provider-validated child and account binding for this one query. */
@@ -62,8 +93,12 @@ export interface T85V0StatusIdentity {
 /** Source-derived readings require comparison with the existing physical state. */
 export interface T85V0StatusSummary {
   readonly reportedState: "locked" | "unlocked" | "unknown";
-  readonly batteryPercent: number;
+  readonly batteryPercent: number | null;
   readonly physicalConfirmationRequired: true;
+
+  /** Reported only for standalone locks, whose access rules are still being established. */
+  readonly accountRole?: LockAccountRole;
+  readonly protection?: LockStatusProtection;
 }
 
 /** Reject identities outside the native ASCII derivation before any connection. */
@@ -72,12 +107,19 @@ export function validT85V0StatusIdentity(identity: T85V0StatusIdentity): boolean
     && Number.isInteger(identity.channel) && identity.channel >= 0 && identity.channel <= 254;
 }
 
-/** Build only opcode 34, with a caller-owned unique key time and sequence. */
-export function buildT85V0StatusQuery(identity: T85V0StatusIdentity, keyTime: number, sequence: number, unixTime: number): Buffer {
+/**
+ * Build only opcode 34, with a caller-owned unique key time and sequence.
+ *
+ * The FamiLock app adds a zero A3 field. Working standalone clients send only
+ * the time and account fields, so those callers omit it.
+ */
+export function buildT85V0StatusQuery(identity: T85V0StatusIdentity, keyTime: number, sequence: number, unixTime: number,
+  includeA3 = true): Buffer {
   if (!validT85V0StatusIdentity(identity) || !uint32(keyTime) || !uint32(sequence) || !uint32(unixTime)) throw new T85V0StatusError("admission");
   const timestamp = Buffer.alloc(4); timestamp.writeUInt32LE(unixTime);
   const owner = Buffer.from(identity.accountId, "ascii");
-  const tlv = Buffer.concat([Buffer.from([0xa1, 4]), timestamp, Buffer.from([0xa2, owner.length]), owner, Buffer.from([0xa3, 1, 0])]);
+  const tlv = Buffer.concat([Buffer.from([0xa1, 4]), timestamp, Buffer.from([0xa2, owner.length]), owner,
+    ...(includeA3 ? [Buffer.from([0xa3, 1, 0])] : [])]);
   const aligned = Buffer.alloc(Math.ceil(tlv.length / 16) * 16); tlv.copy(aligned);
   const key = statusKey(identity, keyTime);
   let encrypted: Buffer;
@@ -108,7 +150,12 @@ export function decodeT85V0StatusReply(bytes: Buffer, identity: T85V0StatusIdent
   if (payload.apiCommand !== 6012 || (payload.dev_sn !== undefined && payload.dev_sn !== identity.serial)
     || typeof payload.lock_payload !== "string" || payload.lock_payload.length > 8192
     || !/^(?:[a-fA-F0-9]{2})+$/.test(payload.lock_payload)) throw new T85V0StatusError("malformed");
-  const frame = Buffer.from(payload.lock_payload, "hex");
+  return decodeLockStatusFrame(payload.lock_payload, identity, keyTime);
+}
+
+/** Decode one already correlated opcode-34 answer. Any other opcode or a damaged frame fails closed. */
+export function decodeLockStatusFrame(hex: string, identity: T85V0StatusIdentity, keyTime: number): T85V0StatusSummary {
+  const frame = Buffer.from(hex, "hex");
   if (frame.length < 26 || frame.length > 4096 || frame.readUInt16LE(2) !== frame.length
     || frame[0] !== 0xff || frame[1] !== 9 || frame[4] !== 3 || frame[5] !== 0 || frame[6] !== 2
     || frame.readUInt16BE(7) !== 0x4822 || (frame.length - 10) % 16 !== 0
@@ -122,7 +169,7 @@ export function decodeT85V0StatusReply(bytes: Buffer, identity: T85V0StatusIdent
   finally { key.fill(0); frame.fill(0); }
   try {
     if (!plain.length) throw new T85V0StatusError("malformed");
-    if (plain[0] !== 0) throw new T85V0StatusError("rejected");
+    if (plain[0] !== 0) throw new T85V0StatusError("rejected", undefined, undefined, undefined, { deviceCode: plain.readInt8(0) });
     const fields = new Map<number, Buffer>();
     let offset = 1;
     while (offset < plain.length && plain[offset] !== 0) {
@@ -145,5 +192,6 @@ function statusKey(identity: T85V0StatusIdentity, time: number): Buffer {
 
 function checksum(bytes: Buffer): number { return bytes.reduce((value, byte) => value ^ byte, 0); }
 function uint32(value: unknown): value is number { return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffffff; }
-function replyTime(value: unknown): number | null { return uint32(value) ? value : typeof value === "string" && /^[a-fA-F0-9]{8}$/.test(value) ? Number.parseInt(value, 16) : null; }
+/** Read the key time a reply repeats, as a number or eight hexadecimal digits. */
+export function replyTime(value: unknown): number | null { return uint32(value) ? value : typeof value === "string" && /^[a-fA-F0-9]{8}$/.test(value) ? Number.parseInt(value, 16) : null; }
 function record(value: unknown): Record<string, unknown> | null { return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null; }

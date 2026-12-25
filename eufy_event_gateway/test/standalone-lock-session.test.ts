@@ -1,0 +1,162 @@
+/**
+ * Exercises the standalone lock read through real session framing with a
+ * synthetic peer. Tests own the sockets and assert every command that leaves
+ * the session, so an actuator or settings write would fail them.
+ */
+import assert from "node:assert/strict";
+import { createCipheriv } from "node:crypto";
+import { Socket } from "node:dgram";
+import test, { type TestContext } from "node:test";
+import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
+import type { StandaloneLockQuery } from "../src/provider/standalone-lock-status.js";
+import { T85V0StatusError } from "../src/provider/t85v0-status.js";
+
+const peerAddress = { address: "127.0.0.1", port: 12345 };
+const accountId = "synthetic-account", keyTime = 0x65010203;
+const queries: Record<"classic" | "framed", StandaloneLockQuery> = {
+  classic: { format: "classic", serial: "T8520N2000000001", accountId, timezone: "AEST-10", keyTime },
+  framed: { format: "framed", serial: "T8502N1000000001", accountId, timezone: null, keyTime },
+};
+const refusal = Buffer.alloc(36); refusal.writeInt32LE(-103);
+const settle = async () => { for (let index = 0; index < 5; index++) await new Promise(resolve => setImmediate(resolve)); };
+
+/** Deliver one complete command through the socket listener, optionally from a foreign peer. */
+function deliver(socket: Socket, command: number, payload: Buffer, sequence: number, sign = 0, from = peerAddress): void {
+  const frame = Buffer.alloc(16); frame.write("XZYH"); frame.writeUInt16LE(command, 4); frame.writeUInt32LE(payload.length, 6); frame[13] = sign;
+  const header = Buffer.from([0xf1, 0xd0, 0, 0, 0xd1, 0, 0, 0]); header.writeUInt16BE(sequence, 6);
+  socket.emit("message", Buffer.concat([header, frame, payload]), from);
+}
+
+/** Open one session on a synthetic peer without binding a socket or using the network. */
+async function open(context: TestContext, format: "classic" | "framed", options: { standaloneLockStatus?: boolean } = { standaloneLockStatus: true }) {
+  let socket!: Socket; const sent: Buffer[] = [];
+  context.mock.method(Socket.prototype, "bind", function(this: Socket) {
+    socket = this; queueMicrotask(() => this.emit("message", Buffer.from([0xf1, 0x42, 0, 0]), peerAddress)); return this;
+  });
+  context.mock.method(Socket.prototype, "send", (data: Buffer) => { sent.push(Buffer.from(data)); });
+  context.mock.method(Socket.prototype, "close", function(this: Socket) { return this; });
+  context.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  const query = queries[format];
+  const session = new FirstPartyPpcsSession({ stationSerial: query.serial, p2pDid: "TEST-12345678-TEST", appConnection: "", dskKey: "synthetic",
+    channel: 0, homeBaseAttached: false, cameraModel: format === "classic" ? "T8520" : "T8502", accountId, purpose: "control",
+    maxSeconds: 45, resolveCipherKey: async () => undefined, ...options });
+  await session.start();
+  const commands = () => sent.filter(value => value.subarray(8, 12).toString() === "XZYH");
+  const requests = () => commands().filter(value => value.readUInt16LE(12) === 1350);
+  const body = (index: number) => JSON.parse(requests()[index]!.subarray(24).toString());
+  const start = async () => {
+    const phases: string[] = [];
+    const operation = session.readStandaloneLockStatus(query, () => undefined, phase => phases.push(phase));
+    let error: unknown; const failed = operation.then(() => undefined, value => { error = value; });
+    return { operation, phases, failure: async () => { await failed; assert.ok(error instanceof T85V0StatusError); return error; } };
+  };
+  const reach = async () => { context.mock.timers.tick(50); await settle(); context.mock.timers.tick(1_500); await settle(); };
+  return { session, socket, commands, requests, body, start, reach };
+}
+
+const classicReply = Buffer.from(JSON.stringify({ cmd: 1955, payload: { code: 0, slBattery: "82", slState: "4", trigger: 2 } }));
+
+test("classic lock is queried once in clear after its explicit key refusal", async context => {
+  const peer = await open(context, "classic");
+  try {
+    const { operation, phases } = await peer.start();
+    await settle(); context.mock.timers.tick(5_000); await settle();
+    assert.equal(peer.requests().length, 0, "no query before protection is settled");
+    deliver(peer.socket, 1100, refusal, 0);
+    await peer.reach();
+    assert.equal(peer.requests().length, 1);
+    const wire = peer.requests()[0]!;
+    assert.deepEqual([wire.readUInt16LE(18), wire[20], wire[21]], [1, 0, 0], "version 1, channel 0, no outer encryption");
+    assert.equal(peer.body(0).cmd, 1955);
+    let settled = false; void operation.then(() => { settled = true; });
+    deliver(peer.socket, 1351, classicReply, 1, 0, { address: "127.0.0.2", port: 12345 });
+    deliver(peer.socket, 1350, Buffer.alloc(132), 1);
+    await settle(); assert.equal(settled, false, "acceptance and foreign peers are not answers");
+    deliver(peer.socket, 1351, classicReply, 2);
+    assert.deepEqual(await operation, { reportedState: "locked", batteryPercent: 82, physicalConfirmationRequired: true, protection: "clear" });
+    context.mock.timers.tick(20_000);
+    assert.deepEqual(phases, ["protection", "reply"]);
+    assert.ok(peer.commands().every(value => value.readUInt16LE(12) === 1100 || value.readUInt16LE(12) === 1350));
+    assert.equal(peer.requests().length, 1);
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+test("a refusal inside the level-one envelope is recognised", async context => {
+  const peer = await open(context, "classic");
+  try {
+    const { operation } = await peer.start(); await settle();
+    const cipher = createCipheriv("aes-128-ecb", Buffer.from(queries.classic.serial.slice(-7) + "-12345678"), null); cipher.setAutoPadding(false);
+    const plain = Buffer.alloc(144); plain.writeInt32LE(-103);
+    deliver(peer.socket, 1100, Buffer.concat([cipher.update(plain), cipher.final()]), 0, 1);
+    await peer.reach(); assert.equal(peer.requests().length, 1);
+    deliver(peer.socket, 1351, classicReply, 1);
+    assert.equal((await operation).protection, "clear");
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+test("missing or unrelated key negotiation never falls back to clear", async context => {
+  const peer = await open(context, "classic");
+  try {
+    const { failure } = await peer.start(); await settle();
+    const other = Buffer.alloc(36); other.writeInt32LE(-1); deliver(peer.socket, 1100, other, 0);
+    for (let index = 0; index < 210; index++) { context.mock.timers.tick(50); await settle(); }
+    const error = await failure();
+    assert.equal(error.stage, "timeout"); assert.equal(peer.requests().length, 0);
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+test("ordinary control sessions ignore the refusal and cannot use the lock read", async context => {
+  const peer = await open(context, "classic", {});
+  try {
+    deliver(peer.socket, 1100, refusal, 0);
+    await assert.rejects(peer.session.readStandaloneLockStatus(queries.classic, () => undefined), /admission/);
+    assert.equal(peer.requests().length, 0);
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+test("a silent lock is asked twice and then times out with fixed evidence", async context => {
+  const peer = await open(context, "classic");
+  try {
+    const { failure } = await peer.start(); await settle(); deliver(peer.socket, 1100, refusal, 0); await peer.reach();
+    context.mock.timers.tick(12_000); await settle(); assert.equal(peer.requests().length, 2);
+    context.mock.timers.tick(12_000); await settle();
+    const error = await failure();
+    assert.equal(error.stage, "timeout"); assert.equal(error.boundary, "reply");
+    assert.deepEqual(error.detail, { protection: "clear" }); assert.equal(error.query?.sent, true);
+    assert.equal(peer.requests().length, 2);
+    assert.ok([0, 1].every(index => peer.body(index).cmd === 1955));
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+for (const [name, act, stage] of [
+  ["device refusal", (peer: Awaited<ReturnType<typeof open>>) => { const code = Buffer.alloc(132); code.writeInt32LE(-110); deliver(peer.socket, 1350, code, 1); }, "rejected"],
+  ["session closure", (peer: Awaited<ReturnType<typeof open>>) => peer.session.close(), "cancelled"],
+] as const) test(`standalone read ends on ${name}`, async context => {
+  const peer = await open(context, "classic");
+  try {
+    const { failure } = await peer.start(); await settle(); deliver(peer.socket, 1100, refusal, 0); await peer.reach();
+    act(peer);
+    const error = await failure();
+    assert.equal(error.stage, stage); assert.equal(error.detail?.deviceCode, stage === "rejected" ? -110 : undefined);
+    context.mock.timers.tick(30_000); assert.equal(peer.requests().length, 1);
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+test("framed lock may correct the sequence once and only opcode 34 is sent", async context => {
+  const peer = await open(context, "framed");
+  try {
+    const { failure } = await peer.start(); await settle(); deliver(peer.socket, 1100, refusal, 0); await peer.reach();
+    assert.equal(peer.body(0).payload.seq_num, keyTime);
+    const refused = Buffer.alloc(132); refused.writeInt32LE(-151); deliver(peer.socket, 1350, refused, 1);
+    const mark = Buffer.from(JSON.stringify({ cmd: 1916, payload: { lock_cmd: 34, seq_num: keyTime + 50 } }));
+    deliver(peer.socket, 1351, mark, 2); deliver(peer.socket, 1351, mark, 3);
+    assert.equal(peer.requests().length, 2);
+    assert.equal(peer.body(1).payload.seq_num, keyTime + 51);
+    for (const index of [0, 1]) {
+      assert.equal(peer.body(index).payload.apiCommand, 6012);
+      assert.equal(Buffer.from(peer.body(index).payload.lock_payload, "hex").readUInt16BE(7), 0x4022);
+    }
+    context.mock.timers.tick(12_000);
+    assert.equal((await failure()).stage, "timeout");
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});

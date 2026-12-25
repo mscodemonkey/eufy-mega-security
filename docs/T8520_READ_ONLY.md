@@ -16,7 +16,8 @@ unavailable after six minutes without a successful update.
 
 This profile does not create a lock entity or offer lock, unlock, settings,
 user management, pairing or calibration actions. It does not open a local or
-MQTT connection. Experimental E30 lock controls remain a separate profile.
+MQTT connection by itself. Diagnostics has a separate, manually started
+[direct status check](STANDALONE_LOCK_STATUS_TEST.md). Experimental E30 lock controls remain a separate profile.
 
 To check the result, compare the displayed state and battery with the lock's
 existing state and the Eufy app. Do not operate or change the lock for this

@@ -1,0 +1,62 @@
+# T8520 and T8502 direct status check
+
+This experimental check opens Eufy's direct (P2P) connection to a lock on its own
+Wi-Fi connection and asks for the reported state and battery. It supports the
+T8520, T8520J11 and T8520S (type 51), and the T8502 (type 180). It does not lock,
+unlock, change settings or add a Home Assistant lock control.
+
+It answers three questions that lock control depends on:
+
+- Does the lock answer a direct request from the gateway?
+- Does the connection use a session key, or none?
+- Is the gateway's Eufy account an owner, admin or guest on this lock?
+
+It has not been confirmed on hardware. A timeout is inconclusive.
+
+## Run the check
+
+1. Enable **Experimental model controls** in the app options.
+2. Open **Diagnostics**, load devices and select the lock.
+3. Open **Experimental lock status check**, confirm the read-only consent and
+   choose **Check lock status once**.
+4. Compare the answer with the lock and the Eufy app. Do not operate the lock
+   just for this check.
+
+Share only the displayed summary, or the complete `lock_status_trial_failed` line.
+Neither contains account details or device identifiers.
+
+## What it sends
+
+The gateway checks cloud inventory before connecting, before asking and after the
+answer. A changed account, device or connection ends the check. Eufy may be
+contacted to find and wake the lock.
+
+A T8520 receives command 1955 with the time zone that Eufy already stores for that
+lock. The check refuses to run without that value instead of guessing one. A T8502
+receives encrypted opcode 34, the same status request used for the FamiLock,
+without the FamiLock's extra zero field.
+
+These locks normally decline the session key that cameras use, with result -103.
+The gateway sends the request without that outer protection only after this exact
+refusal. No other failed negotiation has this fallback. The T8502 request
+stays encrypted inside.
+
+One check sends its request at most twice: again if the lock corrects the sequence
+number, or if no answer arrives in 12 seconds. Repeating a read cannot move the lock.
+
+## Limits
+
+- A T8520 whose serial has 8 or 9 as its seventh character is different hardware
+  and is refused.
+- T8502 firmware 2.2.0.0 or later is refused, because it reportedly derives its key
+  differently.
+- An answer sent without a session key is not authenticated by the connection. It
+  is suitable for this diagnostic, but not as the only confirmation of a lock command.
+
+## Sources
+
+The request formats were compared with the MIT-licensed
+[eufy-security-client](https://github.com/bropat/eufy-security-client),
+[python-eufy-home-security](https://github.com/alaraun/python-eufy-home-security),
+[ha-eufy-local-lock](https://github.com/shifthk/ha-eufy-local-lock), and the Apache-2.0-licensed [eufy-sdk](https://github.com/mega-yfue/eufy-sdk).
+No code was copied from them.

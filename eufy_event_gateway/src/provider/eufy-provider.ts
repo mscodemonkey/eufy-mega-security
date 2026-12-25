@@ -36,7 +36,8 @@ import { NvrGuardError, runNvrGuardTrial, type NvrGuardRequest, type NvrGuardSta
 import { nvrGuardTimeZone, type NvrGuardEffective } from "./nvr-guard-schedule.js";
 import { eventPictureUrl } from "./event-picture-url.js";
 import { ppcsQueryEvidenceSummary } from "../stream/ppcs-query-trace.js";
-import { T85V0StatusError, validT85V0StatusIdentity, type T85V0AdmissionReason, type T85V0StatusBoundary, type T85V0StatusSummary } from "./t85v0-status.js";
+import { T85V0StatusError, validT85V0StatusIdentity, type T85V0AdmissionReason, type LockAccountRole, type T85V0StatusBoundary, type T85V0StatusSummary } from "./t85v0-status.js";
+import { framedLockFirmwareSupported, lockAccountRole, lockTimezone, STANDALONE_LOCK_CHANNEL, standaloneLockFormat } from "./standalone-lock-status.js";
 import { LocalMotionCollector, LocalMotionError, type LocalMotionSummary } from "../stream/local-motion-trial.js";
 import { C31IndexError, validateC31IndexWindow, type C31IndexSummary, type C31IndexWindow } from "../stream/c31-recording-index.js";
 import type { E30LockSettingChange, SmartLockState } from "../domain/types.js";
@@ -1505,20 +1506,36 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
 
 
   /**
-   * Read attached FamiLock status under the existing account and an exclusive
-   * parent lease. The app selects the device administrator for the query identity
-   * even on shared access. Fresh inventory and the authenticated session must
+   * Read one lock's status under the existing account and an exclusive station
+   * lease. A FamiLock is reached through its HomeBase 3. An exact standalone
+   * T8520 or T8502 is its own station, and also reports the account's role. The
+   * app selects the device administrator for the query identity even on shared access. Fresh inventory and the authenticated session must
    * remain unchanged throughout this read. No lock operation is admitted here.
    */
   async readT85V0StatusTrial(serial: string, signal: AbortSignal): Promise<T85V0StatusSummary> {
     this.#assertRtcPreparationIdle();
     const device = this.#devices.get(serial), generation = this.#startupGeneration;
     const accountBinding = this.#client.authenticatedBinding();
-    const peer = device ? this.#devices.get(device.parentSerial) : undefined;
+    const standalone = device ? standaloneLockFormat(device) : null;
+    const peer = device ? standalone ? device : this.#devices.get(device.parentSerial) : undefined;
+    let accountRole: LockAccountRole | undefined, timezone: string | null = null;
+    const standaloneReason = (rows: readonly MegaInventoryDevice[], lock: MegaInventoryDevice): T85V0AdmissionReason | null => {
+      if (lock.category !== "eufy_security" || lock.parentSerial && lock.parentSerial !== lock.serial
+        || !lock.p2pDid || !lock.p2pConnection) return "station_route_unavailable";
+      if (standalone === "framed" && !framedLockFirmwareSupported(lock.firmware)) return "firmware_unsupported";
+      if (!lock.adminUserId) return "owner_binding_unavailable";
+      if (!validT85V0StatusIdentity({ serial, accountId: lock.adminUserId, channel: STANDALONE_LOCK_CHANNEL })) return "identity_unavailable";
+      const matches = rows.filter(row => row.serial === serial);
+      if (matches.length !== 1 || rows.some(row => row.serial !== serial && row.parentSerial === serial)) return "ambiguous_inventory";
+      const fresh = matches[0]!;
+      return inventoryBindingChanged(lock, fresh) || fresh.p2pDid !== lock.p2pDid || fresh.p2pConnection !== lock.p2pConnection
+        || fresh.firmware !== lock.firmware ? "inventory_changed" : null;
+    };
     const admissionReason = (rows: readonly MegaInventoryDevice[]): T85V0AdmissionReason | null => {
       if (!accountBinding) return "api_authentication_required";
       if (!accountBinding()) return "inventory_changed";
       if (!device) return "device_unavailable";
+      if (standalone) return standaloneReason(rows, device);
       if (device.model !== "T85V0" || device.deviceType !== 203) return "unsupported_model";
       if (device.channel === null || !Number.isInteger(device.channel) || device.channel < 0 || device.channel > 254) return "channel_unavailable";
       if (!peer || !(peer.model === "T8030" && peer.deviceType === 18) || device.parentSerial === device.serial
@@ -1585,8 +1602,14 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       const inventory = await owned(() => this.#client.inventory(controller.signal));
       if (inventory.devices.filter(row => row.device_sn === serial).length !== 1
         || inventory.devices.filter(row => row.device_sn === station.serial).length !== 1) throw new T85V0StatusError("admission", "ambiguous_inventory");
-      const reason = admissionReason(parseMegaInventory(inventory));
+      const rows = parseMegaInventory(inventory), reason = admissionReason(rows);
+      if (standalone) {
+        const row = rows.find(candidate => candidate.serial === serial);
+        if (row) accountRole = lockAccountRole(row, id => this.#client.isAuthenticatedUser(id));
+        timezone = lockTimezone(inventory.devices.find(candidate => candidate.device_sn === serial)?.time_zone);
+      }
       if (reason) throw new T85V0StatusError("admission", reason);
+      if (standalone === "classic" && !timezone) throw new T85V0StatusError("admission", "timezone_unavailable");
     };
     try {
       await fresh();
@@ -1595,8 +1618,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (!dsk) throw new T85V0StatusError("admission", "connection_key_unavailable");
       session = new FirstPartyPpcsSession({ stationSerial: station.serial, p2pDid: station.p2pDid!,
         appConnection: station.p2pConnection!, localAddress: homeBaseLocalAddress(station, this.config.homeBaseLocalAddresses ?? []), dskKey: dsk.key,
-        channel: device!.channel!, cameraModel: "T85V0", stationModel: station.model,
-        accountId: station.adminUserId!, homeBaseAttached: true, purpose: "control", maxSeconds: 45,
+        channel: standalone ? STANDALONE_LOCK_CHANNEL : device!.channel!, cameraModel: standalone ? device!.model : "T85V0", stationModel: station.model,
+        accountId: station.adminUserId!, homeBaseAttached: !standalone, purpose: "control", maxSeconds: 45,
+        ...(standalone ? { standaloneLockStatus: true } : {}),
         resolveCipherKey: id => this.#resolveCipherKey(id, station) });
       this.#trialSessions.set(station.serial, session);
       const closed = (): void => { if (!finished) { failure ??= new T85V0StatusError("session"); controller.abort(); } };
@@ -1610,12 +1634,16 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (keyTime > 0xffffffff || this.#lockStatusSequence >= 0xffffffff) throw new T85V0StatusError("admission", "query_counter_exhausted");
       this.#lockStatusTime = keyTime;
       const sequence = ++this.#lockStatusSequence;
-      const summary = await owned(() => session!.readT85V0Status({ serial, accountId: device!.adminUserId!, channel: device!.channel! }, keyTime, sequence, current, phase => { boundary = phase; }));
+      const summary = await owned(() => standalone
+        ? session!.readStandaloneLockStatus({ format: standalone, serial, accountId: device!.adminUserId!, timezone, keyTime },
+          current, phase => { boundary = phase; })
+        : session!.readT85V0Status({ serial, accountId: device!.adminUserId!, channel: device!.channel! }, keyTime, sequence, current, phase => { boundary = phase; }));
       boundary = "confirmation"; await fresh(); current();
-      return summary;
+      return standalone ? { ...summary, ...(accountRole ? { accountRole } : {}) } : summary;
     } catch (error) {
       const result = error instanceof T85V0StatusError ? error : failure ?? new T85V0StatusError(controller.signal.aborted ? "cancelled" : "session");
-      throw new T85V0StatusError(result.stage, result.reason, result.boundary ?? boundary, result.query);
+      const detail = standalone ? { ...result.detail, ...(accountRole ? { accountRole } : {}) } : result.detail;
+      throw new T85V0StatusError(result.stage, result.reason, result.boundary ?? boundary, result.query, detail);
     } finally {
       finished = true; clearTimeout(deadline); clearInterval(bindingTimer); signal.removeEventListener("abort", abort);
       controller.abort(); session?.close(); await session?.waitUntilClosed();

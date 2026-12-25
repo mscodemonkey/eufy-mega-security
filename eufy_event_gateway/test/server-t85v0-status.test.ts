@@ -126,3 +126,27 @@ for (const reason of ["api_authentication_required", "feature_disabled", "operat
     } finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
   });
 }
+
+
+for (const role of ["admin", "PRIVATE_ROLE"]) test(`standalone lock response exposes only closed account and connection facts: ${role}`, async context => {
+  const directory = await mkdtemp(join(tmpdir(), "lock-role-"));
+  const logs: string[] = [];
+  context.mock.method(process.stderr, "write", (chunk: unknown) => { logs.push(String(chunk)); return true; });
+  let fail = false;
+  const provider = { readT85V0StatusTrial: async () => {
+    if (fail) throw new T85V0StatusError("rejected", undefined, "reply", undefined, { accountRole: role as never, protection: "clear", deviceCode: -110 });
+    return { ...summary, batteryPercent: null, accountRole: role, protection: role === "admin" ? "clear" : role };
+  } } as unknown as CameraProvider;
+  const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "x".repeat(32), experimentalModelControls: true },
+    new GatewayState(), new SnapshotStore(directory), { hasActiveSession: () => false } as unknown as LiveStreamManager, provider, null);
+  try {
+    await server.listen();
+    const request = () => fetch(`http://127.0.0.1:${server.port}/api/locks/synthetic/status-trial`, { method: "POST", headers, body });
+    assert.deepEqual(await (await request()).json(), { ...summary, batteryPercent: null,
+      ...(role === "admin" ? { accountRole: "admin", protection: "clear" } : {}) });
+    fail = true;
+    assert.deepEqual(await (await request()).json(), { stage: "rejected", ...(role === "admin" ? { accountRole: "admin" } : {}) });
+    assert.ok(logs.some(line => line.includes("device_code=-110")));
+    assert.doesNotMatch(logs.join(""), /PRIVATE_ROLE/);
+  } finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
+});
