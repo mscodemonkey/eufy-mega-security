@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.325
+
+- Correct the failure phase reported when a standalone doorbell disconnects after the gateway has answered its live-view offer. This improves diagnosis and does not fix the underlying missing video.
+
 ## 0.1.324
 
 - Prevent T8420X live view from using a HomeBase storage association as its camera connection, including when no channel conflict is visible in inventory.
