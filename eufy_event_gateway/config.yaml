@@ -1,10 +1,10 @@
-name: Eufy Mega Security
+name: Eufy Mega Security (lock test)
 version: "0.1.323"
 slug: eufy_event_gateway
 description: Event-first Eufy camera bridge for Home Assistant
 url: https://github.com/mscodemonkey/eufy-mega-security
 startup: application
-boot: auto
+boot: manual
 init: false
 arch:
   - aarch64
