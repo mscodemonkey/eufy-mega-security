@@ -85,7 +85,7 @@ test("retains only the device's own reported firmware and hardware metadata", ()
   assert.equal(devices[1]?.hardwareVersion, null);
 });
 
-test("recovers a HomeBase parent from param 40008 with either inventory type representation", () => {
+test("keeps either representation of the T8420X storage association out of live routing", () => {
   for (const stationType of [18, "18"]) {
     const station = "synthetic-station-a";
     const camera = "synthetic-camera-a";
@@ -96,7 +96,9 @@ test("recovers a HomeBase parent from param 40008 with either inventory type rep
     ] });
     const row = devices.find(device => device.serial === camera)!;
     assert.equal(row.parentSerial, station);
+    assert.equal(row.parentFromStorageAssociation, true);
     assert.equal(row.channel, 0);
+    assert.equal(ppcsStreamRoute(row, new Map(devices.map(device => [device.serial, device]))), null);
   }
 });
 
@@ -107,12 +109,13 @@ test("an explicit station_sn wins over a self parent_sn and a conflicting param 
       params: [{ param_type: 40008, param_value: "synthetic-station-c" }] },
   ] });
   assert.equal(devices[0]?.parentSerial, "synthetic-station-b");
+  assert.equal(devices[0]?.parentFromStorageAssociation, undefined);
 });
 
 test("T8420X does not open a HomeBase channel claimed by another camera", () => {
   const devices = parseMegaInventory({ devices: [
-    { device_sn: "floodlight", device_model: "T8420X", device_type: 3, parent_sn: "floodlight",
-      category: "eufy_security", device_channel: 0, params: [{ param_type: 40008, param_value: "base" }] },
+    { device_sn: "floodlight", device_model: "T8420X", device_type: 3, parent_sn: "base",
+      category: "eufy_security", device_channel: 0 },
     { device_sn: "base", device_model: "T8030", device_type: 18,
       category: "eufy_security", p2p_did: "synthetic-id", p2p_conn: "synthetic-peer" },
     { device_sn: "sibling", device_model: "T8171", device_type: 88, parent_sn: "base",
@@ -136,6 +139,16 @@ test("T8420X does not open a HomeBase channel claimed by another camera", () => 
 
   bySerial.set(sibling.serial, { ...sibling, parentSerial: "different-base" });
   assert.equal(isPpcsStreamSupported(floodlight, bySerial, keys), true);
+});
+
+test("a T8420X with a self binding and no storage association still uses its own live peer", () => {
+  const [floodlight] = parseMegaInventory({ devices: [
+    { device_sn: "floodlight", device_model: "T8420X", device_type: 3, parent_sn: "floodlight",
+      category: "eufy_security", device_channel: 0, p2p_did: "synthetic-id", p2p_conn: "synthetic-peer" },
+  ] });
+  const devices = new Map([[floodlight!.serial, floodlight!]]);
+  assert.equal(ppcsStreamRoute(floodlight!, devices)?.peer, floodlight);
+  assert.equal(isPpcsStreamSupported(floodlight!, devices, new Set([floodlight!.serial])), true);
 });
 
 test("param 40008 never overrides an explicit non-self parent", () => {

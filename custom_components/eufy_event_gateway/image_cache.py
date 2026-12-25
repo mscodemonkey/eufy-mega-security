@@ -107,16 +107,9 @@ class CameraImageCache:
                 os.unlink(temporary)
 
 
-def allow_retained_fallback(camera: dict[str, Any], serial: str) -> bool:
-    """Use the gateway as the image authority for the attached T8420X."""
-    station = camera.get("stationSerial")
-    return not (
-        camera.get("model") == "T8420X"
-        and camera.get("deviceType") == 3
-        and isinstance(station, str)
-        and bool(station)
-        and station != serial
-    )
+def allow_retained_fallback(camera: dict[str, Any]) -> bool:
+    """Require gateway validation for T8420X images, including after a route change."""
+    return not (camera.get("model") == "T8420X" and camera.get("deviceType") == 3)
 
 
 def usable_image(data: bytes | None) -> bool:

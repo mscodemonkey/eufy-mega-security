@@ -20,6 +20,9 @@ export interface MegaInventoryDevice {
   readonly name: string;
   readonly model: string;
   readonly parentSerial: string;
+
+  /** True when the floodlight names a HomeBase for storage without an explicit live parent. */
+  readonly parentFromStorageAssociation?: true;
   readonly deviceType: number | null;
   readonly category: string | null;
   readonly channel: number | null;
@@ -214,12 +217,10 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
         ? stationSn
         : parentSn !== "" ? parentSn : stationSn;
 
-    // Some T8420X inventories report a self-parented camera even when it is
-    // physically attached to a HomeBase 3. The station serial is then carried
-    // in the params array as param_type 40008. Use it only for T8420X rows
-    // that have no explicit non-self parent, and only when the referenced
-    // HomeBase 3 is present in the same inventory, so a stale 40008 value
-    // can never re-parent a different camera model or point at a missing hub.
+    let parentFromStorageAssociation = false;
+
+    // Retain the reported storage relationship for inventory consumers while
+    // keeping its origin available to the transport admission check.
     if (model === "T8420X" && (!parentSerial || parentSerial === serial)) {
       if (Array.isArray(value.params)) {
         for (const row of value.params) {
@@ -232,6 +233,7 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
             if (response.devices.some((d: unknown) =>
               isRecord(d) && d.device_sn === station && d.device_model === "T8030" && integer(d.device_type) === 18)) {
               parentSerial = station;
+              parentFromStorageAssociation = true;
             }
           }
           break;
@@ -254,6 +256,7 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
       name: safeValue(value.device_name, 100) ?? model,
       model,
       parentSerial,
+      ...(parentFromStorageAssociation ? { parentFromStorageAssociation: true } : {}),
       deviceType,
       category: safeValue(value.category, 100),
       channel,
@@ -360,6 +363,7 @@ export function mergeInventoryMetadata(existing: MegaInventoryDevice, fresh: Meg
 /** Identify changes that invalidate an already owned camera session or local parameter overlay. */
 export function inventoryBindingChanged(existing: MegaInventoryDevice, fresh: MegaInventoryDevice): boolean {
   return existing.parentSerial !== fresh.parentSerial || existing.channel !== fresh.channel
+    || existing.parentFromStorageAssociation !== fresh.parentFromStorageAssociation
     || existing.model !== fresh.model || existing.deviceType !== fresh.deviceType
     || existing.category !== fresh.category || existing.adminUserId !== fresh.adminUserId;
 }

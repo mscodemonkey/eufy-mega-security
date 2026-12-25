@@ -1161,7 +1161,7 @@ test("a floodlight source cannot publish its first still under a rebound station
     async write(...args: [string, Buffer, string, "live", Date, string?]) {
       writes.push(args[5]);
       return { capturedAt: args[4].toISOString(), contentType: args[2], source: args[3],
-        liveStationSerial: args[5], revision: writes.length };
+        liveRouteStationSerial: args[5], revision: writes.length };
     },
   } as never, { async startStream() {}, async stopStream() {} }, 5, undefined, undefined, () => {
     const stdout = new PassThrough();

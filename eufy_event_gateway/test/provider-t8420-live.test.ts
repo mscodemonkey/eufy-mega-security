@@ -80,14 +80,23 @@ for (const mode of ["empty", "duplicate", "nonstring", "empty-entry", "error", "
   });
 }
 
-for (const when of ["known", "during connection", "during playback"] as const) {
-  test(`rejects a conflicting T8420X camera channel ${when}`, async context => {
-    let conflict = when === "known";
+const blockedRoutes = [
+  ["channel conflict", "known"],
+  ["channel conflict", "during connection"],
+  ["channel conflict", "during playback"],
+  ["storage-only parent", "known"],
+  ["storage-only parent", "during connection"],
+  ["storage-only parent", "during playback"],
+] as const;
+
+for (const [reason, when] of blockedRoutes) {
+  test(`rejects a T8420X ${reason} ${when}`, async context => {
+    let invalid = when === "known";
     const owner = { admin_user_id: "synthetic-owner" };
     const base = { device_sn: "synthetic-base", device_model: "T8030", device_type: 18,
       category: "eufy_security", member: owner, p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic-peer" };
     const floodlight = { device_sn: "floodlight", device_model: "T8420X", device_type: 3,
-      category: "eufy_security", member: owner, device_channel: 0, parent_sn: "floodlight",
+      category: "eufy_security", member: owner, device_channel: 0, parent_sn: base.device_sn,
       params: [{ param_type: 40008, param_value: base.device_sn }] };
     const sibling = { device_sn: "sibling", device_model: "T8171", device_type: 88,
       category: "eufy_security", member: owner, device_channel: 0, parent_sn: base.device_sn };
@@ -100,7 +109,8 @@ for (const when of ["known", "during connection", "during playback"] as const) {
     });
     context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
     context.mock.method(MegaClient.prototype, "inventory", async () => ({
-      devices: [base, floodlight, ...(conflict ? [sibling] : [])],
+      devices: [base, invalid && reason === "storage-only parent" ? { ...floodlight, parent_sn: floodlight.device_sn } : floodlight,
+        ...(invalid && reason === "channel conflict" ? [sibling] : [])],
     }));
     context.mock.method(MegaClient.prototype, "dskKeys", async () => ({
       [base.device_sn]: { key: "synthetic", expiresAt: null },
@@ -137,7 +147,7 @@ for (const when of ["known", "during connection", "during playback"] as const) {
         ? assert.rejects(opening, /channel could not be confirmed/) : opening;
       await connected.promise;
       if (when === "during playback") await opening;
-      conflict = true;
+      invalid = true;
       assert.ok(timers.length);
       timers.at(-1)!();
       await new Promise(resolve => setImmediate(resolve));

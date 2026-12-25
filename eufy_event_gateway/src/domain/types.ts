@@ -67,8 +67,8 @@ export interface SnapshotInfo {
   readonly source: "event" | "live";
   readonly revision: number;
 
-  /** Station bound to a live frame captured after the attached floodlight's channel check. */
-  readonly liveStationSerial?: string;
+  /** Explicit live peer of a floodlight frame captured under the current routing checks. */
+  readonly liveRouteStationSerial?: string;
 }
 
 /** Cloud-reported audio configuration, not proof of physical recording or talkback. */
