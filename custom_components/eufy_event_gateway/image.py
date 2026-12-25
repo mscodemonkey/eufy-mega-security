@@ -94,5 +94,5 @@ class EufyGatewayRetainedImage(EufyGatewayEntity, ImageEntity):
         return await self.coordinator.image_cache.async_image(
             self.serial, "event-image",
             lambda: self.coordinator.client.event_image(self.serial),
-            allow_fallback=allow_retained_fallback(self.camera, self.serial),
+            allow_fallback=allow_retained_fallback(self.camera),
         )
