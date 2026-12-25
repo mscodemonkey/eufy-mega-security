@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.324
+
+- Prevent T8420X live view from using a HomeBase storage association as its camera connection, including when no channel conflict is visible in inventory.
+- Hide older T8420X live pictures until their current camera connection can be verified. Event pictures remain available.
+- Stop an active view if its connection changes to a storage-only association. Correct T8420X live playback still needs confirmation.
+
 ## 0.1.323
 
 - Retain monotonic video-command and output gap timings in stream-close diagnostics, including the commands received during the longest output pause. This helps investigate intermittent live-view gaps without retaining media or changing playback policy.
