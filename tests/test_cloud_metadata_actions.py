@@ -156,6 +156,26 @@ class CloudMetadataTest(unittest.IsolatedAsyncioTestCase):
         return {"id": identity, "startTime": start, "endTime": end, "hasCloudMedia": True,
                 "ownerId": "private-owner", "url": "private-url", "title": "private-title"}
 
+    async def test_saved_event_action_preserves_legacy_and_checks_requested_page(self):
+        """Pass optional paging end to end and reject old or wrong gateway replies."""
+        legacy = {"events": [], "truncated": False}
+        page = {**legacy, "page": 2, "page_size": 300, "has_more": False}
+        self.client._json = AsyncMock(side_effect=[legacy, page, legacy])
+        action = self.namespace["async_list_saved_event_history"]
+        self.assertEqual(await action(self.entity()), legacy)
+        self.assertEqual(await action(self.entity(), 2, 300), page)
+        paths = [call.args[0] for call in self.client._json.await_args_list]
+        self.assertEqual(paths, [
+            "/api/cameras/fixture/saved-event-history",
+            "/api/cameras/fixture/saved-event-history?page=2&page_size=300",
+        ])
+        with self.assertRaisesRegex(RuntimeError, "Update the EMS app"):
+            await action(self.entity(), 2, 300)
+        for options in ({"page": True}, {"page": 0}, {"page": 2001}, {"page_size": 501}):
+            with self.assertRaisesRegex(self.client_module.GatewayClientError, "Invalid saved history page"):
+                await self.client.saved_event_history("fixture", **options)
+        self.assertEqual(self.client._json.await_count, 3)
+
     async def test_client_refuses_bad_inputs_before_http(self):
         """Keep malformed requests outside the authenticated transport."""
         self.client._json = AsyncMock()
@@ -256,7 +276,9 @@ class CloudMetadataTest(unittest.IsolatedAsyncioTestCase):
         history = services[-3]
         self.assertEqual(history.keywords[0].arg, "supports_response")
         self.assertEqual(ast.unparse(history.keywords[0].value), "SupportsResponse.ONLY")
-        self.assertIsNone(history.args[1].value)
+        self.assertEqual(ast.unparse(history.args[1]),
+                         "{vol.Optional('page'): vol.All(int, vol.Range(min=1, max=2000)), "
+                         "vol.Optional('page_size'): vol.All(int, vol.Range(min=1, max=500))}")
         self.assertIn("list_saved_event_history:", yaml)
         for service, field in [(services[-2], "day"), (services[-1], "month")]:
             self.assertEqual(service.keywords[0].arg, "supports_response")

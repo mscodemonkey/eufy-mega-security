@@ -10,10 +10,32 @@ const TABLE = "history_record_info";
 const STATION_CHANNEL = 255;
 const NOTIFY_CHANNEL = 2;
 const ROW_LIMIT = 2000;
-const RESULT_LIMIT = 100;
+const DEFAULT_PAGE_SIZE = 100;
+const MAX_PAGE_SIZE = 500;
 const DOCUMENT_LIMIT = 4 * 1024 * 1024;
 const ZSTD_MAGIC = 0xfd2fb528;
 let lastTransaction = 0;
+
+/**
+ * Select a page from the validated rows of one current-day station response.
+ * Each request reads a fresh response, so page boundaries can shift.
+ */
+export interface NvrSavedEventPage {
+  readonly page: number;
+  readonly page_size: number;
+}
+
+/** Validate explicit paging without changing the station read or legacy response. */
+export function nvrSavedEventPage(query: URLSearchParams): NvrSavedEventPage | undefined {
+  if (query.size === 0) return;
+  const page = query.get("page") ?? "1";
+  const size = query.get("page_size") ?? String(DEFAULT_PAGE_SIZE);
+  if ([...query.keys()].some(key => key !== "page" && key !== "page_size")
+    || query.getAll("page").length > 1 || query.getAll("page_size").length > 1
+    || !/^[1-9][0-9]{0,3}$/.test(page) || !/^[1-9][0-9]{0,2}$/.test(size)
+    || Number(page) > ROW_LIMIT || Number(size) > MAX_PAGE_SIZE) throw new RangeError("Invalid saved history page");
+  return { page: Number(page), page_size: Number(size) };
+}
 
 /** The station's current-day response, projected to the selected camera's saved event times. */
 export interface NvrSavedEventHistory {
@@ -23,6 +45,10 @@ export interface NvrSavedEventHistory {
     readonly trigger_type: number | null;
   }[];
   readonly truncated: boolean;
+  /** Present for explicit paging and reports additional selected-camera rows in this response. */
+  readonly has_more?: boolean;
+  readonly page?: number;
+  readonly page_size?: number;
 }
 
 /** Reserve a distinct epoch-shaped transaction across concurrent or successive station calls. */
@@ -47,7 +73,7 @@ export function nvrSavedEventRequest(account: string, segment: number, transacti
 }
 
 /** Match the notify's transaction, ignoring unrelated messages and preserving only checked event fields. */
-export function nvrSavedEventReply(bytes: Buffer, transportChannel: number, transaction: string, camera: string): NvrSavedEventHistory | undefined {
+export function nvrSavedEventReply(bytes: Buffer, transportChannel: number, transaction: string, camera: string, paging?: NvrSavedEventPage): NvrSavedEventHistory | undefined {
   if (transportChannel !== NOTIFY_CHANNEL || bytes.length < 4 || bytes.length > DOCUMENT_LIMIT) return;
   let body: unknown;
   try {
@@ -72,5 +98,12 @@ export function nvrSavedEventReply(bytes: Buffer, transportChannel: number, tran
     events.push({ local_start_time: iso.slice(0, 19), utc_start_time: recordTime(start, row.time_zone), trigger_type: trigger });
   }
   events.sort((a, b) => b.local_start_time.localeCompare(a.local_start_time));
-  return { events: events.slice(0, RESULT_LIMIT), truncated: events.length > RESULT_LIMIT || body.data.length === ROW_LIMIT };
+  const size = paging?.page_size ?? DEFAULT_PAGE_SIZE;
+  const start = paging ? (paging.page - 1) * size : 0;
+  const hasMore = events.length > start + size;
+  return {
+    events: events.slice(start, start + size),
+    truncated: hasMore || body.data.length === ROW_LIMIT,
+    ...(paging && { ...paging, has_more: hasMore }),
+  };
 }

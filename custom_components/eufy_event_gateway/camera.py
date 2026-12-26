@@ -244,7 +244,10 @@ async def async_setup_entry(
 
     platform.async_register_entity_service(
         "list_saved_event_history",
-        None,
+        {
+            vol.Optional("page"): vol.All(int, vol.Range(min=1, max=2000)),
+            vol.Optional("page_size"): vol.All(int, vol.Range(min=1, max=500)),
+        },
         "async_list_saved_event_history",
         supports_response=SupportsResponse.ONLY,
     )
@@ -393,10 +396,12 @@ class EufyGatewayCamera(EufyGatewayEntity, Camera):
         except Exception:
             return {"unavailable": True}
 
-    async def async_list_saved_event_history(self) -> dict[str, Any]:
-        """Return this camera's event timestamps without opening video."""
+    async def async_list_saved_event_history(
+        self, page: int | None = None, page_size: int | None = None
+    ) -> dict[str, Any]:
+        """Return a page of this camera's event timestamps without opening video."""
         try:
-            return await self.coordinator.client.saved_event_history(self.serial)
+            return await self.coordinator.client.saved_event_history(self.serial, page=page, page_size=page_size)
         except GatewayClientError as error:
             raise HomeAssistantError(str(error)) from None
 
