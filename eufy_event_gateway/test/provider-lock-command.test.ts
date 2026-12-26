@@ -22,7 +22,7 @@ const base = { device_sn: "T8520N2000000001", device_name: "Lock", device_model:
 type State = "locked" | "unlocked" | "unknown";
 
 const cases: { name: string; row?: Record<string, unknown>; later?: Record<string, unknown>; enabled?: boolean; keyFails?: boolean; states?: (State | Error)[];
-  protection?: "clear" | "level1"; answer?: number | null; outcome?: string; after?: State; reason?: string; sent: boolean }[] = [
+  protection?: "clear" | "level1"; answer?: number | null; outcome?: string; after?: State; reason?: string; userName?: string; sent: boolean }[] = [
   { name: "confirmed by a new reading", states: ["unlocked", "locked"], answer: 0, outcome: "confirmed", after: "locked", sent: true },
   { name: "owner membership", row: { member: { ...member, member_type: 2 } }, states: ["unlocked", "locked"], answer: 0, outcome: "confirmed", after: "locked", sent: true },
   { name: "already there", states: ["locked"], outcome: "already", after: "locked", sent: false },
@@ -35,7 +35,10 @@ const cases: { name: string; row?: Record<string, unknown>; later?: Record<strin
   { name: "guest", row: { member: { ...member, member_type: 0 } }, reason: "administrator_required", sent: false },
   { name: "another member", row: { member: { ...member, member_user_id: "other" } }, reason: "administrator_required", sent: false },
   { name: "membership removed after the first reading", states: ["unlocked"], later: { member: { ...member, member_type: 0 } }, sent: false },
-  { name: "no member number", row: { member: { ...member, short_user_id: undefined } }, reason: "member_identity_unavailable", sent: false },
+  { name: "no member number", row: { member: { ...member, short_user_id: undefined } }, reason: "member_number_missing", sent: false },
+  { name: "unusable member number", row: { member: { ...member, short_user_id: "3" } }, reason: "member_number_unusable", sent: false },
+  { name: "no member name", row: { member: { ...member, nick_name: undefined } }, states: ["unlocked", "locked"], answer: 0, outcome: "confirmed", after: "locked", userName: "synthetic", sent: true },
+  { name: "blank member name", row: { member: { ...member, nick_name: " " } }, states: ["unlocked", "locked"], answer: 0, outcome: "confirmed", after: "locked", userName: "synthetic", sent: true },
   { name: "no lock key", keyFails: true, reason: "lock_key_unavailable", sent: false },
   { name: "T8502", row: { device_sn: "T8502N1000000001", device_model: "T8502", device_type: 180, main_sw_version: "2.1.1.1" }, reason: "unsupported_model", sent: false },
   { name: "T8520P", row: { device_sn: "T8520N8000000001" }, reason: "unsupported_model", sent: false },
@@ -62,10 +65,10 @@ for (const item of cases) test(`T8520 command: ${item.name}`, async context => {
     return { reportedState: state, batteryPercent: 60, physicalConfirmationRequired: true as const, protection: item.protection ?? "clear" as const };
   });
   const command = context.mock.method(FirstPartyPpcsSession.prototype, "commandClassicLock",
-    async (_identity: unknown, _command: unknown, _sequence: number, current: () => void, sent: () => void) => {
-      current(); sent(); return { resultCode: item.answer!, reported: false };
+    async (identity: { userName: string }, _command: unknown, _sequence: number, current: () => void, sent: () => void) => {
+      assert.equal(identity.userName, item.userName ?? "Someone"); current(); sent(); return { resultCode: item.answer!, reported: false };
     });
-  const provider = new EufyProvider({ username: "synthetic", password: "synthetic", country: "AU", persistentDirectory: directory,
+  const provider = new EufyProvider({ username: "synthetic@example.invalid", password: "synthetic", country: "AU", persistentDirectory: directory,
     maxStreamSeconds: 120, experimentalModelControls: true, experimentalLockControl: item.enabled !== false });
   try {
     await provider.start(new Proxy({}, { get: () => () => undefined }) as unknown as ProviderEvents);

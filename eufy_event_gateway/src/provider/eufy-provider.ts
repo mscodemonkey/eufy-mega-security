@@ -1634,10 +1634,16 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         timezone = lockTimezone(source?.time_zone);
         const member = source?.member as Record<string, unknown> | undefined;
         shortUserId = typeof member?.short_user_id === "string" ? member.short_user_id : "";
-        userName = typeof member?.nick_name === "string" ? member.nick_name : "";
+
+        // The lock only shows this name in its history. Shared members may have none, so use the E30 fallback.
+        userName = typeof member?.nick_name === "string" && member.nick_name.trim() ? member.nick_name.trim().slice(0, 128)
+          : this.config.username.split("@")[0] || "Home Assistant";
       }
       if (reason) throw new T85V0StatusError("admission", reason);
       if (command && accountRole !== "admin" && accountRole !== "owner") throw new T85V0StatusError("admission", "administrator_required");
+      if (command && !/^[a-f0-9]{4}$/i.test(shortUserId)) {
+        throw new T85V0StatusError("admission", shortUserId ? "member_number_unusable" : "member_number_missing");
+      }
       if (standalone === "classic" && !timezone) throw new T85V0StatusError("admission", "timezone_unavailable");
     };
     try {
@@ -1650,7 +1656,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         try { publicKey = await owned(() => this.#client.lockPublicKey(serial, controller.signal)); }
         catch (error) { throw error instanceof T85V0StatusError ? error : failure ?? new T85V0StatusError("admission", "lock_key_unavailable"); }
         if (!validClassicLockCommandIdentity({ serial, accountId: device!.adminUserId!, shortUserId, userName, publicKey })) {
-          throw new T85V0StatusError("admission", "member_identity_unavailable");
+          throw new T85V0StatusError("admission", "lock_key_unavailable");
         }
       }
       session = new FirstPartyPpcsSession({ stationSerial: station.serial, p2pDid: station.p2pDid!,

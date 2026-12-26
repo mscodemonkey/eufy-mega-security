@@ -23,6 +23,7 @@ the T8502, whose lock and unlock values are reversed.
 ## What it does
 
 The gateway checks that the signed-in Eufy account is an owner or admin of the lock.
+Your profile name on that lock goes with the command, because the lock's history shows who used it. If Eufy sends no name, the gateway uses the part of its sign-in email before the @.
 It reads the lock first, and sends nothing if the lock is already in that state or its
 state is unknown. It sends one command, then reads the lock again. Only that second
 reading can produce "Confirmed".

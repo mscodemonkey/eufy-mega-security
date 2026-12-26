@@ -16,7 +16,7 @@ const ADMISSION_REASONS = [
   "identity_unavailable", "connection_key_unavailable", "ambiguous_inventory",
   "inventory_changed", "operation_unavailable", "query_counter_exhausted",
   "timezone_unavailable", "firmware_unsupported",
-  "administrator_required", "member_identity_unavailable", "lock_key_unavailable", "current_state_unknown",
+  "administrator_required", "member_number_missing", "member_number_unusable", "lock_key_unavailable", "current_state_unknown",
 ] as const;
 
 /** Finite, value-free explanations of an existing read-only admission check. */
