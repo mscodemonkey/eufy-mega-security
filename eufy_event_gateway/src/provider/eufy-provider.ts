@@ -71,7 +71,7 @@ import { decodeEventImage, eventImageIdentity, isJpeg } from "../mega/image.js";
 import { EventImageKeyLookupError, EventImageKeyUnavailableError } from "../mega/event-image-key-error.js";
 import { parseV8EventImage, decodeV8EventImage } from "../mega/v8-image.js";
 import { MegaPushReceiver, type MegaPushEvent } from "../mega/push.js";
-import type { NvrSavedEventHistory } from "../stream/nvr-saved-event-history.js";
+import type { NvrSavedEventHistory, NvrSavedEventPage } from "../stream/nvr-saved-event-history.js";
 import { CloudRecordingError } from "../stream/cloud-recordings.js";
 import { DoorbellRtcSession } from "../stream/doorbell-rtc-session.js";
 import { DoorbellRtcError } from "../stream/doorbell-rtc-offer.js";
@@ -3211,7 +3211,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   }
 
   /** Read the selected owner's current-day T8417 history under an exclusive T9000 lease. */
-  async readNvrSavedEventHistory(serial: string, signal: AbortSignal): Promise<NvrSavedEventHistory> {
+  async readNvrSavedEventHistory(serial: string, signal: AbortSignal, paging?: NvrSavedEventPage): Promise<NvrSavedEventHistory> {
     this.#assertRtcPreparationIdle();
     const release = this.#reserveNvrTrial(serial, signal, true, true, null, true);
     const entry = this.#nvrTrials.get(serial)!;
@@ -3233,7 +3233,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     };
     try {
       await checkFreshInventory();
-      const result = await (await this.#nvrTrialSession(serial)).readSavedEventHistory();
+      const result = await (await this.#nvrTrialSession(serial)).readSavedEventHistory(paging);
       await checkFreshInventory();
       return result;
     } finally { await release(); }
