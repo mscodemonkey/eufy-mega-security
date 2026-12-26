@@ -9,7 +9,7 @@ import { Socket } from "node:dgram";
 import test, { type TestContext } from "node:test";
 import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
 import type { StandaloneLockQuery } from "../src/provider/standalone-lock-status.js";
-import { T85V0StatusError } from "../src/provider/t85v0-status.js";
+import { T85V0StatusError, t85v0StatusFailureSummary } from "../src/provider/t85v0-status.js";
 
 const peerAddress = { address: "127.0.0.1", port: 12345 };
 const accountId = "synthetic-account", keyTime = 0x65010203;
@@ -161,6 +161,26 @@ test("a silent lock is asked twice and then times out with fixed evidence", asyn
     assert.deepEqual(error.detail, { protection: "clear" }); assert.equal(error.query?.sent, true);
     assert.equal(peer.requests().length, 2);
     assert.ok([0, 1].every(index => peer.body(index).cmd === 1955));
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+for (const answered of [true, false]) test(`an unexplained positive result ${answered ? "still accepts the status that follows" : "is reported without repeating the read"}`, async context => {
+  const peer = await open(context, "classic");
+  try {
+    const { operation, failure } = await peer.start(); await settle(); deliver(peer.socket, 1100, Buffer.alloc(64), 0); await peer.reach();
+    const code = Buffer.alloc(132); code.writeInt32LE(3); code[8] = 82; deliver(peer.socket, 1350, code, 1);
+    context.mock.timers.tick(2_000); await settle();
+    if (answered) {
+      deliver(peer.socket, 1351, classicReply, 2);
+      assert.deepEqual(await operation, { reportedState: "locked", batteryPercent: 82, physicalConfirmationRequired: true, protection: "clear", keyReply: "no_cipher" });
+    } else {
+      context.mock.timers.tick(10_000);
+      const error = await failure();
+      assert.equal(error.stage, "timeout");
+      assert.deepEqual(error.detail, { protection: "clear", keyReply: "no_cipher", deviceCode: 3, resultExtraBytes: 1 });
+      assert.match(t85v0StatusFailureSummary(error), /device_code=3 result_extra_bytes=1 query_sent=true/);
+    }
+    assert.equal(peer.requests().length, 1);
   } finally { peer.session.close(); context.mock.timers.reset(); }
 });
 

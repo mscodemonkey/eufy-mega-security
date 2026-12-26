@@ -78,6 +78,9 @@ export interface LockStatusFailureDetail {
 
   /** Signed result returned by the lock for the read itself. Zero never appears here. */
   readonly deviceCode?: number;
+
+  /** Count of nonzero bytes after that result, showing whether it carried more, never their content. */
+  readonly resultExtraBytes?: number;
 }
 
 /** Accept only the closed role names before one reaches a response or log. */
@@ -98,7 +101,8 @@ function detailSummary(detail: LockStatusFailureDetail | undefined): string {
   return `${isLockAccountRole(detail.accountRole) ? ` account_role=${detail.accountRole}` : ""}`
     + `${isLockStatusProtection(detail.protection) ? ` protection=${detail.protection}` : ""}`
     + `${isLockKeyReply(detail.keyReply) ? ` key_reply=${detail.keyReply}` : ""}`
-    + `${Number.isInteger(detail.deviceCode) && Math.abs(detail.deviceCode!) <= 0x7fffffff ? ` device_code=${detail.deviceCode}` : ""}`;
+    + `${Number.isInteger(detail.deviceCode) && Math.abs(detail.deviceCode!) <= 0x7fffffff ? ` device_code=${detail.deviceCode}` : ""}`
+    + `${Number.isInteger(detail.resultExtraBytes) && detail.resultExtraBytes! >= 0 ? ` result_extra_bytes=${Math.min(detail.resultExtraBytes!, 65_535)}` : ""}`;
 }
 
 /** Private, provider-validated child and account binding for this one query. */

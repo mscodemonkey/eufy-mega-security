@@ -12,7 +12,7 @@ It answers three questions that lock control depends on:
 - Is the gateway's Eufy account an owner, admin or guest on this lock?
 
 One T8502 with firmware 2.1.1.1 has answered without a session key, using an admin
-account, and its state matched the door. No T8520 has answered yet. A timeout is inconclusive.
+account, and its state matched the door. No T8520 has given a full status yet. A timeout is inconclusive.
 
 ## Run the check in Home Assistant
 
@@ -50,10 +50,14 @@ These locks normally decline the session key that cameras use, with result -103.
 The gateway then sends the request without that outer protection. The T8502 request
 stays encrypted inside, and is sent only after this exact refusal.
 
-One T8520 connected but gave no usable answer to the key request. That lock is now
-still asked: first without outer protection, then once with the older level-one key.
+One T8520 answers the key request without naming a key. That lock is still asked: first without outer protection, then once with the older level-one key.
 A **Key reply** line or `key_reply=` value shows when this happened. The fallback is
 only for this read. A key exchange that starts and fails still ends the check.
+
+That T8520 answered the question with `device_code=3`. Eufy's known errors are
+negative, and 3 is also its value for unlocked, but this meaning is unconfirmed. The
+check keeps listening for the full status, and otherwise reports the code as it is.
+Compare the code with the door both locked and unlocked before relying on it.
 
 One check sends its request at most twice: again if the lock corrects the sequence
 number, or if no answer arrives in 12 seconds. Repeating a read cannot move the lock.

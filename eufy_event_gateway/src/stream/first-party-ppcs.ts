@@ -26,7 +26,7 @@ import { recordRaw } from "../diagnostics/raw-history.js";
 import { e21PreferenceContracts, validateE21Preference, type E21Preference } from "../provider/e21-profile.js";
 
 import { cameraSettingProfile, cameraSettingWireValue, type CameraSettingChange } from "../provider/camera-settings.js";
-import { buildT85V0StatusQuery, decodeT85V0StatusReply, T85V0StatusError, type LockKeyReply, type LockStatusProtection, type T85V0StatusIdentity, type T85V0StatusSummary } from "../provider/t85v0-status.js";
+import { buildT85V0StatusQuery, decodeT85V0StatusReply, T85V0StatusError, type LockKeyReply, type LockStatusFailureDetail, type LockStatusProtection, type T85V0StatusIdentity, type T85V0StatusSummary } from "../provider/t85v0-status.js";
 import { buildStandaloneLockStatusQuery, decodeStandaloneLockReply, STANDALONE_LOCK_CHANNEL, type StandaloneLockQuery } from "../provider/standalone-lock-status.js";
 import { C31IndexError, summarizeC31Index, validateC31IndexWindow, type C31IndexSummary } from "./c31-recording-index.js";
 import { C31ContinuousReader, requireC31ContinuousInterval } from "./c31-continuous-recording.js";
@@ -2027,7 +2027,7 @@ export class FirstPartyPpcsSession {
   #standaloneLock: { readonly query: StandaloneLockQuery; protection: LockStatusProtection;
     readonly resolve: (value: T85V0StatusSummary) => void; readonly reject: (error: T85V0StatusError) => void;
     readonly trace: PpcsQueryTrace; readonly send: (sequence: number) => void;
-    timer: NodeJS.Timeout; sends: number } | null = null;
+    timer: NodeJS.Timeout; sends: number; resultCode?: number; resultExtraBytes?: number } | null = null;
 
   /** Set only when an admitted lock explicitly declines the level-two key. */
   #standaloneLockKeyRefused = false;
@@ -3453,7 +3453,7 @@ export class FirstPartyPpcsSession {
         clearTimeout(pending.timer);
         pending.sends++;
         pending.timer = setTimeout(() => {
-          if (pending.sends < 2) send(sequence + 1);
+          if (pending.sends < 2 && pending.resultCode === undefined) send(sequence + 1);
           else this.#finishStandaloneLock(new T85V0StatusError("timeout"));
         }, STANDALONE_LOCK_REPLY_MILLISECONDS);
         let body: Buffer | undefined;
@@ -3479,12 +3479,16 @@ export class FirstPartyPpcsSession {
     const pending = this.#standaloneLock;
     if (!pending) return;
     this.#standaloneLock = null; clearTimeout(pending.timer);
-    const context = { protection: pending.protection,
-      ...(this.#level2Key || this.#standaloneLockKeyRefused ? {} : { keyReply: this.#standaloneLockKeyReply }) };
+    const context: LockStatusFailureDetail = { protection: pending.protection,
+      ...(this.#level2Key || this.#standaloneLockKeyRefused ? {} : { keyReply: this.#standaloneLockKeyReply }),
+      ...(pending.resultCode === undefined ? {} : { deviceCode: pending.resultCode, resultExtraBytes: pending.resultExtraBytes ?? 0 }) };
     if (result instanceof T85V0StatusError) {
       pending.reject(new T85V0StatusError(result.stage, result.reason, "reply", pending.trace.snapshot(),
         { ...result.detail, ...context }));
-    } else pending.resolve({ ...result, ...context });
+    } else {
+      const { keyReply } = context;
+      pending.resolve({ ...result, protection: pending.protection, ...(keyReply ? { keyReply } : {}) });
+    }
   }
 
   /**
@@ -3524,6 +3528,15 @@ export class FirstPartyPpcsSession {
         // Zero means accepted, not answered. A framed lock answers -151 when it
         // wants another sequence, then states that number in a notification.
         const code = clear && clear.length >= 4 ? clear.readInt32LE(0) : 0;
+
+        // Eufy's known errors are negative. A T8520 answered this read with 3,
+        // whose meaning is unconfirmed, so keep listening for the full status and
+        // report the value without treating it as a state.
+        if (clear && code > 0 && pending.query.format === "classic") {
+          pending.resultCode = code;
+          pending.resultExtraBytes = clear.subarray(4).filter(byte => byte !== 0).length;
+          return true;
+        }
         if (code !== 0 && !(code === LOCK_SEQUENCE_REFUSED && pending.query.format === "framed")) {
           this.#finishStandaloneLock(new T85V0StatusError("rejected", undefined, undefined, undefined, { deviceCode: code }));
         }
