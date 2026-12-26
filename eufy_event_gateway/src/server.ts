@@ -60,6 +60,7 @@ import { SimulatedProvider } from "./provider/simulated-provider.js";
 import type { CameraProvider, CaptchaProvider } from "./provider/provider.js";
 import { SnapshotStore } from "./storage/snapshot-store.js";
 import { RecordingCache, recordingByteRange } from "./storage/recording-cache.js";
+import { nvrSavedEventPage } from "./stream/nvr-saved-event-history.js";
 import { NvrTrialError } from "./stream/nvr-protocol.js";
 import { NVR_LAYOUTS, type NvrLayoutAnswer, type NvrLayoutCallRefusal, type NvrLayoutName, type NvrLayoutRequest } from "./stream/nvr-protocol.js";
 import { c31TalkbackFrames } from "./stream/c31-talkback.js";
@@ -1211,6 +1212,9 @@ export class GatewayServer {
         }
         const serial = segments[2]!;
         if (!this.state.hasCamera(serial)) return json(response, 404, { error: "Camera not found" });
+        let paging;
+        try { paging = nvrSavedEventPage(url.searchParams); }
+        catch { return json(response, 400, { error: "Invalid saved history page" }); }
         if (this.#nvrTrialJobs.size || this.streams.hasActiveSession(serial)) {
           return json(response, 409, { error: "Saved event history is unavailable while video or another NVR request is active" });
         }
@@ -1219,7 +1223,7 @@ export class GatewayServer {
         const abort = (): void => { if (!response.writableEnded) controller.abort(); };
         response.once("close", abort); request.once("aborted", abort);
         try {
-          const result = await this.provider.readNvrSavedEventHistory(serial, controller.signal);
+          const result = await this.provider.readNvrSavedEventHistory(serial, controller.signal, paging);
           controller.signal.throwIfAborted();
           json(response, 200, result);
         } catch (error) {

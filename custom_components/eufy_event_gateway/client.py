@@ -67,16 +67,26 @@ class GatewayClient:
         self.base_url = base_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
 
-    async def saved_event_history(self, serial: str) -> dict[str, Any]:
-        """Read the selected camera's current-day timestamps from its owner-bound HomeBase."""
+    async def saved_event_history(
+        self, serial: str, *, page: int | None = None, page_size: int | None = None
+    ) -> dict[str, Any]:
+        """Read current-day timestamps and require a matching echo for explicit paging."""
+        paged = page is not None or page_size is not None
+        page = 1 if page is None else page
+        page_size = 100 if page_size is None else page_size
+        if type(page) is not int or not 1 <= page <= 2000 or type(page_size) is not int or not 1 <= page_size <= 500:
+            raise GatewayClientError("Invalid saved history page")
+        path = f"/api/cameras/{quote(serial, safe='')}/saved-event-history"
+        if paged:
+            path += "?" + urlencode({"page": page, "page_size": page_size})
         try:
             payload = await self._json(
-                f"/api/cameras/{quote(serial, safe='')}/saved-event-history", method="POST", timeout=70
+                path, method="POST", timeout=70
             )
         except ValueError:
             raise GatewayClientError("Gateway returned invalid saved event history") from None
         events = payload.get("events")
-        if type(payload.get("truncated")) is not bool or not isinstance(events, list) or len(events) > 100:
+        if type(payload.get("truncated")) is not bool or not isinstance(events, list) or len(events) > page_size:
             raise GatewayClientError("Gateway returned invalid saved event history")
         result = []
         for event in events:
@@ -92,7 +102,15 @@ class GatewayClient:
                     or trigger is not None and (type(trigger) is not int or not 0 <= trigger <= 65535)):
                 raise GatewayClientError("Gateway returned invalid saved event history")
             result.append({"local_start_time": local_time, "utc_start_time": utc_time, "trigger_type": trigger})
-        return {"events": result, "truncated": payload["truncated"]}
+        history = {"events": result, "truncated": payload["truncated"]}
+        if paged:
+            if (type(payload.get("page")) is not int or payload["page"] != page
+                    or type(payload.get("page_size")) is not int or payload["page_size"] != page_size
+                    or type(payload.get("has_more")) is not bool
+                    or payload["has_more"] and (len(result) != page_size or not payload["truncated"])):
+                raise GatewayClientError("Gateway did not return the requested saved event page. Update the EMS app.")
+            history.update(page=page, page_size=page_size, has_more=payload["has_more"])
+        return history
 
     async def cloud_recordings(self, serial: str, start: int, end: int, offset: int) -> dict[str, Any]:
         """Read one local day's metadata, dropping vendor identities and media references."""

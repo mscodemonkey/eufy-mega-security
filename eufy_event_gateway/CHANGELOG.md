@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.326
+
+- Added paging to saved E30 event history on HomeBase Professional S1. The existing action still returns the newest 100 events by default, with optional pages of up to 500 events from today.
+- Page responses report whether more events are available in that station response. The existing 2,000-row station limit remains visible.
+- E30 paging still needs confirmation on the affected E30 and S1 setup. T8213 saved-event timestamps and recording playback remain separate.
+
 ## 0.1.325
 
 - Correct the failure phase reported when a standalone doorbell disconnects after the gateway has answered its live-view offer. This improves diagnosis and does not fix the underlying missing video.

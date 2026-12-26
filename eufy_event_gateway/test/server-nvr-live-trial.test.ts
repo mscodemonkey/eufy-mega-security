@@ -145,11 +145,11 @@ for (const enabled of [false, true]) test(`saved event history opt-in=${enabled}
     local_start_time: '2026-12-06T15:00:00', utc_start_time: '2026-12-06T05:00:00.000Z', trigger_type: 2,
   }], truncated: false };
   let calls = 0, busy = false;
-  const provider = { readNvrSavedEventHistory: async (serial: string, signal: AbortSignal) => {
+  const provider = { readNvrSavedEventHistory: async (serial: string, signal: AbortSignal, paging?: { page: number; page_size: number }) => {
     assert.equal(serial, 'synthetic');
     assert.equal(signal.aborted, false);
     calls++;
-    return history;
+    return paging ? { ...history, ...paging, has_more: false } : history;
   } } as unknown as CameraProvider;
   const streams = { hasActiveSession: () => busy } as unknown as LiveStreamManager;
   const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: 'fixture', experimentalNvrLive: enabled },
@@ -173,6 +173,14 @@ for (const enabled of [false, true]) test(`saved event history opt-in=${enabled}
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.deepEqual(await response.json(), history);
     assert.equal(calls, 1);
+    for (const query of ['page=0', 'page=2001', 'page_size=501', 'page=2&page=3', 'day=2026-12-06']) {
+      assert.equal((await fetch(`${url}?${query}`, options)).status, 400);
+    }
+    assert.equal(calls, 1);
+    const page = await fetch(`${url}?page=2&page_size=300`, options);
+    assert.equal(page.status, 200);
+    assert.deepEqual(await page.json(), { ...history, page: 2, page_size: 300, has_more: false });
+    assert.equal(calls, 2);
     assert.equal(state.getCamera('synthetic')?.streamSupported, false);
   } finally {
     await server.close();

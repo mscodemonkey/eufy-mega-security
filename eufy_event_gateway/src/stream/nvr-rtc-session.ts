@@ -9,7 +9,7 @@
  * declines unused media, with no data-channel inventory or control requests.
  * Vendor assets and captures are not dependencies, and hardware needs testing.
  */
-import { nextNvrSavedEventTransaction, nvrSavedEventReply, nvrSavedEventRequest, type NvrSavedEventHistory } from "./nvr-saved-event-history.js";
+import { nextNvrSavedEventTransaction, nvrSavedEventReply, nvrSavedEventRequest, type NvrSavedEventHistory, type NvrSavedEventPage } from "./nvr-saved-event-history.js";
 import { observeRawPeer, observeRawDataChannel } from "../diagnostics/raw-rtc.js";
 import { observeRawSocket } from "../diagnostics/raw-network.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -1069,7 +1069,7 @@ export class NvrRtcSession {
   }
 
   /** Read one station response without camera discovery, media start or a state change. */
-  async readSavedEventHistory(): Promise<NvrSavedEventHistory> {
+  async readSavedEventHistory(paging?: NvrSavedEventPage): Promise<NvrSavedEventHistory> {
     if (!this.options.historyOnly || this.#started) throw new NvrTrialError("admission");
     await this.#connectAndDiscover();
     this.#guard();
@@ -1101,7 +1101,7 @@ export class NvrRtcSession {
               }
               return;
             }
-            const result = nvrSavedEventReply(bytes, link, transaction, this.options.camera);
+            const result = nvrSavedEventReply(bytes, link, transaction, this.options.camera, paging);
             if (result) finish(result);
           } catch (error) { finish(error instanceof NvrTrialError ? error : new NvrTrialError("history")); }
         },

@@ -228,8 +228,14 @@ and a gateway API token. Run it while the station is idle.
 
 The response contains today's saved event times for that camera, the UTC time
 when the station supplied an offset, and the trigger type when available. It
-returns up to 100 events and indicates when the result is truncated. It does
-not open the camera's live feed or return a playable recording.
+returns the newest 100 events by default. Set **Page size** (1 to 500) to
+retrieve more events in one call, or **Page** (starting at 1) to read older
+events from today's result. When either option is supplied, `has_more`
+indicates whether the station response included more events for this camera.
+`truncated` also reports when the station returned its 2,000-row limit across
+all cameras, so older events may be out of reach. Each page reads the station
+again and new events can shift the page boundaries. The action returns
+timestamps and trigger types without starting live view or playing recordings.
 
 ## How it fits together
 
