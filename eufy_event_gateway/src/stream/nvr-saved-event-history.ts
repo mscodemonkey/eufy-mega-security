@@ -45,6 +45,7 @@ export interface NvrSavedEventHistory {
     readonly trigger_type: number | null;
   }[];
   readonly truncated: boolean;
+
   /** Present for explicit paging and reports additional selected-camera rows in this response. */
   readonly has_more?: boolean;
   readonly page?: number;
