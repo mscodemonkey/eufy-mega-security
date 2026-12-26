@@ -477,7 +477,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         client = SimpleNamespace(set_lock_state=AsyncMock())
         entity = SimpleNamespace(serial="synthetic", lock_state=original,
                                  coordinator=SimpleNamespace(client=client, async_set_lock=published.append))
-        for code in ("unavailable", "busy", "rate_limited", "disabled"):
+        for code in ("unavailable", "busy", "rate_limited", "disabled", "refused"):
             client.set_lock_state.side_effect = ClientError(code)
             with self.assertRaises(RuntimeError):
                 await callback(entity, False)

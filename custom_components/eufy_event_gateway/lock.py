@@ -1,4 +1,4 @@
-"""Expose opt-in E30 state and absolute lock actions through the gateway.
+"""Expose opt-in lock state and absolute lock actions through the gateway.
 
 The coordinator owns cached inventory and SSE updates. These entities own no
 vendor connection, never infer motor completion from an accepted request, and
@@ -31,7 +31,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
     def add_new() -> None:
         serials = {
             serial for serial, state in coordinator.locks.items()
-            if state.get("readOnly") is not True
+            if state.get("readOnly") is not True or state.get("controlSupported") is True
         } - known
         known.update(serials)
         async_add_entities([EufySmartLock(coordinator, serial) for serial in sorted(serials)])
@@ -109,7 +109,8 @@ class EufySmartLock(EufyLockEntity, LockEntity):
     @property
     def available(self) -> bool:
         """Never retain motor controls after a profile becomes read-only."""
-        return super().available and self.lock_state.get("readOnly") is not True
+        state = self.lock_state
+        return super().available and (state.get("readOnly") is not True or state.get("controlSupported") is True)
 
     def __init__(self, coordinator: EufyGatewayCoordinator, serial: str) -> None:
         """Assign a stable lock entity identifier."""
@@ -124,17 +125,28 @@ class EufySmartLock(EufyLockEntity, LockEntity):
 
     async def async_lock(self, **kwargs: Any) -> None:
         """Request an absolute lock and publish its confirmed device state."""
-        await self._set_locked(True)
+        await self._operate(True)
 
     async def async_unlock(self, **kwargs: Any) -> None:
         """Request an absolute unlock and publish its confirmed device state."""
-        await self._set_locked(False)
+        await self._operate(False)
+
+    async def _operate(self, locked: bool) -> None:
+        """Show the action while the gateway works, then only what the lock reported."""
+        action = "_attr_is_locking" if locked else "_attr_is_unlocking"
+        setattr(self, action, True)
+        self.async_write_ha_state()
+        try:
+            await self._set_locked(locked)
+        finally:
+            setattr(self, action, False)
+            self.async_write_ha_state()
 
     async def _set_locked(self, locked: bool) -> None:
         try:
             state = await self.coordinator.client.set_lock_state(self.serial, locked)
         except GatewayClientError as error:
-            if getattr(error, "code", None) not in ("busy", "rate_limited", "unavailable", "disabled"):
+            if getattr(error, "code", None) not in ("busy", "rate_limited", "unavailable", "disabled", "refused"):
                 self.coordinator.async_set_lock({**self.lock_state, "serial": self.serial,
                                                  "state": "unknown", "available": False})
             raise HomeAssistantError(str(error)) from error

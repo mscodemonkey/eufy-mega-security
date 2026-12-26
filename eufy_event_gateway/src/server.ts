@@ -732,9 +732,12 @@ export class GatewayServer {
       if (request.method === "POST" && segments[0] === "api" && segments[1] === "locks"
         && segments.length === 4 && (segments[3] === "refresh" || segments[3] === "state" || segments[3] === "settings")) {
         response.setHeader("cache-control", "no-store");
-        if (!this.config.apiToken || !this.config.experimentalE30Locks) return json(response, 409, { error: "Experimental E30 locks are disabled", code: "disabled" });
-        if (!this.state.hasLock(segments[2]!)) return json(response, 404, { error: "Lock not found" });
-        if (this.state.listLocks().find(lock => lock.serial === segments[2])?.readOnly === true) return json(response, 409, { error: "This lock profile is read-only", code: "read_only" });
+        const target = this.state.listLocks().find(lock => lock.serial === segments[2]);
+        const standalone = segments[3] === "state" && target?.controlSupported === true
+          && this.config.experimentalModelControls && this.config.experimentalLockControl === true;
+        if (!this.config.apiToken || !this.config.experimentalE30Locks && !standalone) return json(response, 409, { error: "Experimental E30 locks are disabled", code: "disabled" });
+        if (!target) return json(response, 404, { error: "Lock not found" });
+        if (target.readOnly === true && !standalone) return json(response, 409, { error: "This lock profile is read-only", code: "read_only" });
         if (request.headers["content-type"]?.split(";", 1)[0]?.trim() !== "application/json") return json(response, 415, { error: "Lock operations require application/json" });
         const body = await readJson(request);
         const writing = segments[3] === "state";

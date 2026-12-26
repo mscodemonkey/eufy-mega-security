@@ -14,8 +14,9 @@ physical lock. The observation time records when the gateway received that
 inventory. It is not a fresh query of the bolt. Cached observations become
 unavailable after six minutes without a successful update.
 
-This profile does not create a lock entity or offer lock, unlock, settings,
-user management, pairing or calibration actions. It does not open a local or
+This profile does not offer settings, user management, pairing or calibration
+actions. It adds a lock entity only when
+[Experimental lock control](STANDALONE_LOCK_CONTROL_TEST.md) is also on. It does not open a local or
 MQTT connection by itself. Diagnostics has a separate, manually started
 [direct status check](STANDALONE_LOCK_STATUS_TEST.md). Experimental E30 lock controls remain a separate profile.
 

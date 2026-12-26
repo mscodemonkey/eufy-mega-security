@@ -14,6 +14,7 @@ import type { CameraProvider } from "../src/provider/provider.js";
 import { GatewayServer } from "../src/server.js";
 import { SnapshotStore } from "../src/storage/snapshot-store.js";
 import type { LiveStreamManager } from "../src/stream/live-stream-manager.js";
+import { E30LockError } from "../src/provider/e30-lock-protocol.js";
 import { classicLockInventory } from "../src/provider/classic-lock-inventory.js";
 import type { SmartLockState } from "../src/domain/types.js";
 
@@ -59,3 +60,33 @@ for (const read of [false, true]) for (const motor of [false, true]) {
     } finally { controller.abort(); await server.close(); await rm(directory, { recursive: true, force: true }); }
   });
 }
+
+test("a controllable reported lock accepts only state commands, and only with its own option", async () => {
+  const lock: SmartLockState = { serial: "ours", name: "Fixture", model: "T8520", state: "unlocked", available: true, batteryPercent: 70,
+    stateObservedAt: new Date().toISOString(), readOnly: true, observationSource: "cloud_inventory", controlSupported: true };
+  for (const control of [true, false]) {
+    const directory = await mkdtemp(join(tmpdir(), "classic-http-")), state = new GatewayState(), calls: unknown[] = [];
+    state.replaceLocks([lock]);
+    const provider = { setLockState: async (serial: string, locked: boolean) => {
+      calls.push([serial, locked]); if (!locked) throw new E30LockError("refused"); return { ...lock, state: "locked" };
+    } } as unknown as CameraProvider;
+    const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture", experimentalModelControls: true, experimentalLockControl: control },
+      state, new SnapshotStore(directory), {} as LiveStreamManager, provider, null);
+    try {
+      await server.listen();
+      const post = async (endpoint: string, body: unknown): Promise<[number, Record<string, unknown>]> => {
+        const response = await fetch(`http://127.0.0.1:${server.port}/api/locks/ours/${endpoint}`, { method: "POST",
+          headers: { authorization: "Bearer fixture", "content-type": "application/json" }, body: JSON.stringify(body) });
+        return [response.status, await response.json() as Record<string, unknown>];
+      };
+      const [status, body] = await post("state", { locked: true });
+      assert.equal(status, control ? 200 : 409);
+      assert.deepEqual(control ? (body.lock as SmartLockState).controlSupported : body.code, control ? true : "disabled");
+      const refused = await post("state", { locked: false });
+      assert.deepEqual([refused[0], refused[1].code], [409, control ? "refused" : "disabled"]);
+      assert.equal((await post("settings", { setting: "autoLock", value: true }))[0], 409);
+      assert.equal((await post("refresh", {}))[0], 409);
+      assert.deepEqual(calls, control ? [["ours", true], ["ours", false]] : []);
+    } finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
+  }
+});

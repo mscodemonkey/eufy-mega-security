@@ -57,6 +57,7 @@ export interface LockCommandResult {
   readonly outcome: "already" | "confirmed" | "refused" | "unconfirmed";
   readonly before: T85V0StatusSummary["reportedState"];
   readonly after: T85V0StatusSummary["reportedState"];
+  readonly batteryPercent: number | null;
   readonly resultCode: number | null;
   readonly accountRole?: LockAccountRole;
 }

@@ -1,10 +1,14 @@
 /**
- * Projects opted-in T8520, C210 and C220 inventory into read-only observations.
- * The provider owns refresh timing and publication. This module owns no network
- * or actuator and cannot turn reported cloud values into motor authority.
+ * Projects opted-in T8520, C210 and C220 inventory into observations, and marks
+ * the locks that this account may operate. The provider owns refresh timing,
+ * publication and every command. This module owns no network or actuator.
  */
 import type { MegaDevice } from "../mega/types.js";
 import type { SmartLockState } from "../domain/types.js";
+import { framedLockFirmwareSupported, lockAccountRole, standaloneLockFormat } from "./standalone-lock-status.js";
+
+/** Eufy's cloud can take about two minutes to repeat a change that EMS has already read from the lock. */
+const DIRECT_READING_HOLD_MILLISECONDS = 180_000;
 
 const MODEL_TYPES: ReadonlyMap<string, number> = new Map([
   ["T8520", 51], ["T8520J11", 51], ["T8520S", 51], ["T8502", 180], ["T8506", 184],
@@ -52,4 +56,41 @@ export function classicLockInventory(rows: readonly MegaDevice[], enabled: boole
       stateObservedAt: new Date(receivedAt).toISOString(), readOnly: true, observationSource: "cloud_inventory" });
   }
   return result;
+}
+
+/** Report whether the signed-in account may send this exact lock a command. Every command checks this again. */
+export function standaloneLockControllable(row: MegaDevice, authenticated: (userId: string) => boolean): boolean {
+  const format = standaloneLockFormat({ serial: row.device_sn, model: row.device_model ?? "", deviceType: row.device_type ?? null });
+  if (!format || format === "framed" && !framedLockFirmwareSupported(row.main_sw_version ?? null)) return false;
+  const role = lockAccountRole({ memberType: row.member?.member_type ?? null, memberUserId: row.member?.member_user_id ?? null }, authenticated);
+  return role === "admin" || role === "owner";
+}
+
+/** A state that EMS read from the lock itself, with the local time of that reading. */
+export interface DirectLockReading {
+  readonly state: "locked" | "unlocked";
+  readonly batteryPercent: number | null;
+  readonly readAt: number;
+}
+
+/**
+ * Choose between a recent direct reading and a cloud value that disagrees.
+ *
+ * Eufy stamps the lock state in whole seconds. A stamp after the reading is a
+ * later change, such as auto-lock, so the cloud wins at once. An older or missing
+ * stamp is a value that has not caught up, so the reading stands for a short
+ * time. That limit also corrects a wrong clock. Null means use the cloud value.
+ */
+export function heldLockReading(cloud: SmartLockState, row: MegaDevice | undefined, reading: DirectLockReading | undefined, now: number): SmartLockState | null {
+  if (!reading || cloud.state === reading.state || now < reading.readAt || now - reading.readAt >= DIRECT_READING_HOLD_MILLISECONDS) return null;
+  const stamps = (row?.params ?? []).filter(parameter => integer(parameter?.param_type) === 6000)
+    .map(parameter => integer((parameter as { readonly update_time?: unknown }).update_time));
+  if (stamps.length === 1 && stamps[0] !== null && (stamps[0]! + 1) * 1_000 > reading.readAt) return null;
+  return withDirectReading(cloud, reading);
+}
+
+/** Replace only the facts that a direct reading supplies. */
+export function withDirectReading(lock: SmartLockState, reading: DirectLockReading): SmartLockState {
+  return { ...lock, state: reading.state, available: true, batteryPercent: reading.batteryPercent ?? lock.batteryPercent,
+    stateObservedAt: new Date(reading.readAt).toISOString() };
 }

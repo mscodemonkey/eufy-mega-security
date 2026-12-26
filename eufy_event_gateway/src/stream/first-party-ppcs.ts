@@ -2042,6 +2042,9 @@ export class FirstPartyPpcsSession {
     resultCode: number | null; sequenceRefused: boolean; resent: boolean } | null = null;
   #standaloneCommandUsed = false;
 
+  /** A lock needs the settling delay once per connection, not before every read. */
+  #standaloneLockSettled = false;
+
   /** Set only when an admitted lock explicitly declines the level-two key. */
   #standaloneLockKeyRefused = false;
 
@@ -3455,7 +3458,8 @@ export class FirstPartyPpcsSession {
     const protection: LockStatusProtection = this.#level2Key ? "level2" : "clear";
 
     // A lock asked immediately after the handshake acknowledges the datagram but never answers it.
-    await new Promise(resolve => setTimeout(resolve, STANDALONE_LOCK_SETTLE_MILLISECONDS));
+    if (!this.#standaloneLockSettled) await new Promise(resolve => setTimeout(resolve, STANDALONE_LOCK_SETTLE_MILLISECONDS));
+    this.#standaloneLockSettled = true;
     if (this.#closed) throw new T85V0StatusError("cancelled");
     current(); observeBoundary("reply");
     return new Promise<T85V0StatusSummary>((resolve, reject) => {

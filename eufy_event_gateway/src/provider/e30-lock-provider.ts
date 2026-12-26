@@ -37,6 +37,9 @@ const LOCK_CHANGE_EVENTS = new Map<number, Readonly<Pick<SmartLockEvent, "action
   [271, { action: "locked", method: "nfc" }],
 ]);
 
+/** Recognise a reported lock or unlock without treating it as the bolt's position. */
+export function isLockChangeEvent(eventType: number): boolean { return LOCK_CHANGE_EVENTS.has(eventType); }
+
 /**
  * Direct Wi-Fi locks sharing the E30 MQTT status query. Model differences stay
  * in this table: write authority, extra raw states that mean locked, and an

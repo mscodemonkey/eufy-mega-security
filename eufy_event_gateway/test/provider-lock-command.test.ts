@@ -34,7 +34,7 @@ const cases: { name: string; row?: Record<string, unknown>; later?: Record<strin
   { name: "disabled", enabled: false, reason: "feature_disabled", sent: false },
   { name: "guest", row: { member: { ...member, member_type: 0 } }, reason: "administrator_required", sent: false },
   { name: "another member", row: { member: { ...member, member_user_id: "other" } }, reason: "administrator_required", sent: false },
-  { name: "membership removed after the first reading", states: ["unlocked"], later: { member: { ...member, member_type: 0 } }, sent: false },
+  { name: "membership removed since startup", later: { member: { ...member, member_type: 0 } }, reason: "administrator_required", sent: false },
   { name: "no member number", row: { member: { ...member, short_user_id: undefined } }, reason: "member_number_missing", sent: false },
   { name: "unusable member number", row: { member: { ...member, short_user_id: "3" } }, reason: "member_number_unusable", sent: false },
   { name: "no member name", row: { member: { ...member, nick_name: undefined } }, states: ["unlocked", "locked"], answer: 0, outcome: "confirmed", after: "locked", userName: "synthetic", sent: true },
@@ -51,11 +51,11 @@ for (const item of cases) test(`lock command: ${item.name}`, async context => {
   const directory = await mkdtemp(join(tmpdir(), "lock-command-")), row = { ...base, ...item.row }, serial = row.device_sn;
   context.mock.method(process.stdout, "write", () => true); context.mock.method(process.stderr, "write", () => true);
   const network = context.mock.method(globalThis, "fetch", async () => { throw Error("Network forbidden"); });
-  let reads = 0; const keyTimes: number[] = [];
+  let reads = 0, inventories = 0; const keyTimes: number[] = [];
   context.mock.method(MegaClient.prototype, "authenticatedBinding", () => () => true);
   context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (id: string) => id === "synthetic-member");
   context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
-  context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [{ ...row, ...(reads ? item.later : {}) }], groups: [] }));
+  context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [{ ...row, ...(inventories++ ? item.later : {}) }], groups: [] }));
   context.mock.method(MegaClient.prototype, "dskKeys", async () => ({ [serial]: { key: "synthetic", expiresAt: null } }));
   context.mock.method(MegaClient.prototype, "lockPublicKey", async () => { if (item.keyFails) throw Error("private"); return key.getPublicKey("hex").slice(2); });
   context.mock.method(MegaPushReceiver.prototype, "start", async () => undefined);
@@ -80,7 +80,7 @@ for (const item of cases) test(`lock command: ${item.name}`, async context => {
     await provider.start(new Proxy({}, { get: () => () => undefined }) as unknown as ProviderEvents);
     const operation = provider.runLockCommandTrial(serial, "lock", new AbortController().signal);
     if (item.outcome) {
-      assert.deepEqual(await operation, { command: "lock", outcome: item.outcome, before: item.states![0], after: item.after,
+      assert.deepEqual(await operation, { command: "lock", outcome: item.outcome, before: item.states![0], after: item.after, batteryPercent: 60,
         resultCode: item.answer ?? null, accountRole: item.name === "owner membership" ? "owner" : "admin" });
     } else await assert.rejects(operation, error => {
       assert.ok(error instanceof T85V0StatusError); if (item.reason) assert.equal(error.reason, item.reason);

@@ -224,10 +224,10 @@ class GatewayClient:
         """Request one absolute action and return only device-confirmed state."""
         payload = await self._json(
             f"/api/locks/{quote(serial, safe='')}/state", method="POST",
-            payload={"locked": locked}, timeout=60,
+            payload={"locked": locked}, timeout=110,
         )
         state = self._lock_state(payload.get("lock"))
-        if state.get("readOnly") is True:
+        if state.get("readOnly") is True and state.get("controlSupported") is not True:
             raise GatewayClientError("Read-only lock observations cannot confirm a motor command")
         return state
 
@@ -282,6 +282,10 @@ class GatewayClient:
             state["readOnly"] = True
             state["observationSource"] = source
             if source == "cloud_inventory":
+
+                # The C220 has no confirmed command, so no gateway answer may add one.
+                if value.get("controlSupported") is True and value["model"] != "T8506":
+                    state["controlSupported"] = True
                 return state
         elif value.get("readOnly") is not None or value.get("observationSource") is not None:
             raise GatewayClientError("Gateway returned an invalid E30 lock profile")

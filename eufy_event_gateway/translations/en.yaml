@@ -67,7 +67,7 @@ configuration:
     description: Enable the supported US cloud lock trial for a standalone E30 or reported lock status for a standalone C33. Requires gateway API authentication. Off by default.
   experimental_lock_control:
     name: Experimental lock control
-    description: Allow a lock or unlock test for a T8520 or T8502 from the app's lock check page. Also needs Experimental model controls. This can move a real bolt, so test at an open door with a key. Off by default.
+    description: Add a lock control in Home Assistant for a supported T8520 or T8502, and lock and unlock buttons on the app's lock check page. Also needs Experimental model controls. This can move a real bolt, so test at an open door with a key. Off by default.
   experimental_model_controls:
     name: Experimental model controls
     description: Show experimental controls and sensors for supported models in Home Assistant. Some actions are available in Diagnostics. Physical behaviour may still need testing. Off by default.
