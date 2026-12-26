@@ -4,7 +4,7 @@ This experimental check opens Eufy's direct (P2P) connection to a lock on its ow
 Wi-Fi connection and asks for the reported state and battery. It supports the
 T8520, T8520J11 and T8520S (type 51), and the T8502 (type 180). It does not lock,
 unlock, change settings or add a Home Assistant lock control. The separate
-[T8520 lock and unlock test](T8520_LOCK_CONTROL_TEST.md) can.
+[lock and unlock test](STANDALONE_LOCK_CONTROL_TEST.md) can.
 
 It answers three questions that lock control depends on:
 

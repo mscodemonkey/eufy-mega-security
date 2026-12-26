@@ -1,6 +1,6 @@
 /**
  * Renders the token-free lock check page inside Home Assistant. The server owns
- * access control, the check and the separately enabled T8520 command test. This
+ * access control, the check and the separately enabled command test. This
  * page holds no token and can request nothing else.
  */
 
@@ -18,7 +18,7 @@ function escape(value: string): string {
 
 /** Build the page from the locks already in inventory. Controls appear only when the server has admitted them. */
 export function lockCheckPage(locks: readonly { readonly serial: string; readonly name: string; readonly model: string }[], controls = false): string {
-  const commands = controls && locks.some(lock => lock.model !== "T8502");
+  const commands = controls && locks.length > 0;
   const options = locks.map(lock => `<option value="${escape(lock.serial)}">${escape(lock.name)} (${escape(lock.model)})</option>`).join("");
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Lock check</title>
 <style>body{font:16px system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem;color-scheme:light dark}button,select{font:inherit;padding:.6rem}pre{white-space:pre-wrap;border:1px solid;padding:1rem}</style>
@@ -27,7 +27,7 @@ export function lockCheckPage(locks: readonly { readonly serial: string; readonl
 ${locks.length ? `<p><label>Lock <select id="lock">${options}</select></label></p>
 <p><label><input id="consent" type="checkbox"> I agree to one read-only check of this lock.</label></p>
 <p><button id="run">Check this lock</button></p>` : "<p><strong>No T8520 or T8502 lock is available yet.</strong> Turn on experimental_model_controls in the app's configuration, restart the app, wait a minute and reload this page.</p>"}
-${commands ? `<section id="command"><h2>Lock and unlock test (T8520 only)</h2>
+${commands ? `<section id="command"><h2>Lock and unlock test</h2>
 <p><strong>This moves the real bolt.</strong> Keep the door open, stand next to it and have a key. The lock is read first and again afterwards. One press sends one command, and it is never repeated if the lock stays silent.</p>
 <p><label><input id="ready" type="checkbox"> The door is open, I am standing at it and I have a key.</label></p>
 <p><button class="command" data-command="lock">Lock now</button> <button class="command" data-command="unlock">Unlock now</button></p></section>` : ""}
@@ -53,8 +53,7 @@ el('run').onclick = async () => {
 };
 ${commands ? `const buttons = [...document.querySelectorAll('.command')];
 const chosen = () => el('lock').options[el('lock').selectedIndex].text.match(/\\(([^()]*)\\)$/)[1];
-const show = () => { el('command').hidden = chosen() === 'T8502'; el('ready').checked = false; };
-el('lock').onchange = show; show();
+el('lock').onchange = () => { el('ready').checked = false; };
 const outcomes = { already: 'Nothing was sent. The lock was already in that state.', confirmed: 'Confirmed. A new reading shows the requested state.',
   refused: 'The lock refused the command.', unconfirmed: 'Not confirmed. Look at the bolt before doing anything else.' };
 for (const button of buttons) button.onclick = async () => {

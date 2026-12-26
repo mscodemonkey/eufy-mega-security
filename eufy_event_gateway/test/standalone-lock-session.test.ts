@@ -218,14 +218,14 @@ test("framed lock may correct the sequence once and only opcode 34 is sent", asy
 });
 
 const lockKey = createECDH("prime256v1"); lockKey.generateKeys();
-const member = { serial: queries.classic.serial, accountId, shortUserId: "0003", userName: "Someone", publicKey: lockKey.getPublicKey("hex").slice(2) };
+const member = { format: "classic" as const, keyTime: 0, serial: queries.classic.serial, accountId, shortUserId: "0003", userName: "Someone", publicKey: lockKey.getPublicKey("hex").slice(2) };
 const result = (code: number): Buffer => { const body = Buffer.alloc(132); body.writeInt32LE(code); return body; };
 const notice = (cmd: number, payload: unknown): Buffer => Buffer.from(JSON.stringify({ cmd, payload }));
 
 /** Issue one command on an admitted synthetic lock and record how often it was dispatched. */
 async function commanding(context: TestContext, options: { standaloneLockStatus?: boolean; standaloneLockControl?: boolean } = { standaloneLockStatus: true, standaloneLockControl: true }) {
   const peer = await open(context, "classic", options); let sent = 0;
-  const issue = () => peer.session.commandClassicLock(member, "lock", 7, () => undefined, () => { sent++; });
+  const issue = () => peer.session.commandStandaloneLock(member, "lock", 7, () => undefined, () => { sent++; });
   return { ...peer, issue, sent: () => sent };
 }
 
@@ -265,4 +265,23 @@ test("a read-only session cannot send a command", async context => {
   const peer = await commanding(context, { standaloneLockStatus: true });
   try { await assert.rejects(peer.issue(), /admission/); assert.equal(peer.requests().length, 0); }
   finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+test("a framed command needs the explicit key refusal and treats zero as accepted only", async context => {
+  const identity = { ...member, format: "framed" as const, serial: queries.framed.serial, publicKey: "", keyTime };
+  const peer = await open(context, "framed", { standaloneLockStatus: true, standaloneLockControl: true });
+  const issue = () => peer.session.commandStandaloneLock(identity, "unlock", keyTime, () => undefined, () => undefined);
+  try {
+    await assert.rejects(issue(), /admission/); assert.equal(peer.requests().length, 0);
+    deliver(peer.socket, 1100, refusal, 0);
+    const operation = issue();
+    deliver(peer.socket, 1350, result(-151), 1); deliver(peer.socket, 1351, notice(1916, { lock_cmd: 35, seq_num: keyTime + 5 }), 2);
+    assert.deepEqual([0, 1].map(index => [peer.body(index).payload.apiCommand, peer.body(index).payload.seq_num]), [[6018, keyTime], [6018, keyTime + 6]]);
+    const key = Buffer.concat([Buffer.from(accountId.slice(-12)), Buffer.from("65010203", "hex")]);
+    const cipher = createCipheriv("aes-128-cbc", key, Buffer.from(identity.serial)), sealed = Buffer.concat([cipher.update(Buffer.from([0])), cipher.final()]);
+    const frame = Buffer.concat([Buffer.from([0xff, 9, 26, 0, 3, 0, 2, 0x48, 35]), sealed]);
+    const answer = Buffer.concat([frame, Buffer.from([frame.reduce((sum, byte) => sum ^ byte, 0)])]).toString("hex");
+    deliver(peer.socket, 1351, notice(1940, { dev_sn: identity.serial, time: "65010203", lock_payload: answer }), 3);
+    assert.deepEqual(await operation, { resultCode: 0, reported: false }); assert.equal(peer.requests().length, 2);
+  } finally { peer.session.close(); context.mock.timers.reset(); }
 });

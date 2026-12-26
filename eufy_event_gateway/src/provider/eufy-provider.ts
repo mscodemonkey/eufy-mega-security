@@ -37,7 +37,7 @@ import { nvrGuardTimeZone, type NvrGuardEffective } from "./nvr-guard-schedule.j
 import { eventPictureUrl } from "./event-picture-url.js";
 import { ppcsQueryEvidenceSummary } from "../stream/ppcs-query-trace.js";
 import { T85V0StatusError, validT85V0StatusIdentity, type T85V0AdmissionReason, type LockAccountRole, type T85V0StatusBoundary, type T85V0StatusSummary } from "./t85v0-status.js";
-import { lockCommandTarget, validClassicLockCommandIdentity, type LockCommand, type LockCommandResult } from "./standalone-lock-control.js";
+import { lockCommandTarget, validLockCommandIdentity, type LockCommand, type LockCommandResult } from "./standalone-lock-control.js";
 import { framedLockFirmwareSupported, lockAccountRole, lockTimezone, STANDALONE_LOCK_CHANNEL, standaloneLockFormat } from "./standalone-lock-status.js";
 import { LocalMotionCollector, LocalMotionError, type LocalMotionSummary } from "../stream/local-motion-trial.js";
 import { C31IndexError, validateC31IndexWindow, type C31IndexSummary, type C31IndexWindow } from "../stream/c31-recording-index.js";
@@ -116,6 +116,9 @@ class AlarmReadRouteChangedError extends Error {
 
 const logger = createLogger("provider");
 const knownPushModels = new Set(GENERATED_CATALOGUE_DEVICES.flatMap(device => device.models));
+/** Allow about eight seconds for the bolt after a framed lock accepts a command. */
+const FRAMED_LOCK_EXTRA_READS = 4;
+const FRAMED_LOCK_READ_INTERVAL_MILLISECONDS = 2_000;
 const DSK_REFRESH_SKEW_MILLISECONDS = 60_000;
 
 // Long enough for a call to finish starting or moving, short of the wait a viewer will sit through.
@@ -1521,14 +1524,14 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   }
 
   /**
-   * Send one lock or unlock command to an exact standalone T8520 on explicit request.
+   * Send one lock or unlock command to an exact standalone T8520 or T8502 on explicit request.
    *
    * It needs its own opt-in and an administrator or owner membership of the
    * signed-in account. The lock is read first and nothing is sent when it is
    * already in the requested state or its state is unknown. It is read again
    * afterwards, and only that reading can confirm the command.
    */
-  async runClassicLockCommandTrial(serial: string, command: LockCommand, signal: AbortSignal): Promise<LockCommandResult> {
+  async runLockCommandTrial(serial: string, command: LockCommand, signal: AbortSignal): Promise<LockCommandResult> {
     if (!this.config.experimentalLockControl || command !== "lock" && command !== "unlock") throw new T85V0StatusError("admission", "feature_disabled");
     return await this.#lockTrial(serial, signal, command) as LockCommandResult;
   }
@@ -1540,7 +1543,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const accountBinding = this.#client.authenticatedBinding();
     const standalone = device ? standaloneLockFormat(device) : null;
     const peer = device ? standalone ? device : this.#devices.get(device.parentSerial) : undefined;
-    if (command && standalone !== "classic") throw new T85V0StatusError("admission", "unsupported_model");
+    if (command && !standalone) throw new T85V0StatusError("admission", "unsupported_model");
     let accountRole: LockAccountRole | undefined, timezone: string | null = null;
     let shortUserId = "", userName = "", commandSent = false;
     const standaloneReason = (rows: readonly MegaInventoryDevice[], lock: MegaInventoryDevice): T85V0AdmissionReason | null => {
@@ -1653,9 +1656,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (!dsk) throw new T85V0StatusError("admission", "connection_key_unavailable");
       let publicKey = "";
       if (command) {
-        try { publicKey = await owned(() => this.#client.lockPublicKey(serial, controller.signal)); }
-        catch (error) { throw error instanceof T85V0StatusError ? error : failure ?? new T85V0StatusError("admission", "lock_key_unavailable"); }
-        if (!validClassicLockCommandIdentity({ serial, accountId: device!.adminUserId!, shortUserId, userName, publicKey })) {
+        if (standalone === "classic") {
+          try { publicKey = await owned(() => this.#client.lockPublicKey(serial, controller.signal)); }
+          catch (error) { throw error instanceof T85V0StatusError ? error : failure ?? new T85V0StatusError("admission", "lock_key_unavailable"); }
+        }
+        if (!validLockCommandIdentity({ format: standalone!, serial, accountId: device!.adminUserId!, shortUserId, userName, publicKey, keyTime: 0 })) {
           throw new T85V0StatusError("admission", "lock_key_unavailable");
         }
       }
@@ -1672,13 +1677,16 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       await owned(() => { started = true; return session!.start(); });
       if (session.stats.closeReason !== "open") throw new T85V0StatusError("session");
       boundary = "inventory"; await fresh(); current();
-      const now = Math.floor(Date.now() / 1000);
-      const keyTime = Math.max(now, this.#lockStatusTime + 1);
-      if (keyTime > 0xffffffff || this.#lockStatusSequence >= 0xffffffff) throw new T85V0StatusError("admission", "query_counter_exhausted");
-      this.#lockStatusTime = keyTime;
+
+      // Framed answers are matched by this time, so every request on a connection needs its own.
+      const nextKeyTime = (): number => {
+        const next = Math.max(Math.floor(Date.now() / 1000), this.#lockStatusTime + 1);
+        if (next > 0xffffffff || this.#lockStatusSequence >= 0xffffffff) throw new T85V0StatusError("admission", "query_counter_exhausted");
+        return this.#lockStatusTime = next;
+      };
       const sequence = ++this.#lockStatusSequence;
       if (command) {
-        const read = () => owned(() => session!.readStandaloneLockStatus({ format: "classic", serial, accountId: device!.adminUserId!, timezone, keyTime },
+        const read = () => owned(() => session!.readStandaloneLockStatus({ format: standalone!, serial, accountId: device!.adminUserId!, timezone, keyTime: nextKeyTime() },
           current, phase => { boundary = phase; }));
         const target = lockCommandTarget(command), first = await read(), before = first.reportedState;
         const role = accountRole ? { accountRole } : {};
@@ -1687,16 +1695,26 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
 
         // Recheck the account and lock immediately before the only step that can move the bolt.
         boundary = "inventory"; await fresh(); current(); boundary = "command";
-        const answer = await owned(() => session!.commandClassicLock({ serial, accountId: device!.adminUserId!, shortUserId, userName, publicKey },
-          command, 1 + Math.floor(Math.random() * 999), current, () => { commandSent = true; }));
+        const commandTime = nextKeyTime();
+        const answer = await owned(() => session!.commandStandaloneLock({ format: standalone!, serial, accountId: device!.adminUserId!, shortUserId, userName,
+          publicKey, keyTime: commandTime }, command, standalone === "framed" ? commandTime : 1 + Math.floor(Math.random() * 999), current, () => { commandSent = true; }));
 
         // Past this point the bolt may have moved, so report uncertainty instead of failing.
         let after: T85V0StatusSummary["reportedState"] = "unknown";
-        try { after = (await read()).reportedState; } catch { /* The outcome below stays unconfirmed. */ }
+        try {
+          after = (await read()).reportedState;
+
+          // A framed lock answers when it accepts, before the bolt finishes. Reading again is safe because it cannot move it.
+          for (let extra = 0; standalone === "framed" && answer.resultCode === 0 && after !== target && extra < FRAMED_LOCK_EXTRA_READS; extra++) {
+            await owned(() => new Promise(resolve => setTimeout(resolve, FRAMED_LOCK_READ_INTERVAL_MILLISECONDS)));
+            after = (await read()).reportedState;
+          }
+        } catch { /* The outcome below stays unconfirmed unless the last reading showed the target. */ }
         const outcome = after === target ? "confirmed" as const : answer.resultCode !== null && answer.resultCode < 0 ? "refused" as const : "unconfirmed" as const;
         logger.info("lock_command_trial", `command=${command} outcome=${outcome} before=${before} after=${after} result_code=${answer.resultCode ?? "none"} reported=${answer.reported}`);
         return { command, outcome, before, after, resultCode: answer.resultCode, ...role };
       }
+      const keyTime = nextKeyTime();
       const summary = await owned(() => standalone
         ? session!.readStandaloneLockStatus({ format: standalone, serial, accountId: device!.adminUserId!, timezone, keyTime },
           current, phase => { boundary = phase; })

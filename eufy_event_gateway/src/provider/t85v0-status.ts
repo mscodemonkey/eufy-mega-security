@@ -144,10 +144,18 @@ export function validT85V0StatusIdentity(identity: T85V0StatusIdentity): boolean
 export function buildT85V0StatusQuery(identity: T85V0StatusIdentity, keyTime: number, sequence: number, unixTime: number,
   includeA3 = true): Buffer {
   if (!validT85V0StatusIdentity(identity) || !uint32(keyTime) || !uint32(sequence) || !uint32(unixTime)) throw new T85V0StatusError("admission");
+  return sealLockFrame(identity, { opcode: 34, apiCommand: 6012, fields: includeA3 ? [Buffer.from([0])] : [] }, keyTime, sequence, unixTime);
+}
+
+/**
+ * Seal one framed request. The time and account fields always come first, and
+ * the caller owns the opcode, its paired API command and any later fields.
+ */
+export function sealLockFrame(identity: T85V0StatusIdentity, request: { readonly opcode: number; readonly apiCommand: number; readonly fields: readonly Buffer[] },
+  keyTime: number, sequence: number, unixTime: number): Buffer {
   const timestamp = Buffer.alloc(4); timestamp.writeUInt32LE(unixTime);
   const owner = Buffer.from(identity.accountId, "ascii");
-  const tlv = Buffer.concat([Buffer.from([0xa1, 4]), timestamp, Buffer.from([0xa2, owner.length]), owner,
-    ...(includeA3 ? [Buffer.from([0xa3, 1, 0])] : [])]);
+  const tlv = Buffer.concat([timestamp, owner, ...request.fields].flatMap((field, index) => [Buffer.from([0xa1 + index, field.length]), field]));
   const aligned = Buffer.alloc(Math.ceil(tlv.length / 16) * 16); tlv.copy(aligned);
   const key = statusKey(identity, keyTime);
   let encrypted: Buffer;
@@ -157,9 +165,9 @@ export function buildT85V0StatusQuery(identity: T85V0StatusIdentity, keyTime: nu
   } finally { key.fill(0); aligned.fill(0); tlv.fill(0); owner.fill(0); }
   const frame = Buffer.alloc(encrypted.length + 10);
   frame.set([0xff, 9]); frame.writeUInt16LE(frame.length, 2); frame.set([3, 0, 2], 4);
-  frame.writeUInt16BE(0x4022, 7); encrypted.copy(frame, 9); frame[frame.length - 1] = checksum(frame.subarray(0, -1));
+  frame.writeUInt16BE(0x4000 | request.opcode, 7); encrypted.copy(frame, 9); frame[frame.length - 1] = checksum(frame.subarray(0, -1));
   const result = Buffer.from(JSON.stringify({ account_id: identity.accountId, cmd: 1940, mChannel: identity.channel, mValue3: 0,
-    payload: { apiCommand: 6012, lock_payload: frame.toString("hex"), seq_num: sequence, time: keyTime } }));
+    payload: { apiCommand: request.apiCommand, lock_payload: frame.toString("hex"), seq_num: sequence, time: keyTime } }));
   encrypted.fill(0); frame.fill(0);
   return result;
 }
@@ -183,20 +191,8 @@ export function decodeT85V0StatusReply(bytes: Buffer, identity: T85V0StatusIdent
 
 /** Decode one already correlated opcode-34 answer. Any other opcode or a damaged frame fails closed. */
 export function decodeLockStatusFrame(hex: string, identity: T85V0StatusIdentity, keyTime: number): T85V0StatusSummary {
-  const frame = Buffer.from(hex, "hex");
-  if (frame.length < 26 || frame.length > 4096 || frame.readUInt16LE(2) !== frame.length
-    || frame[0] !== 0xff || frame[1] !== 9 || frame[4] !== 3 || frame[5] !== 0 || frame[6] !== 2
-    || frame.readUInt16BE(7) !== 0x4822 || (frame.length - 10) % 16 !== 0
-    || checksum(frame.subarray(0, -1)) !== frame[frame.length - 1]) throw new T85V0StatusError("malformed");
-  const key = statusKey(identity, keyTime);
-  let plain: Buffer;
+  const plain = openLockFrame(hex, identity, keyTime, 34);
   try {
-    const decipher = createDecipheriv("aes-128-cbc", key, Buffer.from(identity.serial, "ascii"));
-    plain = Buffer.concat([decipher.update(frame.subarray(9, -1)), decipher.final()]);
-  } catch { throw new T85V0StatusError("malformed"); }
-  finally { key.fill(0); frame.fill(0); }
-  try {
-    if (!plain.length) throw new T85V0StatusError("malformed");
     if (plain[0] !== 0) throw new T85V0StatusError("rejected", undefined, undefined, undefined, { deviceCode: plain.readInt8(0) });
     const fields = new Map<number, Buffer>();
     let offset = 1;
@@ -211,6 +207,24 @@ export function decodeLockStatusFrame(hex: string, identity: T85V0StatusIdentity
     return { reportedState: state === 4 ? "locked" : state === 3 ? "unlocked" : "unknown",
       batteryPercent: fields.get(0xa1)![0]!, physicalConfirmationRequired: true };
   } finally { plain.fill(0); }
+}
+
+/** Open one correlated answer to the given opcode. The caller owns and clears the nonempty plaintext. */
+export function openLockFrame(hex: string, identity: T85V0StatusIdentity, keyTime: number, opcode: number): Buffer {
+  const frame = Buffer.from(hex, "hex");
+  if (frame.length < 26 || frame.length > 4096 || frame.readUInt16LE(2) !== frame.length
+    || frame[0] !== 0xff || frame[1] !== 9 || frame[4] !== 3 || frame[5] !== 0 || frame[6] !== 2
+    || frame.readUInt16BE(7) !== (0x4800 | opcode) || (frame.length - 10) % 16 !== 0
+    || checksum(frame.subarray(0, -1)) !== frame[frame.length - 1]) throw new T85V0StatusError("malformed");
+  const key = statusKey(identity, keyTime);
+  let plain: Buffer;
+  try {
+    const decipher = createDecipheriv("aes-128-cbc", key, Buffer.from(identity.serial, "ascii"));
+    plain = Buffer.concat([decipher.update(frame.subarray(9, -1)), decipher.final()]);
+  } catch { throw new T85V0StatusError("malformed"); }
+  finally { key.fill(0); frame.fill(0); }
+  if (!plain.length) throw new T85V0StatusError("malformed");
+  return plain;
 }
 
 function statusKey(identity: T85V0StatusIdentity, time: number): Buffer {

@@ -41,7 +41,7 @@ async function serve(context: TestContext, address: string, run: (url: string, c
     calls.push(serial);
     if (fail) throw new T85V0StatusError("rejected", undefined, "reply", undefined, { accountRole: "guest", deviceCode: -110 });
     return { reportedState: "locked", batteryPercent: 80, physicalConfirmationRequired: true, accountRole: "admin", protection: "clear" };
-  }, runClassicLockCommandTrial: async (serial: string, command: string) => {
+  }, runLockCommandTrial: async (serial: string, command: string) => {
     calls.push(`${command}:${serial}`);
     if (fail) throw fail === "detail" ? new T85V0StatusError("cancelled", undefined, "command", undefined, { commandSent: true }) : Error("private");
     return { command, outcome: "confirmed", before: "unlocked", after: "locked", resultCode: 0, accountRole: "admin" };
@@ -96,7 +96,7 @@ test("an empty inventory explains what to do and offers no button", () => {
 
 const command = (value: unknown) => ({ ...consent, body: JSON.stringify(value) });
 
-test("commands need their own option, a T8520, the open door confirmation and Home Assistant", async context => {
+test("commands need their own option, a supported lock, the open door confirmation and Home Assistant", async context => {
   const lockNow = command({ command: "lock", atOpenDoorWithKey: true });
   await serve(context, "172.30.32.2", async (url, calls) => {
     assert.doesNotMatch(await (await fetch(`${url}/lock-check`)).text(), /data-command/);
@@ -110,7 +110,7 @@ test("commands need their own option, a T8520, the open door confirmation and Ho
   await serve(context, "172.30.32.2", async (url, calls, failNext) => {
     const page = await (await fetch(`${url}/lock-check`)).text();
     assert.match(page, /data-command="unlock"/); assert.doesNotMatch(page, /id="ready"[^>]*checked/);
-    for (const [path, init, status] of [["back", lockNow, 404], ["other", lockNow, 404], ["front", {}, 404], ["front", command({ command: "lock" }), 400],
+    for (const [path, init, status] of [["e30", lockNow, 404], ["other", lockNow, 404], ["front", {}, 404], ["front", command({ command: "lock" }), 400],
       ["front", command({ command: "open", atOpenDoorWithKey: true }), 400], ["front", command({ command: "lock", atOpenDoorWithKey: true, extra: 1 }), 400]] as const) {
       assert.equal((await fetch(`${url}/lock-check/command/${path}`, init)).status, status);
     }
@@ -122,7 +122,8 @@ test("commands need their own option, a T8520, the open door confirmation and Ho
       const failed = await (await fetch(`${url}/lock-check/command/front`, lockNow)).json() as Record<string, unknown>;
       assert.deepEqual([failed.summary, failed.commandSent], [summary, true]);
     }
-    assert.deepEqual(calls, ["lock:front", "lock:front", "lock:front"]);
+    assert.equal((await fetch(`${url}/lock-check/command/back`, command({ command: "unlock", atOpenDoorWithKey: true }))).status, 409);
+    assert.deepEqual(calls, ["lock:front", "lock:front", "lock:front", "unlock:back"]);
   }, true);
 });
 

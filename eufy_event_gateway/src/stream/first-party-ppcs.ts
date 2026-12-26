@@ -27,7 +27,7 @@ import { e21PreferenceContracts, validateE21Preference, type E21Preference } fro
 
 import { cameraSettingProfile, cameraSettingWireValue, type CameraSettingChange } from "../provider/camera-settings.js";
 import { buildT85V0StatusQuery, decodeT85V0StatusReply, T85V0StatusError, type LockKeyReply, type LockStatusFailureDetail, type LockStatusProtection, type T85V0StatusIdentity, type T85V0StatusSummary } from "../provider/t85v0-status.js";
-import { buildClassicLockCommand, decodeClassicLockCommandNotice, type ClassicLockCommandIdentity, type LockCommand, type LockCommandAnswer } from "../provider/standalone-lock-control.js";
+import { buildLockCommand, decodeLockCommandNotice, type LockCommandIdentity, type LockCommand, type LockCommandAnswer } from "../provider/standalone-lock-control.js";
 import { buildStandaloneLockStatusQuery, decodeStandaloneLockReply, STANDALONE_LOCK_CHANNEL, type StandaloneLockQuery } from "../provider/standalone-lock-status.js";
 import { C31IndexError, summarizeC31Index, validateC31IndexWindow, type C31IndexSummary } from "./c31-recording-index.js";
 import { C31ContinuousReader, requireC31ContinuousInterval } from "./c31-continuous-recording.js";
@@ -126,7 +126,7 @@ const CLASSIC_LOCK_KEY_WAIT_MILLISECONDS = 5_000;
 const STANDALONE_LOCK_REPLY_MILLISECONDS = 12_000;
 
 /** Time for a bolt to finish moving and report its result. */
-const CLASSIC_LOCK_COMMAND_MILLISECONDS = 20_000;
+const LOCK_COMMAND_MILLISECONDS = 20_000;
 const LOOKUP_RETRY_MILLISECONDS = 1_000;
 const PPCS_RECEIVE_BUFFER_BYTES = 1024 * 1024;
 const PPCS_SEQUENCE_LOOKBACK = 0x8000;
@@ -1601,7 +1601,7 @@ export interface PpcsCameraOptions {
   /** Provider-admitted read-only status check on a lock that is its own station. */
   readonly standaloneLockStatus?: boolean;
 
-  /** Also allow one owned lock or unlock command on an admitted classic lock. */
+  /** Also allow one owned lock or unlock command on an admitted standalone lock. */
   readonly standaloneLockControl?: boolean;
 
   /** Eufy account identity required inside camera control payloads. */
@@ -2037,7 +2037,7 @@ export class FirstPartyPpcsSession {
     timer: NodeJS.Timeout; sends: number; resultCode?: number; resultExtraBytes?: number } | null = null;
 
   /** Own the single command this connection may send, until its answer, timeout or closure. */
-  #standaloneCommand: { readonly command: LockCommand; readonly resolve: (value: LockCommandAnswer) => void;
+  #standaloneCommand: { readonly command: LockCommand; readonly identity: LockCommandIdentity; readonly resolve: (value: LockCommandAnswer) => void;
     readonly resend: (sequence: number) => void; readonly timer: NodeJS.Timeout;
     resultCode: number | null; sequenceRefused: boolean; resent: boolean } | null = null;
   #standaloneCommandUsed = false;
@@ -3496,21 +3496,22 @@ export class FirstPartyPpcsSession {
    * sequence without acting, together with the sequence that it then states.
    * observeSent runs just before the first datagram leaves.
    */
-  async commandClassicLock(identity: ClassicLockCommandIdentity, command: LockCommand, sequence: number, current: () => void,
+  async commandStandaloneLock(identity: LockCommandIdentity, command: LockCommand, sequence: number, current: () => void,
     observeSent: () => void): Promise<LockCommandAnswer> {
     if (this.#options.standaloneLockControl !== true || this.#options.standaloneLockStatus !== true || this.#options.purpose !== "control"
       || this.#closed || !this.#remote || this.#options.homeBaseAttached || this.#options.channel !== STANDALONE_LOCK_CHANNEL
       || identity.serial !== this.#options.stationSerial || identity.accountId !== this.#options.accountId
+      || identity.format === "framed" && !this.#standaloneLockKeyRefused
       || this.#level2Key || this.#standaloneLock || this.#standaloneCommandUsed) throw new T85V0StatusError("admission");
     const dispatch = (next: number): void => {
-      const body = buildClassicLockCommand(identity, command, next);
+      const body = buildLockCommand(identity, command, next);
       try { current(); observeSent(); this.#sendCommand(1350, rawPayload(body, STANDALONE_LOCK_CHANNEL, 0, [1, 0], 0)); }
       finally { body.fill(0); }
     };
     this.#standaloneCommandUsed = true;
     return new Promise<LockCommandAnswer>((resolve, reject) => {
-      this.#standaloneCommand = { command, resolve, resultCode: null, sequenceRefused: false, resent: false, resend: dispatch,
-        timer: setTimeout(() => this.#finishStandaloneCommand(false), CLASSIC_LOCK_COMMAND_MILLISECONDS) };
+      this.#standaloneCommand = { command, identity, resolve, resultCode: null, sequenceRefused: false, resent: false, resend: dispatch,
+        timer: setTimeout(() => this.#finishStandaloneCommand(false), LOCK_COMMAND_MILLISECONDS) };
       try { dispatch(sequence); }
       catch (error) {
         clearTimeout(this.#standaloneCommand.timer); this.#standaloneCommand = null;
@@ -3540,8 +3541,8 @@ export class FirstPartyPpcsSession {
       return;
     }
     const record = parsePpcsControlRecord(payload);
-    const notice = record ? decodeClassicLockCommandNotice(record, pending.command) : null;
-    if (notice?.kind === "result") { pending.resultCode = notice.code; this.#finishStandaloneCommand(notice.code === 0); }
+    const notice = record ? decodeLockCommandNotice(record, pending.command, pending.identity) : null;
+    if (notice?.kind === "result") { pending.resultCode = notice.code; this.#finishStandaloneCommand(notice.code === 0 && pending.identity.format === "classic"); }
     else if (notice?.kind === "sequence" && pending.sequenceRefused && !pending.resent) {
       pending.resent = true; pending.sequenceRefused = false;
       try { pending.resend(notice.next); } catch { this.#finishStandaloneCommand(false); }

@@ -390,7 +390,7 @@ export class GatewayServer {
     const abort = (): void => { if (!response.writableEnded) controller.abort(); };
     response.once("close", abort);
     try {
-      const result = await this.provider.runClassicLockCommandTrial!(serial, body.command, controller.signal);
+      const result = await this.provider.runLockCommandTrial!(serial, body.command, controller.signal);
       json(response, 200, { command: result.command, outcome: result.outcome, before: result.before, after: result.after, resultCode: result.resultCode });
     } catch (error) {
       const failure = error instanceof T85V0StatusError ? error : new T85V0StatusError(controller.signal.aborted ? "cancelled" : "session");
@@ -419,11 +419,11 @@ export class GatewayServer {
     }
     const locks = this.state.listLocks().filter(lock => lock.readOnly && ["T8520", "T8520J11", "T8520S", "T8502"].includes(lock.model));
     const controls = this.config.apiToken !== null && this.config.experimentalModelControls && this.config.experimentalLockControl
-      && this.provider.runClassicLockCommandTrial !== undefined;
+      && this.provider.runLockCommandTrial !== undefined;
     if (url.pathname === "/lock-check" && request.method === "GET") return html(response, 200, lockCheckPage(locks, controls));
     if (url.pathname.startsWith("/lock-check/command/")) {
       const target = decodeURIComponent(url.pathname.slice("/lock-check/command/".length));
-      if (request.method !== "POST" || !controls || !locks.some(lock => lock.serial === target && lock.model !== "T8502")) {
+      if (request.method !== "POST" || !controls || !locks.some(lock => lock.serial === target)) {
         return json(response, 404, { stage: "admission" });
       }
       return await this.#lockCommandTrial(request, response, url, target);

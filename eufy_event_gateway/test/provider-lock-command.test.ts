@@ -1,5 +1,5 @@
 /**
- * Verifies when the provider may send a T8520 command and what it may claim
+ * Verifies when the provider may send a lock command and what it may claim
  * afterwards. Cloud rows and lock answers are synthetic, and the network is forbidden.
  */
 import assert from "node:assert/strict";
@@ -40,15 +40,18 @@ const cases: { name: string; row?: Record<string, unknown>; later?: Record<strin
   { name: "no member name", row: { member: { ...member, nick_name: undefined } }, states: ["unlocked", "locked"], answer: 0, outcome: "confirmed", after: "locked", userName: "synthetic", sent: true },
   { name: "blank member name", row: { member: { ...member, nick_name: " " } }, states: ["unlocked", "locked"], answer: 0, outcome: "confirmed", after: "locked", userName: "synthetic", sent: true },
   { name: "no lock key", keyFails: true, reason: "lock_key_unavailable", sent: false },
-  { name: "T8502", row: { device_sn: "T8502N1000000001", device_model: "T8502", device_type: 180, main_sw_version: "2.1.1.1" }, reason: "unsupported_model", sent: false },
+  { name: "T8502 bolt still moving", row: { device_sn: "T8502N1000000001", device_model: "T8502", device_type: 180, main_sw_version: "2.1.1.1" }, keyFails: true, states: ["unlocked", "unlocked", "unknown", "locked"], answer: 0, outcome: "confirmed", after: "locked", sent: true },
+  { name: "T8502 never moves", row: { device_sn: "T8502N1000000001", device_model: "T8502", device_type: 180, main_sw_version: "2.1.1.1" }, states: Array<State>(6).fill("unlocked"), answer: 0, outcome: "unconfirmed", after: "unlocked", sent: true },
+  { name: "T8502 silent", row: { device_sn: "T8502N1000000001", device_model: "T8502", device_type: 180, main_sw_version: "2.1.1.1" }, states: ["unlocked", "unlocked"], answer: null, outcome: "unconfirmed", after: "unlocked", sent: true },
+  { name: "T8502 with later firmware", row: { device_sn: "T8502N1000000001", device_model: "T8502", device_type: 180, main_sw_version: "2.2.0.0" }, reason: "firmware_unsupported", sent: false },
   { name: "T8520P", row: { device_sn: "T8520N8000000001" }, reason: "unsupported_model", sent: false },
 ];
 
-for (const item of cases) test(`T8520 command: ${item.name}`, async context => {
+for (const item of cases) test(`lock command: ${item.name}`, async context => {
   const directory = await mkdtemp(join(tmpdir(), "lock-command-")), row = { ...base, ...item.row }, serial = row.device_sn;
   context.mock.method(process.stdout, "write", () => true); context.mock.method(process.stderr, "write", () => true);
   const network = context.mock.method(globalThis, "fetch", async () => { throw Error("Network forbidden"); });
-  let reads = 0;
+  let reads = 0; const keyTimes: number[] = [];
   context.mock.method(MegaClient.prototype, "authenticatedBinding", () => () => true);
   context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (id: string) => id === "synthetic-member");
   context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
@@ -59,20 +62,23 @@ for (const item of cases) test(`T8520 command: ${item.name}`, async context => {
   context.mock.method(FirstPartyPpcsSession.prototype, "start", async () => undefined);
   context.mock.method(FirstPartyPpcsSession.prototype, "waitUntilClosed", async () => undefined);
   context.mock.method(FirstPartyPpcsSession.prototype, "close", function(this: FirstPartyPpcsSession) { this.output.end(); });
-  context.mock.method(FirstPartyPpcsSession.prototype, "readStandaloneLockStatus", async () => {
+  context.mock.method(FirstPartyPpcsSession.prototype, "readStandaloneLockStatus", async (query: { keyTime: number }) => {
+    keyTimes.push(query.keyTime);
     const state = item.states![reads++]!;
     if (state instanceof Error) throw state;
     return { reportedState: state, batteryPercent: 60, physicalConfirmationRequired: true as const, protection: item.protection ?? "clear" as const };
   });
-  const command = context.mock.method(FirstPartyPpcsSession.prototype, "commandClassicLock",
-    async (identity: { userName: string }, _command: unknown, _sequence: number, current: () => void, sent: () => void) => {
+  const command = context.mock.method(FirstPartyPpcsSession.prototype, "commandStandaloneLock",
+    async (identity: { userName: string; format: string; keyTime: number; publicKey: string }, _command: unknown, _sequence: number, current: () => void, sent: () => void) => {
+      keyTimes.push(identity.keyTime); const framed = serial.startsWith("T8502");
+      assert.equal(identity.format, framed ? "framed" : "classic"); assert.equal(identity.publicKey === "", framed);
       assert.equal(identity.userName, item.userName ?? "Someone"); current(); sent(); return { resultCode: item.answer!, reported: false };
     });
   const provider = new EufyProvider({ username: "synthetic@example.invalid", password: "synthetic", country: "AU", persistentDirectory: directory,
     maxStreamSeconds: 120, experimentalModelControls: true, experimentalLockControl: item.enabled !== false });
   try {
     await provider.start(new Proxy({}, { get: () => () => undefined }) as unknown as ProviderEvents);
-    const operation = provider.runClassicLockCommandTrial(serial, "lock", new AbortController().signal);
+    const operation = provider.runLockCommandTrial(serial, "lock", new AbortController().signal);
     if (item.outcome) {
       assert.deepEqual(await operation, { command: "lock", outcome: item.outcome, before: item.states![0], after: item.after,
         resultCode: item.answer ?? null, accountRole: item.name === "owner membership" ? "owner" : "admin" });
@@ -81,6 +87,8 @@ for (const item of cases) test(`T8520 command: ${item.name}`, async context => {
       assert.notEqual(error.detail?.commandSent, true); return true;
     });
     assert.equal(command.mock.callCount(), item.sent ? 1 : 0);
+    assert.equal(new Set(keyTimes).size, keyTimes.length, "every request has its own key time");
+    if (!(item.states?.some(state => state instanceof Error))) assert.equal(reads, item.states?.length ?? 0);
     assert.equal(network.mock.callCount(), 0);
   } finally { await provider.close(); await rm(directory, { recursive: true, force: true }); }
 });

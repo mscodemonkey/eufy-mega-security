@@ -1,14 +1,18 @@
 /**
- * Encodes one lock or unlock command for the classic T8520 (command 1961) and
- * interprets the lock's answers. The provider owns identity, admission and the
- * before and after readings. PPCS owns transport and sends each command once.
+ * Encodes one lock or unlock command for a standalone Wi-Fi lock and interprets
+ * the lock's answers. The provider owns identity, admission and the before and
+ * after readings. PPCS owns transport and sends each command once.
  *
- * Each command carries a fresh AES key, sealed for the public key that Eufy
- * publishes for that lock. Nothing here is logged or kept after sending. The
- * T8502 uses the opposite lock and unlock values, so it must never use this module.
+ * The two formats use opposite values. A classic T8520 (command 1961) locks with
+ * 1 under a fresh AES key sealed for that lock's public key. A framed T8502
+ * (command 1940, opcode 35) locks with 0 in its encrypted lock frame. Each value
+ * therefore exists only in its own builder. Nothing here is logged or kept.
  */
 import { createCipheriv, createECDH, createHmac, randomBytes } from "node:crypto";
-import type { LockAccountRole, T85V0StatusSummary } from "./t85v0-status.js";
+import { STANDALONE_LOCK_CHANNEL, type StandaloneLockFormat } from "./standalone-lock-status.js";
+import {
+  openLockFrame, replyTime, sealLockFrame, validT85V0StatusIdentity, type LockAccountRole, type T85V0StatusSummary,
+} from "./t85v0-status.js";
 
 /** The only two actions this trial can express. */
 export type LockCommand = "lock" | "unlock";
@@ -16,16 +20,22 @@ export type LockCommand = "lock" | "unlock";
 const CLASSIC_ACTUATE = 1961;
 const CLASSIC_STATUS = 1955;
 const SEQUENCE_MARK = 1916;
+const FRAMED_TRANSFER = 1940;
+const FRAMED_ACTUATE = { opcode: 35, apiCommand: 6018 } as const;
 
 /** Private membership and key facts for one command, taken from fresh inventory. */
-export interface ClassicLockCommandIdentity {
+export interface LockCommandIdentity {
+  readonly format: StandaloneLockFormat;
   readonly serial: string;
   readonly accountId: string;
   readonly shortUserId: string;
   readonly userName: string;
 
-  /** Uncompressed P-256 point as 128 hexadecimal digits, without its 04 prefix. */
+  /** Classic only: uncompressed P-256 point as 128 hexadecimal digits, without its 04 prefix. */
   readonly publicKey: string;
+
+  /** Framed only: unique seconds that select this command's key and mark the answer to it. */
+  readonly keyTime: number;
 }
 
 /** What the lock said about one dispatched command, before the independent reading. */
@@ -56,11 +66,12 @@ export function lockCommandTarget(command: LockCommand): "locked" | "unlocked" {
   return command === "lock" ? "locked" : "unlocked";
 }
 
-/** Accept only a complete identity whose public key is a point on the curve. */
-export function validClassicLockCommandIdentity(identity: ClassicLockCommandIdentity): boolean {
-  if (!/^T8520[A-Z0-9][A-Z0-9]{10}$/i.test(identity.serial) || !/^[\x21-\x7e]{12,255}$/.test(identity.accountId)
-    || !/^[a-fA-F0-9]{4}$/.test(identity.shortUserId) || !identity.userName || identity.userName.length > 128
-    || !/^[a-fA-F0-9]{128}$/.test(identity.publicKey)) return false;
+/** Accept only a complete identity for its own format. A classic public key must be a point on the curve. */
+export function validLockCommandIdentity(identity: LockCommandIdentity): boolean {
+  if (!validT85V0StatusIdentity({ serial: identity.serial, accountId: identity.accountId, channel: STANDALONE_LOCK_CHANNEL })
+    || !/^[a-fA-F0-9]{4}$/.test(identity.shortUserId) || !identity.userName || Buffer.byteLength(identity.userName) > 255) return false;
+  if (identity.format === "framed") return /^T8502/i.test(identity.serial) && uint32(identity.keyTime);
+  if (identity.format !== "classic" || !/^T8520/i.test(identity.serial) || !/^[a-fA-F0-9]{128}$/.test(identity.publicKey)) return false;
   try {
     const probe = createECDH("prime256v1"); probe.generateKeys();
     probe.computeSecret(Buffer.from(`04${identity.publicKey}`, "hex"));
@@ -68,10 +79,22 @@ export function validClassicLockCommandIdentity(identity: ClassicLockCommandIden
   } catch { return false; }
 }
 
-/** Build one command. Calling this again always uses new key material. */
-export function buildClassicLockCommand(identity: ClassicLockCommandIdentity, command: LockCommand, sequence: number): Buffer {
-  if (!validClassicLockCommandIdentity(identity) || command !== "lock" && command !== "unlock"
-    || !Number.isInteger(sequence) || sequence < 0 || sequence > 0xffffffff) throw new Error("Lock command is unavailable");
+/** Build one command. A classic lock gets new key material every time. */
+export function buildLockCommand(identity: LockCommandIdentity, command: LockCommand, sequence: number): Buffer {
+  if (!validLockCommandIdentity(identity) || command !== "lock" && command !== "unlock"
+    || !uint32(sequence)) throw new Error("Lock command is unavailable");
+  return identity.format === "framed" ? framedCommand(identity, command, sequence) : classicCommand(identity, command, sequence);
+}
+
+/** Opcode 35 locks with 0 and unlocks with 1, then names the member who acted. */
+function framedCommand(identity: LockCommandIdentity, command: LockCommand, sequence: number): Buffer {
+  const fields = [Buffer.from([command === "lock" ? 0 : 1]), Buffer.from(identity.userName), Buffer.from(identity.shortUserId, "hex")];
+  return sealLockFrame({ serial: identity.serial, accountId: identity.accountId, channel: STANDALONE_LOCK_CHANNEL },
+    { ...FRAMED_ACTUATE, fields }, identity.keyTime, sequence, Math.floor(Date.now() / 1000));
+}
+
+/** Command 1961 locks with 1 and unlocks with 0. */
+function classicCommand(identity: LockCommandIdentity, command: LockCommand, sequence: number): Buffer {
 
   // Eufy seals the key's uppercase hexadecimal spelling, not its raw bytes.
   const key = randomBytes(16), spelling = Buffer.from(key.toString("hex").toUpperCase(), "ascii");
@@ -105,23 +128,41 @@ function sealForLock(plaintext: Buffer, publicKey: string): Buffer {
 }
 
 /** One relevant notification, or null for anything that does not answer this command. */
-export type ClassicLockCommandNotice =
+export type LockCommandNotice =
   | { readonly kind: "result"; readonly code: number }
   | { readonly kind: "sequence"; readonly next: number };
 
 /**
- * Read a notification while one command is active. A successful report of the
- * other state may belong to an earlier action, so it is not an answer.
+ * Read a notification while one command is active. For a classic lock, a
+ * successful report of the other state may belong to an earlier action, so it is
+ * not an answer. A framed lock repeats the key time, which ties its answer to the
+ * command, but zero there means accepted and does not state where the bolt is.
  */
-export function decodeClassicLockCommandNotice(record: Record<string, unknown>, command: LockCommand): ClassicLockCommandNotice | null {
+export function decodeLockCommandNotice(record: Record<string, unknown>, command: LockCommand, identity: LockCommandIdentity): LockCommandNotice | null {
   let payload: unknown = record.payload;
   if (typeof payload === "string") { try { payload = JSON.parse(payload); } catch { return null; } }
   if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return null;
   const { code, slState, seq_num: mark } = payload as Record<string, unknown>;
   if (record.cmd === SEQUENCE_MARK) {
+    if (identity.format === "framed" && (payload as Record<string, unknown>).lock_cmd !== FRAMED_ACTUATE.opcode) return null;
     return typeof mark === "number" && Number.isInteger(mark) && mark >= 0 && mark < 0xffffffff ? { kind: "sequence", next: mark + 1 } : null;
   }
+  if (identity.format === "framed") return record.cmd === FRAMED_TRANSFER ? framedResult(payload as Record<string, unknown>, identity) : null;
   if (record.cmd !== CLASSIC_STATUS || typeof code !== "number" || !Number.isInteger(code)) return null;
   if (code !== 0) return { kind: "result", code };
   return `${slState}` === (command === "lock" ? "4" : "3") ? { kind: "result", code } : null;
 }
+
+/** Read the signed result of this exact command. Anything that cannot be tied to it is ignored. */
+function framedResult(payload: Record<string, unknown>, identity: LockCommandIdentity): LockCommandNotice | null {
+  const { time, dev_sn: serial, lock_payload: frame } = payload;
+  if (replyTime(time) !== identity.keyTime || serial !== undefined && serial !== identity.serial
+    || typeof frame !== "string" || frame.length > 8192 || !/^(?:[a-fA-F0-9]{2})+$/.test(frame)) return null;
+  try {
+    const plain = openLockFrame(frame, { serial: identity.serial, accountId: identity.accountId, channel: STANDALONE_LOCK_CHANNEL },
+      identity.keyTime, FRAMED_ACTUATE.opcode);
+    try { return { kind: "result", code: plain.readInt8(0) }; } finally { plain.fill(0); }
+  } catch { return null; }
+}
+
+function uint32(value: number): boolean { return Number.isInteger(value) && value >= 0 && value <= 0xffffffff; }
