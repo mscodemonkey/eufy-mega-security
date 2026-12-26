@@ -13,14 +13,23 @@ It answers three questions that lock control depends on:
 
 It has not been confirmed on hardware. A timeout is inconclusive.
 
-## Run the check
+## Run the check in Home Assistant
 
-1. Enable **Experimental model controls** in the app options.
-2. Open **Diagnostics**, load devices and select the lock.
-3. Open **Experimental lock status check**, confirm the read-only consent and
-   choose **Check lock status once**.
+1. Enable `experimental_model_controls` on the app's **Configuration** tab, save,
+   and start or restart the app.
+2. On the app's **Info** tab, choose **Open Web UI**. Wait for **Connected to
+   Eufy**, then choose **Read-only lock check**.
+3. Select a lock, tick the consent box and choose **Check this lock**.
 4. Compare the answer with the lock and the Eufy app. Do not operate the lock
    just for this check.
+
+No gateway token is needed. Home Assistant has already signed you in, and the page
+answers only requests forwarded from the Supervisor's fixed address, `172.30.32.2`.
+Opening the same page directly on port 3218 is refused, because anyone on the local
+network could otherwise use it. The page can request only this read-only check.
+
+On a gateway running outside Home Assistant, use **Experimental lock status check**
+on the **Diagnostics** page with your own gateway token.
 
 Share only the displayed summary, or the complete `lock_status_trial_failed` line.
 Neither contains account details or device identifiers.
