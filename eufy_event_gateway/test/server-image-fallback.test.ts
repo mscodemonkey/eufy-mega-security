@@ -11,7 +11,7 @@ import test from "node:test";
 import { decode } from "jpeg-js";
 
 import { loadConfig } from "../src/config.js";
-import { GatewayState } from "../src/domain/gateway-state.js";
+import { GatewayState, visibleSnapshot } from "../src/domain/gateway-state.js";
 import { waitingImage } from "../src/mega/waiting-image.js";
 import type { CameraProvider } from "../src/provider/provider.js";
 import { GatewayServer } from "../src/server.js";
@@ -70,6 +70,11 @@ test("an attached T8420X never serves a live snapshot from before camera-route v
     const photo = (tag: string): Buffer => Buffer.concat([
       placeholder.subarray(0, 2), Buffer.from([0xff, 0xfe, 0, 6]), Buffer.from(tag), placeholder.subarray(2),
     ]);
+    const oldMetadata = { source: "live" as const, contentType: "image/jpeg", capturedAt: new Date().toISOString(),
+      revision: 1, liveStationSerial: "station-a" };
+    assert.equal(visibleSnapshot(identity, oldMetadata), false);
+    assert.equal(visibleSnapshot({ ...identity, stationSerial: identity.serial }, oldMetadata), false);
+
     const old = photo("old!");
     state.restoreSnapshot(identity.serial, await snapshots.write(identity.serial, old, "image/jpeg", "live"));
     assert.equal(state.getCamera(identity.serial).snapshot, null);
@@ -90,6 +95,11 @@ test("an attached T8420X never serves a live snapshot from before camera-route v
     assert.deepEqual(await read(`snapshot?live_revision=${info.revision}`), current);
     const readRevision = `http://127.0.0.1:${server.port}/api/cameras/floodlight/snapshot?live_revision=`;
     assert.equal((await fetch(readRevision + (info.revision - 1))).status, 409);
+
+    state.registerCamera({ ...identity, streamSupported: false });
+    assert.equal(state.getCamera(identity.serial).snapshot, null);
+    assert.deepEqual(await read("snapshot"), event);
+    assert.equal((await fetch(readRevision + info.revision)).status, 409);
 
     state.registerCamera({ ...identity, stationSerial: "station-b" });
     assert.equal(state.getCamera(identity.serial).snapshot, null);

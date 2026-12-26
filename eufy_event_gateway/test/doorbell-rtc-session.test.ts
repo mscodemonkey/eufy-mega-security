@@ -71,7 +71,7 @@ function payloads(unit: readonly Buffer[]): Buffer[] {
 }
 
 for (const scenario of ["video", "loss", "early-offer", "invalid-offer", "duplicate-offer", "early-busy",
-  "abort-early", "busy", "wrong-owner", "no-video", "cancel-offer"] as const) {
+  "abort-early", "busy", "wrong-owner", "no-video", "hangup-after-answer", "cancel-offer"] as const) {
   test(`native doorbell ${scenario} has bounded media and cleanup`, { timeout: 20_000 }, async context => {
     const generated = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10",
       "-t", "1", "-c:v", "libx264", "-preset", "ultrafast", "-x264-params", "aud=1:repeat-headers=1:keyint=5",
@@ -151,6 +151,10 @@ for (const scenario of ["video", "loss", "early-offer", "invalid-offer", "duplic
           else if (inner.dataType === "ack") acknowledgements++;
           else if (inner.dataType === "info" && data.sdp) {
             answers++;
+            if (scenario === "hangup-after-answer") {
+              reply("hangup", {});
+              return;
+            }
             await camera.setRemoteDescription(new RTCSessionDescription(data.sdp, "answer"));
           } else if (inner.dataType === "info" && data.candidate) {
             await camera.addIceCandidate({ candidate: data.candidate, sdpMid: "0", sdpMLineIndex: 0 });
@@ -202,6 +206,17 @@ for (const scenario of ["video", "loss", "early-offer", "invalid-offer", "duplic
         if (scenario !== "no-video") assert.equal(peerCount, 0);
         assert.equal(answers, scenario === "no-video" ? 1 : 0);
         assert.equal(acknowledgements, scenario === "invalid-offer" || scenario === "no-video" ? 1 : 0);
+      } else if (scenario === "hangup-after-answer") {
+        await assert.rejects(session.start(), error => {
+          assert.ok(error instanceof DoorbellRtcError);
+          assert.equal(error.reason, "signalling_hangup");
+          assert.equal(error.stage, "video");
+          return true;
+        });
+        assert.equal(session.callProgress, "accepted");
+        assert.equal(session.offerReceived, true);
+        assert.equal(answers, 1);
+        assert.equal(chunks.length, 0);
       } else if (scenario === "cancel-offer") {
         const stopped = assert.rejects(session.start(), error => error instanceof DoorbellRtcError && error.stage === "cancelled");
         await entering; controller.abort(); await stopped; finish();

@@ -56,9 +56,9 @@ class ImageCacheTest(unittest.IsolatedAsyncioTestCase):
     async def test_attached_t8420x_waiting_image_cannot_reveal_a_durable_fallback(self) -> None:
         """Keep previously cached files private when the gateway withholds the still."""
         camera = {"model": "T8420X", "deviceType": 3, "stationSerial": "station"}
-        self.assertFalse(MODULE.allow_retained_fallback(camera, "flood"))
-        self.assertTrue(MODULE.allow_retained_fallback(camera, "station"))
-        self.assertTrue(MODULE.allow_retained_fallback({**camera, "model": "T8425"}, "flood"))
+        self.assertFalse(MODULE.allow_retained_fallback(camera))
+        self.assertFalse(MODULE.allow_retained_fallback({**camera, "stationSerial": "flood"}))
+        self.assertTrue(MODULE.allow_retained_fallback({**camera, "model": "T8425"}))
         placeholder = (ROOT / "waiting-image.jpg").read_bytes()
         old = b"\xff\xd8old\xff\xd9"
         current = b"\xff\xd8new\xff\xd9"

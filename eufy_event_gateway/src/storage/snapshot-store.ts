@@ -94,7 +94,7 @@ export class SnapshotStore {
     contentType: string,
     source: SnapshotInfo["source"],
     capturedAt = new Date(),
-    liveStationSerial?: string,
+    liveRouteStationSerial?: string,
   ): Promise<SnapshotInfo> {
     return this.#enqueue(async () => {
       if (data.length === 0) throw new Error("Refusing to replace a snapshot with an empty image");
@@ -104,7 +104,7 @@ export class SnapshotStore {
         contentType,
         source,
         revision: (previous?.revision ?? 0) + 1,
-        ...(source === "live" && liveStationSerial ? { liveStationSerial } : {}),
+        ...(source === "live" && liveRouteStationSerial ? { liveRouteStationSerial } : {}),
       };
       await atomicWrite(this.#imagePath(serial), data);
       this.#records.set(serial, info);
