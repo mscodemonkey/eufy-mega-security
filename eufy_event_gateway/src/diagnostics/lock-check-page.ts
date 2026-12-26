@@ -41,7 +41,7 @@ el('run').onclick = async () => {
     const result = await response.json();
     el('result').textContent = response.ok
       ? label + ' answered.\\nState: ' + result.reportedState + '\\nBattery: ' + (result.batteryPercent === null ? 'unknown' : result.batteryPercent + '%')
-        + '\\nAccount role: ' + (result.accountRole || 'unknown') + '\\nConnection: ' + (result.protection || 'unknown')
+        + '\\nAccount role: ' + (result.accountRole || 'unknown') + '\\nConnection: ' + (result.protection || 'unknown') + (result.keyReply ? '\\nKey reply: ' + result.keyReply : '')
       : label + ' check did not complete.\\n' + (result.summary || 'stage=' + result.stage + (result.reason ? ' reason=' + result.reason : ''));
   } catch { el('result').textContent = label + ' check failed before a result reached this page.'; }
   finally { el('run').disabled = false; select.disabled = false; el('consent').checked = false; }

@@ -52,12 +52,29 @@ export class T85V0StatusError extends Error {
 export type LockAccountRole = "owner" | "admin" | "guest" | "unknown";
 
 /** Protection the lock actually accepted for this connection, recorded because later work depends on it. */
-export type LockStatusProtection = "clear" | "level2";
+export type LockStatusProtection = "clear" | "level1" | "level2";
+
+/**
+ * What a lock said when asked for a session key. "none" means no answer at all,
+ * "no_cipher" an answer naming no key, and "unusable" any other shape.
+ */
+export type LockKeyReply = "none" | "refused" | "no_cipher" | "unusable";
+
+/** Accept only the closed protection names before one reaches a response or log. */
+export function isLockStatusProtection(value: unknown): value is LockStatusProtection {
+  return value === "clear" || value === "level1" || value === "level2";
+}
+
+/** Accept only the closed key-reply names before one reaches a response or log. */
+export function isLockKeyReply(value: unknown): value is LockKeyReply {
+  return value === "none" || value === "refused" || value === "no_cipher" || value === "unusable";
+}
 
 /** Value-free context attached to a failed standalone read. */
 export interface LockStatusFailureDetail {
   readonly accountRole?: LockAccountRole;
   readonly protection?: LockStatusProtection;
+  readonly keyReply?: LockKeyReply;
 
   /** Signed result returned by the lock for the read itself. Zero never appears here. */
   readonly deviceCode?: number;
@@ -79,7 +96,8 @@ export function t85v0StatusFailureSummary(failure: T85V0StatusError): string {
 function detailSummary(detail: LockStatusFailureDetail | undefined): string {
   if (!detail) return "";
   return `${isLockAccountRole(detail.accountRole) ? ` account_role=${detail.accountRole}` : ""}`
-    + `${detail.protection === "clear" || detail.protection === "level2" ? ` protection=${detail.protection}` : ""}`
+    + `${isLockStatusProtection(detail.protection) ? ` protection=${detail.protection}` : ""}`
+    + `${isLockKeyReply(detail.keyReply) ? ` key_reply=${detail.keyReply}` : ""}`
     + `${Number.isInteger(detail.deviceCode) && Math.abs(detail.deviceCode!) <= 0x7fffffff ? ` device_code=${detail.deviceCode}` : ""}`;
 }
 
@@ -99,6 +117,7 @@ export interface T85V0StatusSummary {
   /** Reported only for standalone locks, whose access rules are still being established. */
   readonly accountRole?: LockAccountRole;
   readonly protection?: LockStatusProtection;
+  readonly keyReply?: LockKeyReply;
 }
 
 /** Reject identities outside the native ASCII derivation before any connection. */

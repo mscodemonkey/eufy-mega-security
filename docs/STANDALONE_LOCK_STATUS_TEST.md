@@ -11,7 +11,8 @@ It answers three questions that lock control depends on:
 - Does the connection use a session key, or none?
 - Is the gateway's Eufy account an owner, admin or guest on this lock?
 
-It has not been confirmed on hardware. A timeout is inconclusive.
+One T8502 with firmware 2.1.1.1 has answered without a session key, using an admin
+account, and its state matched the door. No T8520 has answered yet. A timeout is inconclusive.
 
 ## Run the check in Home Assistant
 
@@ -46,9 +47,13 @@ receives encrypted opcode 34, the same status request used for the FamiLock,
 without the FamiLock's extra zero field.
 
 These locks normally decline the session key that cameras use, with result -103.
-The gateway sends the request without that outer protection only after this exact
-refusal. No other failed negotiation has this fallback. The T8502 request
-stays encrypted inside.
+The gateway then sends the request without that outer protection. The T8502 request
+stays encrypted inside, and is sent only after this exact refusal.
+
+One T8520 connected but gave no usable answer to the key request. That lock is now
+still asked: first without outer protection, then once with the older level-one key.
+A **Key reply** line or `key_reply=` value shows when this happened. The fallback is
+only for this read. A key exchange that starts and fails still ends the check.
 
 One check sends its request at most twice: again if the lock corrects the sequence
 number, or if no answer arrives in 12 seconds. Repeating a read cannot move the lock.

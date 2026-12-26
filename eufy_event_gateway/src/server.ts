@@ -21,7 +21,7 @@ import { NvrLiveControlError, type NvrLiveControl } from "./provider/nvr-live-co
 import { NvrPowerError, type NvrPowerRequest } from "./provider/nvr-power-trial.js";
 import { NvrGuardError, type NvrGuardRequest } from "./provider/nvr-guard-trial.js";
 import { nvrGuardTimeZone } from "./provider/nvr-guard-schedule.js";
-import { isLockAccountRole, T85V0StatusError, t85v0StatusFailureSummary } from "./provider/t85v0-status.js";
+import { isLockAccountRole, isLockKeyReply, isLockStatusProtection, T85V0StatusError, t85v0StatusFailureSummary } from "./provider/t85v0-status.js";
 import { LocalMotionError } from "./stream/local-motion-trial.js";
 import { C31IndexError, parseC31IndexRequest, type C31IndexWindow } from "./stream/c31-recording-index.js";
 import { parseC31ContinuousRequest } from "./stream/c31-continuous-recording.js";
@@ -358,7 +358,8 @@ export class GatewayServer {
       if (controller.signal.aborted) throw new T85V0StatusError("cancelled");
       json(response, 200, { reportedState: result.reportedState, batteryPercent: result.batteryPercent, physicalConfirmationRequired: true,
         ...(isLockAccountRole(result.accountRole) ? { accountRole: result.accountRole } : {}),
-        ...(result.protection === "clear" || result.protection === "level2" ? { protection: result.protection } : {}) });
+        ...(isLockStatusProtection(result.protection) ? { protection: result.protection } : {}),
+        ...(isLockKeyReply(result.keyReply) ? { keyReply: result.keyReply } : {}) });
     } catch (error) {
       const failure = error instanceof T85V0StatusError ? error : new T85V0StatusError(controller.signal.aborted ? "cancelled" : "session");
       logger.warn("lock_status_trial_failed", t85v0StatusFailureSummary(failure));

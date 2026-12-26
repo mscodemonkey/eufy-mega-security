@@ -4,7 +4,7 @@
  * the session, so an actuator or settings write would fail them.
  */
 import assert from "node:assert/strict";
-import { createCipheriv } from "node:crypto";
+import { createCipheriv, createDecipheriv } from "node:crypto";
 import { Socket } from "node:dgram";
 import test, { type TestContext } from "node:test";
 import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
@@ -17,6 +17,7 @@ const queries: Record<"classic" | "framed", StandaloneLockQuery> = {
   classic: { format: "classic", serial: "T8520N2000000001", accountId, timezone: "AEST-10", keyTime },
   framed: { format: "framed", serial: "T8502N1000000001", accountId, timezone: null, keyTime },
 };
+const levelOneKey = Buffer.from(queries.classic.serial.slice(-7) + "-12345678");
 const refusal = Buffer.alloc(36); refusal.writeInt32LE(-103);
 const settle = async () => { for (let index = 0; index < 5; index++) await new Promise(resolve => setImmediate(resolve)); };
 
@@ -94,14 +95,49 @@ test("a refusal inside the level-one envelope is recognised", async context => {
   } finally { peer.session.close(); context.mock.timers.reset(); }
 });
 
-test("missing or unrelated key negotiation never falls back to clear", async context => {
-  const peer = await open(context, "classic");
+test("missing or unrelated key negotiation never falls back to clear for a framed lock", async context => {
+  const peer = await open(context, "framed");
   try {
     const { failure } = await peer.start(); await settle();
     const other = Buffer.alloc(36); other.writeInt32LE(-1); deliver(peer.socket, 1100, other, 0);
     for (let index = 0; index < 210; index++) { context.mock.timers.tick(50); await settle(); }
     const error = await failure();
     assert.equal(error.stage, "timeout"); assert.equal(peer.requests().length, 0);
+    assert.deepEqual(error.detail, { keyReply: "unusable" });
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+for (const [name, answer, wait, keyReply] of [
+  ["never answers the key request", null, 5_000, "none"],
+  ["names no cipher", Buffer.alloc(64), 50, "no_cipher"],
+  ["answers in an unknown shape", Buffer.from([1, 0]), 5_000, "unusable"],
+] as const) test(`classic lock that ${name} is still asked, in clear and then at level one`, async context => {
+  const peer = await open(context, "classic");
+  try {
+    const { operation } = await peer.start(); await settle();
+    if (answer) deliver(peer.socket, 1100, answer, 0);
+    for (let waited = 0; waited < wait; waited += 50) { assert.equal(peer.requests().length, 0); context.mock.timers.tick(50); await settle(); }
+    await peer.reach();
+    assert.equal(peer.requests().length, 1); assert.equal(peer.body(0).cmd, 1955); assert.equal(peer.requests()[0]![21], 0);
+    context.mock.timers.tick(12_000); await settle();
+    const wire = peer.requests()[1]!; assert.equal(peer.requests().length, 2); assert.equal(wire[21], 1);
+    const cipher = createDecipheriv("aes-128-ecb", levelOneKey, null); cipher.setAutoPadding(false);
+    const plain = Buffer.concat([cipher.update(wire.subarray(24)), cipher.final()]).toString().replace(/\0+$/, "");
+    assert.equal(JSON.parse(plain).cmd, 1955);
+    deliver(peer.socket, 1351, classicReply, 1);
+    assert.deepEqual(await operation, { reportedState: "locked", batteryPercent: 82, physicalConfirmationRequired: true, protection: "level1", keyReply });
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+test("a failed key exchange never falls back, even for a classic lock", async context => {
+  const peer = await open(context, "classic");
+  try {
+    const { failure } = await peer.start(); await settle();
+    const cipher = createCipheriv("aes-128-ecb", levelOneKey, null); cipher.setAutoPadding(false);
+    const plain = Buffer.alloc(144); plain.writeInt32LE(3);
+    deliver(peer.socket, 1100, Buffer.concat([cipher.update(plain), cipher.final()]), 0, 1); await settle();
+    await peer.reach();
+    assert.equal((await failure()).stage, "session"); assert.equal(peer.requests().length, 0);
   } finally { peer.session.close(); context.mock.timers.reset(); }
 });
 
