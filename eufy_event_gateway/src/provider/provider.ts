@@ -9,6 +9,7 @@
  * tests; the production provider is the only implementation allowed to know
  * Mega and PPCS details.
  */
+import type { LockCommand, LockCommandResult } from "./standalone-lock-control.js";
 import type { DoorbellQuickResponse } from "./quick-responses.js";
 import type { ParameterCheckSummary } from "./reported-parameter-check.js";
 import type { NvrLiveControl, NvrLiveControlResult } from "./nvr-live-controls.js";
@@ -174,6 +175,9 @@ export interface CameraProvider {
 
   /** Query one exact FamiLock, T8520 or T8502 without registering or operating a lock. */
   readT85V0StatusTrial?(serial: string, signal: AbortSignal): Promise<T85V0StatusSummary>;
+
+  /** Send one lock or unlock command to an exact standalone T8520, then read the lock again. */
+  runClassicLockCommandTrial?(serial: string, command: LockCommand, signal: AbortSignal): Promise<LockCommandResult>;
 
   /** Passively observe one consented T8910 channel without publishing motion events. */
   readLocalMotionTrial?(serial: string, signal: AbortSignal): Promise<LocalMotionSummary>;

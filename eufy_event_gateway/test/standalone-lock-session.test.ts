@@ -4,7 +4,7 @@
  * the session, so an actuator or settings write would fail them.
  */
 import assert from "node:assert/strict";
-import { createCipheriv, createDecipheriv } from "node:crypto";
+import { createCipheriv, createDecipheriv, createECDH } from "node:crypto";
 import { Socket } from "node:dgram";
 import test, { type TestContext } from "node:test";
 import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
@@ -29,7 +29,7 @@ function deliver(socket: Socket, command: number, payload: Buffer, sequence: num
 }
 
 /** Open one session on a synthetic peer without binding a socket or using the network. */
-async function open(context: TestContext, format: "classic" | "framed", options: { standaloneLockStatus?: boolean } = { standaloneLockStatus: true }) {
+async function open(context: TestContext, format: "classic" | "framed", options: { standaloneLockStatus?: boolean; standaloneLockControl?: boolean } = { standaloneLockStatus: true }) {
   let socket!: Socket; const sent: Buffer[] = [];
   context.mock.method(Socket.prototype, "bind", function(this: Socket) {
     socket = this; queueMicrotask(() => this.emit("message", Buffer.from([0xf1, 0x42, 0, 0]), peerAddress)); return this;
@@ -215,4 +215,54 @@ test("framed lock may correct the sequence once and only opcode 34 is sent", asy
     context.mock.timers.tick(12_000);
     assert.equal((await failure()).stage, "timeout");
   } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+const lockKey = createECDH("prime256v1"); lockKey.generateKeys();
+const member = { serial: queries.classic.serial, accountId, shortUserId: "0003", userName: "Someone", publicKey: lockKey.getPublicKey("hex").slice(2) };
+const result = (code: number): Buffer => { const body = Buffer.alloc(132); body.writeInt32LE(code); return body; };
+const notice = (cmd: number, payload: unknown): Buffer => Buffer.from(JSON.stringify({ cmd, payload }));
+
+/** Issue one command on an admitted synthetic lock and record how often it was dispatched. */
+async function commanding(context: TestContext, options: { standaloneLockStatus?: boolean; standaloneLockControl?: boolean } = { standaloneLockStatus: true, standaloneLockControl: true }) {
+  const peer = await open(context, "classic", options); let sent = 0;
+  const issue = () => peer.session.commandClassicLock(member, "lock", 7, () => undefined, () => { sent++; });
+  return { ...peer, issue, sent: () => sent };
+}
+
+for (const [name, act, expected, dispatches] of [
+  ["its own report", (socket: Socket) => { deliver(socket, 1350, result(0), 0); deliver(socket, 1351, notice(1955, { code: 0, slState: "3" }), 1);
+    deliver(socket, 1351, notice(1955, { code: 0, slState: "4" }), 2); }, { resultCode: 0, reported: true }, 1],
+  ["a refusal", (socket: Socket) => { deliver(socket, 1350, result(-110), 0); }, { resultCode: -110, reported: false }, 1],
+  ["one corrected sequence", (socket: Socket) => { deliver(socket, 1350, result(-151), 0); deliver(socket, 1351, notice(1916, { seq_num: 90 }), 1);
+    deliver(socket, 1350, result(-151), 2); }, { resultCode: -151, reported: false }, 2],
+] as const) test(`a lock command settles on ${name}`, async context => {
+  const peer = await commanding(context);
+  try {
+    const operation = peer.issue(); act(peer.socket);
+    assert.deepEqual(await operation, expected);
+    assert.equal(peer.requests().length, dispatches); assert.equal(peer.sent(), dispatches);
+    assert.ok([...Array(dispatches).keys()].every(index => peer.body(index).cmd === 1961));
+    await assert.rejects(peer.issue(), /admission/, "one command per connection");
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+test("a silent or merely accepting lock never receives the command twice", async context => {
+  for (const accepted of [false, true]) {
+    const peer = await commanding(context);
+    try {
+      const operation = peer.issue(); if (accepted) deliver(peer.socket, 1350, result(0), 0);
+
+      // A sequence notice without a refusal is ordinary information, not permission to repeat.
+      deliver(peer.socket, 1351, notice(1916, { seq_num: 90 }), 1);
+      deliver(peer.socket, 1350, result(-110), 2, 0, { address: "127.0.0.2", port: 12345 });
+      context.mock.timers.tick(20_000);
+      assert.deepEqual(await operation, { resultCode: accepted ? 0 : null, reported: false }); assert.equal(peer.requests().length, 1);
+    } finally { peer.session.close(); context.mock.timers.reset(); context.mock.restoreAll(); }
+  }
+});
+
+test("a read-only session cannot send a command", async context => {
+  const peer = await commanding(context, { standaloneLockStatus: true });
+  try { await assert.rejects(peer.issue(), /admission/); assert.equal(peer.requests().length, 0); }
+  finally { peer.session.close(); context.mock.timers.reset(); }
 });

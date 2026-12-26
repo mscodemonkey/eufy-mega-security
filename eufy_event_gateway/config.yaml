@@ -35,6 +35,7 @@ options:
   capture_failed_event_images: false
   experimental_model_controls: false
   experimental_e30_locks: false
+  experimental_lock_control: false
   experimental_nvr_controls: false
   experimental_nvr_live: false
   experimental_t8420_live: false
@@ -67,6 +68,7 @@ schema:
   capture_failed_event_images: bool
   experimental_model_controls: bool
   experimental_e30_locks: bool?
+  experimental_lock_control: bool?
   experimental_nvr_controls: bool?
   experimental_nvr_live: bool
   experimental_t8420_live: bool

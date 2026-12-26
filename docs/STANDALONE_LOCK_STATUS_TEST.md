@@ -3,7 +3,8 @@
 This experimental check opens Eufy's direct (P2P) connection to a lock on its own
 Wi-Fi connection and asks for the reported state and battery. It supports the
 T8520, T8520J11 and T8520S (type 51), and the T8502 (type 180). It does not lock,
-unlock, change settings or add a Home Assistant lock control.
+unlock, change settings or add a Home Assistant lock control. The separate
+[T8520 lock and unlock test](T8520_LOCK_CONTROL_TEST.md) can.
 
 It answers three questions that lock control depends on:
 
@@ -11,8 +12,9 @@ It answers three questions that lock control depends on:
 - Does the connection use a session key, or none?
 - Is the gateway's Eufy account an owner, admin or guest on this lock?
 
-One T8502 with firmware 2.1.1.1 has answered without a session key, using an admin
-account, and its state matched the door. No T8520 has given a full status yet. A timeout is inconclusive.
+One T8520 and one T8502 (firmware 2.1.1.1) have answered without a session key, using
+an admin account. Each reported state matched the door, and the T8520 was checked both
+locked and unlocked. A timeout is inconclusive.
 
 ## Run the check in Home Assistant
 
@@ -54,10 +56,8 @@ One T8520 answers the key request without naming a key. That lock is still asked
 A **Key reply** line or `key_reply=` value shows when this happened. The fallback is
 only for this read. A key exchange that starts and fails still ends the check.
 
-That T8520 answered the question with `device_code=3`. Eufy's known errors are
-negative, and 3 is also its value for unlocked, but this meaning is unconfirmed. The
-check keeps listening for the full status, and otherwise reports the code as it is.
-Compare the code with the door both locked and unlocked before relying on it.
+That T8520 first returned `device_code=3`, then sent its full status shortly
+afterwards. The check waits for the full status and never treats that code as a state.
 
 One check sends its request at most twice: again if the lock corrects the sequence
 number, or if no answer arrives in 12 seconds. Repeating a read cannot move the lock.

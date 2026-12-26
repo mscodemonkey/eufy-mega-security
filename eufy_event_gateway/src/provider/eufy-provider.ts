@@ -37,6 +37,7 @@ import { nvrGuardTimeZone, type NvrGuardEffective } from "./nvr-guard-schedule.j
 import { eventPictureUrl } from "./event-picture-url.js";
 import { ppcsQueryEvidenceSummary } from "../stream/ppcs-query-trace.js";
 import { T85V0StatusError, validT85V0StatusIdentity, type T85V0AdmissionReason, type LockAccountRole, type T85V0StatusBoundary, type T85V0StatusSummary } from "./t85v0-status.js";
+import { lockCommandTarget, validClassicLockCommandIdentity, type LockCommand, type LockCommandResult } from "./standalone-lock-control.js";
 import { framedLockFirmwareSupported, lockAccountRole, lockTimezone, STANDALONE_LOCK_CHANNEL, standaloneLockFormat } from "./standalone-lock-status.js";
 import { LocalMotionCollector, LocalMotionError, type LocalMotionSummary } from "../stream/local-motion-trial.js";
 import { C31IndexError, validateC31IndexWindow, type C31IndexSummary, type C31IndexWindow } from "../stream/c31-recording-index.js";
@@ -218,6 +219,9 @@ export interface EufyProviderConfig {
 
   /** Explicit E30 MQTT opt-in, independent of camera admission and controls. */
   readonly experimentalE30Locks?: boolean;
+
+  /** Independent opt-in for lock and unlock commands to a standalone T8520. */
+  readonly experimentalLockControl?: boolean;
 
   /** Default-off NVR transport admission for private Diagnostics tests. */
   readonly experimentalNvrLive?: boolean;
@@ -1513,12 +1517,32 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    * remain unchanged throughout this read. No lock operation is admitted here.
    */
   async readT85V0StatusTrial(serial: string, signal: AbortSignal): Promise<T85V0StatusSummary> {
+    return await this.#lockTrial(serial, signal) as T85V0StatusSummary;
+  }
+
+  /**
+   * Send one lock or unlock command to an exact standalone T8520 on explicit request.
+   *
+   * It needs its own opt-in and an administrator or owner membership of the
+   * signed-in account. The lock is read first and nothing is sent when it is
+   * already in the requested state or its state is unknown. It is read again
+   * afterwards, and only that reading can confirm the command.
+   */
+  async runClassicLockCommandTrial(serial: string, command: LockCommand, signal: AbortSignal): Promise<LockCommandResult> {
+    if (!this.config.experimentalLockControl || command !== "lock" && command !== "unlock") throw new T85V0StatusError("admission", "feature_disabled");
+    return await this.#lockTrial(serial, signal, command) as LockCommandResult;
+  }
+
+  /** Own one exclusive standalone or attached lock connection for a reading or a command. */
+  async #lockTrial(serial: string, signal: AbortSignal, command?: LockCommand): Promise<T85V0StatusSummary | LockCommandResult> {
     this.#assertRtcPreparationIdle();
     const device = this.#devices.get(serial), generation = this.#startupGeneration;
     const accountBinding = this.#client.authenticatedBinding();
     const standalone = device ? standaloneLockFormat(device) : null;
     const peer = device ? standalone ? device : this.#devices.get(device.parentSerial) : undefined;
+    if (command && standalone !== "classic") throw new T85V0StatusError("admission", "unsupported_model");
     let accountRole: LockAccountRole | undefined, timezone: string | null = null;
+    let shortUserId = "", userName = "", commandSent = false;
     const standaloneReason = (rows: readonly MegaInventoryDevice[], lock: MegaInventoryDevice): T85V0AdmissionReason | null => {
       if (lock.category !== "eufy_security" || lock.parentSerial && lock.parentSerial !== lock.serial
         || !lock.p2pDid || !lock.p2pConnection) return "station_route_unavailable";
@@ -1572,7 +1596,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     let started = false;
     let failure: T85V0StatusError | null = null, finished = false;
     const abort = (): void => { controller.abort(); session?.close(); };
-    const deadline = setTimeout(() => { failure = new T85V0StatusError("timeout"); abort(); }, 60_000);
+    const deadline = setTimeout(() => { failure = new T85V0StatusError("timeout"); abort(); }, command ? 100_000 : 60_000);
     const bindingTimer = setInterval(() => {
       if (admissionReason([...this.#devices.values()]) !== null || generation !== this.#startupGeneration || this.#recordingClosing) {
         failure = new T85V0StatusError("cancelled"); abort();
@@ -1606,9 +1630,14 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (standalone) {
         const row = rows.find(candidate => candidate.serial === serial);
         if (row) accountRole = lockAccountRole(row, id => this.#client.isAuthenticatedUser(id));
-        timezone = lockTimezone(inventory.devices.find(candidate => candidate.device_sn === serial)?.time_zone);
+        const source = inventory.devices.find(candidate => candidate.device_sn === serial);
+        timezone = lockTimezone(source?.time_zone);
+        const member = source?.member as Record<string, unknown> | undefined;
+        shortUserId = typeof member?.short_user_id === "string" ? member.short_user_id : "";
+        userName = typeof member?.nick_name === "string" ? member.nick_name : "";
       }
       if (reason) throw new T85V0StatusError("admission", reason);
+      if (command && accountRole !== "admin" && accountRole !== "owner") throw new T85V0StatusError("admission", "administrator_required");
       if (standalone === "classic" && !timezone) throw new T85V0StatusError("admission", "timezone_unavailable");
     };
     try {
@@ -1616,11 +1645,19 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       boundary = "connection_key";
       const dsk = await owned(() => this.#dskKey(station.serial));
       if (!dsk) throw new T85V0StatusError("admission", "connection_key_unavailable");
+      let publicKey = "";
+      if (command) {
+        try { publicKey = await owned(() => this.#client.lockPublicKey(serial, controller.signal)); }
+        catch (error) { throw error instanceof T85V0StatusError ? error : failure ?? new T85V0StatusError("admission", "lock_key_unavailable"); }
+        if (!validClassicLockCommandIdentity({ serial, accountId: device!.adminUserId!, shortUserId, userName, publicKey })) {
+          throw new T85V0StatusError("admission", "member_identity_unavailable");
+        }
+      }
       session = new FirstPartyPpcsSession({ stationSerial: station.serial, p2pDid: station.p2pDid!,
         appConnection: station.p2pConnection!, localAddress: homeBaseLocalAddress(station, this.config.homeBaseLocalAddresses ?? []), dskKey: dsk.key,
         channel: standalone ? STANDALONE_LOCK_CHANNEL : device!.channel!, cameraModel: standalone ? device!.model : "T85V0", stationModel: station.model,
-        accountId: station.adminUserId!, homeBaseAttached: !standalone, purpose: "control", maxSeconds: 45,
-        ...(standalone ? { standaloneLockStatus: true } : {}),
+        accountId: station.adminUserId!, homeBaseAttached: !standalone, purpose: "control", maxSeconds: command ? 90 : 45,
+        ...(standalone ? { standaloneLockStatus: true } : {}), ...(command ? { standaloneLockControl: true } : {}),
         resolveCipherKey: id => this.#resolveCipherKey(id, station) });
       this.#trialSessions.set(station.serial, session);
       const closed = (): void => { if (!finished) { failure ??= new T85V0StatusError("session"); controller.abort(); } };
@@ -1634,6 +1671,26 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (keyTime > 0xffffffff || this.#lockStatusSequence >= 0xffffffff) throw new T85V0StatusError("admission", "query_counter_exhausted");
       this.#lockStatusTime = keyTime;
       const sequence = ++this.#lockStatusSequence;
+      if (command) {
+        const read = () => owned(() => session!.readStandaloneLockStatus({ format: "classic", serial, accountId: device!.adminUserId!, timezone, keyTime },
+          current, phase => { boundary = phase; }));
+        const target = lockCommandTarget(command), first = await read(), before = first.reportedState;
+        const role = accountRole ? { accountRole } : {};
+        if (before === "unknown" || first.protection !== "clear") throw new T85V0StatusError("admission", "current_state_unknown");
+        if (before === target) return { command, outcome: "already", before, after: before, resultCode: null, ...role };
+
+        // Recheck the account and lock immediately before the only step that can move the bolt.
+        boundary = "inventory"; await fresh(); current(); boundary = "command";
+        const answer = await owned(() => session!.commandClassicLock({ serial, accountId: device!.adminUserId!, shortUserId, userName, publicKey },
+          command, 1 + Math.floor(Math.random() * 999), current, () => { commandSent = true; }));
+
+        // Past this point the bolt may have moved, so report uncertainty instead of failing.
+        let after: T85V0StatusSummary["reportedState"] = "unknown";
+        try { after = (await read()).reportedState; } catch { /* The outcome below stays unconfirmed. */ }
+        const outcome = after === target ? "confirmed" as const : answer.resultCode !== null && answer.resultCode < 0 ? "refused" as const : "unconfirmed" as const;
+        logger.info("lock_command_trial", `command=${command} outcome=${outcome} before=${before} after=${after} result_code=${answer.resultCode ?? "none"} reported=${answer.reported}`);
+        return { command, outcome, before, after, resultCode: answer.resultCode, ...role };
+      }
       const summary = await owned(() => standalone
         ? session!.readStandaloneLockStatus({ format: standalone, serial, accountId: device!.adminUserId!, timezone, keyTime },
           current, phase => { boundary = phase; })
@@ -1642,7 +1699,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       return standalone ? { ...summary, ...(accountRole ? { accountRole } : {}) } : summary;
     } catch (error) {
       const result = error instanceof T85V0StatusError ? error : failure ?? new T85V0StatusError(controller.signal.aborted ? "cancelled" : "session");
-      const detail = standalone ? { ...result.detail, ...(accountRole ? { accountRole } : {}) } : result.detail;
+      const detail = standalone ? { ...result.detail, ...(accountRole ? { accountRole } : {}), ...(command ? { commandSent } : {}) } : result.detail;
       throw new T85V0StatusError(result.stage, result.reason, result.boundary ?? boundary, result.query, detail);
     } finally {
       finished = true; clearTimeout(deadline); clearInterval(bindingTimer); signal.removeEventListener("abort", abort);

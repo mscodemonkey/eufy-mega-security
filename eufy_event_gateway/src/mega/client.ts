@@ -934,6 +934,35 @@ export class MegaClient {
   }
 
   /**
+   * Fetch the public key that Eufy publishes for commands to one standalone lock.
+   * This read never logs its address, which contains the lock's serial number.
+   * The key is returned as 128 hexadecimal digits without the 04 point prefix.
+   */
+  async lockPublicKey(serial: string, cancellation: AbortSignal): Promise<string> {
+    this.#requireAuthentication();
+    if (!/^[A-Za-z0-9]{16}$/.test(serial)) throw new Error("Lock key request is unavailable");
+    const host = this.#clusterHost("security"), path = `/v3/app/public_key/query?device_sn=${serial}&type=2`;
+    const read = (identity: MegaIdentity): Promise<MegaResult> => this.#enqueue(async lifetime => {
+      const signal = AbortSignal.any([lifetime, cancellation]);
+      const timestamp = `${Math.floor(this.#now() / 1_000)}`, nonce = randomIdentifier();
+      const headers = this.#headers(identity.keyIdent, timestamp, nonce,
+        requestSignature(sharedSigningKey(identity.sharedKey), timestamp, nonce));
+      delete headers["content-type"];
+      headers["app-tab"] = "eufy_security";
+      const result = await this.#post(host, path, undefined, headers, signal);
+      this.#responseIdentities.set(result, identity);
+      return result;
+    });
+    const identity = await this.#identity(host);
+    let result = await read(identity);
+    if (TRANSIENT_IDENTITY_ERRORS.has(result.code)) result = await read(await this.#renewIdentity(host, identity));
+    const decoded = this.#decodeResult(result);
+    const key = isRecord(decoded) && typeof decoded.public_key === "string" ? decoded.public_key.trim().replace(/^04(?=[a-f0-9]{128}$)/i, "") : "";
+    if (!/^[a-f0-9]{128}$/i.test(key)) throw new Error("Eufy returned no usable lock key");
+    return key;
+  }
+
+  /**
    * Resolve an owned event-picture key from account encryption metadata.
    * Picture key identifiers are separate from live transport cipher identifiers.
    * Shared-owner and protected keys fail closed. The returned buffer belongs to
@@ -1455,13 +1484,13 @@ export class MegaClient {
     return job;
   }
 
-  async #post(host: string, path: string, body: string, headers: Record<string, string>, signal: AbortSignal, onDispatch?: () => void, onResponseStatus?: (status: number) => void): Promise<MegaResult> {
+  async #post(host: string, path: string, body: string | undefined, headers: Record<string, string>, signal: AbortSignal, onDispatch?: () => void, onResponseStatus?: (status: number) => void): Promise<MegaResult> {
     let response: Response;
     signal.throwIfAborted();
     onDispatch?.();
     try {
       response = await this.#fetch(`https://${host}${path}`, {
-        method: "POST", headers, body, signal, redirect: "error",
+        method: body === undefined ? "GET" : "POST", headers, ...(body === undefined ? {} : { body }), signal, redirect: "error",
       });
     } catch (error) {
       signal.throwIfAborted();

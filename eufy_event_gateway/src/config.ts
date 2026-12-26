@@ -53,6 +53,7 @@ export interface GatewayConfig {
 
   /** Default-off E30 MQTT state and controls, requiring bearer authentication. */
   readonly experimentalE30Locks: boolean;
+  readonly experimentalLockControl: boolean;
 
   /** Default-off, consented NVR video trials. Normal capabilities remain unchanged. */
   readonly experimentalNvrLive: boolean;
@@ -133,6 +134,8 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Gatewa
   if (experimentalT8210Hb3StartupRecovery && !apiToken) throw new Error("Experimental T8210 HomeBase 3 startup recovery requires EUFY_GATEWAY_API_TOKEN");
   const experimentalE30Locks = captureBoolean(environment.EUFY_GATEWAY_EXPERIMENTAL_E30_LOCKS, "EUFY_GATEWAY_EXPERIMENTAL_E30_LOCKS");
   if (experimentalE30Locks && !apiToken) throw new Error("Experimental E30 locks require EUFY_GATEWAY_API_TOKEN");
+  const experimentalLockControl = captureBoolean(environment.EUFY_GATEWAY_EXPERIMENTAL_LOCK_CONTROL, "EUFY_GATEWAY_EXPERIMENTAL_LOCK_CONTROL");
+  if (experimentalLockControl && !apiToken) throw new Error("Experimental lock control requires EUFY_GATEWAY_API_TOKEN");
   const experimentalDoorbellRtc = captureBoolean(environment.EUFY_GATEWAY_EXPERIMENTAL_DOORBELL_RTC, "EUFY_GATEWAY_EXPERIMENTAL_DOORBELL_RTC");
   if (experimentalDoorbellRtc && !apiToken) throw new Error("Experimental doorbell video requires EUFY_GATEWAY_API_TOKEN");
   const experimentalGeneralRtc = captureBoolean(environment.EUFY_GATEWAY_EXPERIMENTAL_GENERAL_RTC, "EUFY_GATEWAY_EXPERIMENTAL_GENERAL_RTC");
@@ -193,6 +196,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Gatewa
     experimentalT8171StartupRecovery,
     experimentalT8210Hb3StartupRecovery,
     experimentalE30Locks,
+    experimentalLockControl,
     experimentalNvrLive,
     experimentalT8420Live,
     experimentalNvrModeObserver,
