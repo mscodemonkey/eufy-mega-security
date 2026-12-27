@@ -14,6 +14,7 @@ import { MegaClient } from "../src/mega/client.js";
 import { MegaPushReceiver, parsePushEvent, type MegaPushEvent } from "../src/mega/push.js";
 import type { MegaDevice } from "../src/mega/types.js";
 import { heldLockReading, standaloneLockControllable } from "../src/provider/classic-lock-inventory.js";
+import { AUTHENTICATED_LOCK_FORMATS } from "../src/provider/standalone-lock-status.js";
 import { E30LockError } from "../src/provider/e30-lock-protocol.js";
 import { EufyProvider } from "../src/provider/eufy-provider.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
@@ -21,20 +22,27 @@ import { T85V0StatusError } from "../src/provider/t85v0-status.js";
 import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
 
 const FRONT = "T8520N2000000001", BACK = "T8502N1000000001";
-const member = { admin_user_id: "synthetic-owner", member_user_id: "synthetic-member", member_type: 1, short_user_id: "0003", nick_name: "Someone" };
+const member = { admin_user_id: "synthetic-member", member_user_id: "synthetic-member", member_type: 2, short_user_id: "0003", nick_name: "Someone" };
 const row = (serial: string, change: Record<string, unknown> = {}): MegaDevice => ({ device_sn: serial, device_name: "Lock",
   device_model: serial.slice(0, 5), device_type: serial === FRONT ? 51 : 180, category: "eufy_security", device_channel: 0, p2p_did: "TEST-12345678-TEST",
   app_conn: "synthetic", time_zone: "AEST-10", main_sw_version: "2.1.1.1", member,
   params: [{ param_type: 6000, param_value: "3" }, { param_type: 6001, param_value: "70" }], ...change }) as unknown as MegaDevice;
 const mine = (id: string): boolean => id === "synthetic-member";
 
-test("only a supported lock and an admin or owner membership can be controlled", () => {
+const formats = new Set(["classic", "framed"] as const);
+
+test("only the owner of a supported lock can control it, and no released format qualifies", () => {
   for (const [device, expected] of [
-    [row(FRONT), true], [row(BACK), true], [row(FRONT, { member: { ...member, member_type: 2 } }), true],
+    [row(FRONT), true], [row(BACK), true], [row(FRONT, { member: { ...member, member_type: 1 } }), false],
+    [row(FRONT, { member: { ...member, admin_user_id: "other" } }), false], [row(FRONT, { member: { ...member, admin_user_id: undefined } }), false],
     [row(FRONT, { member: { ...member, member_type: 0 } }), false], [row(FRONT, { member: { ...member, member_user_id: "other" } }), false],
     [row(FRONT, { member: undefined }), false], [row(BACK, { main_sw_version: "2.2.0.0" }), false],
     [row("T8506N1000000001", { device_type: 184 }), false], [row("T8520N8000000001", { device_type: 51 }), false],
-  ] as const) assert.equal(standaloneLockControllable(device, mine), expected, JSON.stringify(device));
+  ] as const) {
+    assert.equal(standaloneLockControllable(device, mine, formats), expected, JSON.stringify(device));
+    assert.equal(standaloneLockControllable(device, mine), false, "control is off in the released app");
+  }
+  assert.equal(AUTHENTICATED_LOCK_FORMATS.size, 0);
 });
 
 test("a direct reading outlasts an older cloud value but never a later change", () => {
@@ -56,7 +64,7 @@ test("a direct reading outlasts an older cloud value but never a later change", 
 type Reading = "locked" | "unlocked" | Error;
 
 /** Start a provider over synthetic locks, with each lock's answers supplied by the test. */
-async function house(context: TestContext, answers: Record<string, Reading[]>, options: { enabled?: boolean; resultCode?: number | null; rows?: MegaDevice[] } = {}) {
+async function house(context: TestContext, answers: Record<string, Reading[]>, options: { config?: Record<string, unknown>; authenticated?: boolean[]; resultCode?: number | null; rows?: MegaDevice[] } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "lock-entity-")), key = createECDH("prime256v1"); key.generateKeys();
   context.mock.method(process.stdout, "write", () => true); context.mock.method(process.stderr, "write", () => true);
   const network = context.mock.method(globalThis, "fetch", async () => { throw Error("Network forbidden"); });
@@ -74,18 +82,19 @@ async function house(context: TestContext, answers: Record<string, Reading[]>, o
   context.mock.method(FirstPartyPpcsSession.prototype, "waitUntilClosed", async () => undefined);
   context.mock.method(FirstPartyPpcsSession.prototype, "close", function(this: FirstPartyPpcsSession) { this.output.end(); });
   const order: string[] = [];
-  context.mock.method(FirstPartyPpcsSession.prototype, "readStandaloneLockStatus", async (query: { serial: string }) => {
+  context.mock.method(FirstPartyPpcsSession.prototype, "readStandaloneLockStatus", async (query: { serial: string; keyTime: number }) => {
     order.push(`read ${query.serial}`); await new Promise(resolve => setImmediate(resolve));
     const state = answers[query.serial]!.shift()!;
     if (state instanceof Error) throw state;
-    return { reportedState: state, batteryPercent: 60, physicalConfirmationRequired: true as const, protection: "clear" as const };
+    return { reportedState: state, batteryPercent: 60, physicalConfirmationRequired: true as const,
+      ...(options.authenticated?.shift() === false ? { protection: "clear" as const } : { protection: "level2" as const, authenticated: true as const, serial: query.serial, reportedAt: query.keyTime }) };
   });
   context.mock.method(FirstPartyPpcsSession.prototype, "commandStandaloneLock",
     async (identity: { serial: string }, command: string, _sequence: number, current: () => void, sent: () => void) => {
       current(); sent(); order.push(`${command} ${identity.serial}`); return { resultCode: options.resultCode === undefined ? 0 : options.resultCode, reported: true };
     });
   const provider = new EufyProvider({ username: "synthetic@example.invalid", password: "synthetic", country: "AU", persistentDirectory: directory,
-    maxStreamSeconds: 120, experimentalModelControls: true, experimentalLockControl: options.enabled !== false });
+    maxStreamSeconds: 120, experimentalModelControls: true, experimentalLockControl: true, authenticatedLockFormats: formats, ...options.config });
   const published: (readonly SmartLockState[])[] = [];
   await provider.start(new Proxy({}, { get: (_target, name) => name === "locks" ? (rows: readonly SmartLockState[]) => published.push(rows) : () => undefined }) as unknown as ProviderEvents);
   context.after(async () => { await provider.close(); await rm(directory, { recursive: true, force: true }); assert.equal(network.mock.callCount(), 0); });
@@ -94,14 +103,21 @@ async function house(context: TestContext, answers: Record<string, Reading[]>, o
 }
 const failure = (code: string) => (error: unknown): boolean => { assert.ok(error instanceof E30LockError); assert.equal(error.code, code); return true; };
 
-test("control needs the option, and reported state does not", async context => {
-  const { provider, order, latest } = await house(context, {}, { enabled: false });
-  assert.equal(latest(FRONT)?.state, "unlocked"); assert.equal(latest(FRONT)?.controlSupported, undefined);
-  await assert.rejects(provider.setLockState(FRONT, true), failure("unavailable")); assert.deepEqual(order, []);
+for (const [name, config] of [
+  ["lock control is off", { experimentalLockControl: false }], ["model controls are off", { experimentalModelControls: false }],
+  ["no reading can be authenticated, as in the released app", { authenticatedLockFormats: undefined }],
+] as const) test(`no lock is controllable when ${name}`, async context => {
+  const { provider, order, latest } = await house(context, {}, { config });
+  for (const serial of [FRONT, BACK]) {
+    assert.equal(latest(serial)?.state, name.startsWith("model") ? undefined : "unlocked"); assert.equal(latest(serial)?.controlSupported, undefined);
+    await assert.rejects(provider.setLockState(serial, true), failure("unavailable"));
+  }
+  assert.deepEqual(order, []);
 });
 
-test("a guest or another member gets no control and sends nothing", async context => {
-  const rows = [row(FRONT, { member: { ...member, member_type: 0 } }), row(BACK, { member: { ...member, member_user_id: "other" } })];
+for (const [name, change] of [["an admin", { admin_user_id: "other", member_type: 1 }], ["a guest", { admin_user_id: "other", member_type: 0 }],
+  ["another member", { member_user_id: "other" }]] as const) test(`${name} gets no control and sends nothing`, async context => {
+  const rows = [FRONT, BACK].map(serial => row(serial, { member: { ...member, ...change } }));
   const { provider, order, latest } = await house(context, {}, { rows });
   for (const serial of [FRONT, BACK]) {
     assert.equal(latest(serial)?.state, "unlocked"); assert.equal(latest(serial)?.controlSupported, undefined);
@@ -110,10 +126,10 @@ test("a guest or another member gets no control and sends nothing", async contex
   assert.deepEqual(order, []);
 });
 
-test("a membership reduced to guest after startup sends nothing", async context => {
+test("an owner reduced to admin after startup sends nothing", async context => {
   const rows = [row(FRONT)], { provider, order, latest } = await house(context, {}, { rows });
   assert.equal(latest(FRONT)?.controlSupported, true);
-  rows[0] = row(FRONT, { member: { ...member, member_type: 0 } });
+  rows[0] = row(FRONT, { member: { ...member, member_type: 1 } });
   await assert.rejects(provider.setLockState(FRONT, true), failure("unavailable")); assert.deepEqual(order, []);
 });
 
@@ -123,7 +139,10 @@ test("a confirmed command publishes the lock's own reading after one short cloud
   const before = inventory.mock.callCount(); let dispatched = 0;
   const state = await provider.setLockState(FRONT, true, undefined, () => { dispatched++; });
   assert.equal(state.state, "locked"); assert.equal(state.batteryPercent, 60); assert.equal(state.controlSupported, true); assert.equal(dispatched, 1);
-  assert.deepEqual(latest(FRONT), state); assert.equal(latest(BACK)?.state, "unlocked", "the other lock stays listed");
+  const { confirmation, ...published } = state;
+  assert.deepEqual(latest(FRONT), published, "the proof belongs to this action, not to the cached state");
+  assert.equal(confirmation?.serial, FRONT); assert.equal(confirmation?.state, "locked"); assert.ok(confirmation!.reportedAt > confirmation!.requestedAt);
+  assert.equal(latest(BACK)?.state, "unlocked", "the other lock stays listed");
   assert.equal(inventory.mock.callCount(), before + 1); assert.equal(inventory.mock.calls.at(-1)?.arguments[1]?.includeChargingDays, false);
   assert.equal(lockKeys.mock.callCount(), 1);
 });
@@ -153,11 +172,15 @@ test("two doors asked together are handled one after the other", async context =
 
 for (const item of [
   { name: "refused without moving", readings: ["unlocked", "unlocked"], resultCode: -110, code: "refused", state: "unlocked", available: true },
+  { name: "refused, then auto-locked", readings: ["unlocked", "locked"], resultCode: -110, code: "outcome_unknown", state: "locked", available: true },
+  { name: "matching but unauthenticated afterwards", readings: ["unlocked", "locked"], authenticated: [true, false], resultCode: 0, code: "outcome_unknown", state: "unknown", available: false },
+  { name: "unauthenticated beforehand", readings: ["locked"], authenticated: [false], resultCode: 0, code: "unavailable", state: "unlocked", available: true },
   { name: "accepted without moving", readings: ["unlocked", "unlocked"], resultCode: 0, code: "outcome_unknown", state: "unlocked", available: true },
   { name: "unreadable after the command", readings: ["unlocked", new T85V0StatusError("timeout")], resultCode: null, code: "outcome_unknown", state: "unknown", available: false },
   { name: "unreadable before the command", readings: [new T85V0StatusError("timeout")], resultCode: 0, code: "unavailable", state: "unlocked", available: true },
 ] as const) test(`lock entity: ${item.name}`, async context => {
-  const { provider, latest } = await house(context, { [FRONT]: [...item.readings] }, { resultCode: item.resultCode });
+  const { provider, latest } = await house(context, { [FRONT]: [...item.readings] },
+    { resultCode: item.resultCode, ...("authenticated" in item ? { authenticated: [...item.authenticated] } : {}) });
   await assert.rejects(provider.setLockState(FRONT, true), failure(item.code));
   assert.equal(latest(FRONT)?.state, item.state); assert.equal(latest(FRONT)?.available, item.available);
 });

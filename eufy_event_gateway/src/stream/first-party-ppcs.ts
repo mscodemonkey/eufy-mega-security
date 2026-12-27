@@ -3493,7 +3493,8 @@ export class FirstPartyPpcsSession {
 
   /**
    * Send one lock or unlock command, after the caller has read the current state
-   * on this same clear connection. A connection can do this once.
+   * on this same connection. A connection can do this once. The command uses the
+   * session key when there is one, and then only answers under that key count.
    *
    * Silence never causes a repeat, because the bolt may already be moving. The
    * only second dispatch follows result -151, which means the lock rejected the
@@ -3505,11 +3506,15 @@ export class FirstPartyPpcsSession {
     if (this.#options.standaloneLockControl !== true || this.#options.standaloneLockStatus !== true || this.#options.purpose !== "control"
       || this.#closed || !this.#remote || this.#options.homeBaseAttached || this.#options.channel !== STANDALONE_LOCK_CHANNEL
       || identity.serial !== this.#options.stationSerial || identity.accountId !== this.#options.accountId
-      || identity.format === "framed" && !this.#standaloneLockKeyRefused
-      || this.#level2Key || this.#standaloneLock || this.#standaloneCommandUsed) throw new T85V0StatusError("admission");
+      || identity.format === "framed" && !this.#level2Key && !this.#standaloneLockKeyRefused
+      || this.#standaloneLock || this.#standaloneCommandUsed) throw new T85V0StatusError("admission");
     const dispatch = (next: number): void => {
       const body = buildLockCommand(identity, command, next);
-      try { current(); observeSent(); this.#sendCommand(1350, rawPayload(body, STANDALONE_LOCK_CHANNEL, 0, [1, 0], 0)); }
+      try {
+        current(); observeSent();
+        this.#sendCommand(1350, this.#level2Key ? rawPayload(encryptLevel2(body, this.#level2Key, this.#level2Seq++), STANDALONE_LOCK_CHANNEL, 8, [8, 0], 0)
+          : rawPayload(body, STANDALONE_LOCK_CHANNEL, 0, [1, 0], 0));
+      }
       finally { body.fill(0); }
     };
     this.#standaloneCommandUsed = true;
@@ -3529,13 +3534,19 @@ export class FirstPartyPpcsSession {
     const pending = this.#standaloneCommand;
     if (!pending) return;
     this.#standaloneCommand = null; clearTimeout(pending.timer);
-    pending.resolve({ resultCode: pending.resultCode, reported });
+
+    // A rejected sequence that was never corrected is a refusal, not silence.
+    pending.resolve({ resultCode: pending.sequenceRefused ? LOCK_SEQUENCE_REFUSED : pending.resultCode, reported });
   }
 
   /** Apply one immediate result or notification to the owned command. */
   #handleStandaloneCommandFrame(command: number, signCode: number, payload: Buffer): void {
     const pending = this.#standaloneCommand!;
-    if (signCode !== 0) return;
+    if (this.#level2Key) {
+      const clear = signCode === 2 || signCode === 8 ? decryptLevel2(payload, this.#level2Key, signCode) : undefined;
+      if (!clear) return;
+      payload = clear;
+    } else if (signCode !== 0) return;
     if (command === 1350) {
       if (payload.length < 4) return;
       const code = payload.readInt32LE(0);
@@ -3625,7 +3636,11 @@ export class FirstPartyPpcsSession {
       const record = clear ? parsePpcsControlRecord(clear) : undefined;
       const reply = record ? decodeStandaloneLockReply(record, pending.query) : null;
       pending.trace.notification(frameChannel, Boolean(record) && signCode !== 0 && signCode !== 1, reply !== null);
-      if (reply?.kind === "status") this.#finishStandaloneLock(reply.summary);
+
+      // Name the protection of this answer, not of the request, because a peer may answer under weaker protection.
+      const authenticated = signCode === 2 || signCode === 8;
+      if (reply?.kind === "status") this.#finishStandaloneLock({ ...reply.summary, ...(authenticated ? { authenticated: true as const, serial: pending.query.serial,
+        ...(pending.query.format === "framed" ? { reportedAt: pending.query.keyTime } : {}) } : {}) });
       else if (reply?.kind === "sequence" && pending.sends < 2) pending.send(reply.next);
     } catch (error) { this.#finishStandaloneLock(error instanceof T85V0StatusError ? error : new T85V0StatusError("malformed")); }
     finally { clear?.fill(0); }

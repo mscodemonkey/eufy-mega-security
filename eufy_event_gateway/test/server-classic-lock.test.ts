@@ -64,12 +64,13 @@ for (const read of [false, true]) for (const motor of [false, true]) {
 test("a controllable reported lock accepts only state commands, and only with its own option", async () => {
   const lock: SmartLockState = { serial: "ours", name: "Fixture", model: "T8520", state: "unlocked", available: true, batteryPercent: 70,
     stateObservedAt: new Date().toISOString(), readOnly: true, observationSource: "cloud_inventory", controlSupported: true };
+  const confirmation = { serial: "ours", state: "locked", authenticated: true, reportedAt: 1_800_000_001, requestedAt: 1_800_000_000 };
   for (const [models, option] of [[true, true], [true, false], [false, true], [false, false]] as const) {
     const control = models && option;
     const directory = await mkdtemp(join(tmpdir(), "classic-http-")), state = new GatewayState(), calls: unknown[] = [];
     state.replaceLocks([lock]);
     const provider = { setLockState: async (serial: string, locked: boolean) => {
-      calls.push([serial, locked]); if (!locked) throw new E30LockError("refused"); return { ...lock, state: "locked" };
+      calls.push([serial, locked]); if (!locked) throw new E30LockError("refused"); return { ...lock, state: "locked", confirmation };
     } } as unknown as CameraProvider;
     const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture", experimentalModelControls: models, experimentalLockControl: option },
       state, new SnapshotStore(directory), {} as LiveStreamManager, provider, null);
@@ -83,6 +84,7 @@ test("a controllable reported lock accepts only state commands, and only with it
       const [status, body] = await post("state", { locked: true });
       assert.equal(status, control ? 200 : 409);
       assert.deepEqual(control ? (body.lock as SmartLockState).controlSupported : body.code, control ? true : "disabled");
+      if (control) assert.deepEqual((body.lock as Record<string, unknown>).confirmation, confirmation, "Home Assistant receives the proof to check it again");
       const refused = await post("state", { locked: false });
       assert.deepEqual([refused[0], refused[1].code], [409, control ? "refused" : "disabled"]);
       assert.equal((await post("settings", { setting: "autoLock", value: true }))[0], 409);

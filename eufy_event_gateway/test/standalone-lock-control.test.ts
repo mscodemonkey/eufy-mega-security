@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import { createCipheriv, createDecipheriv, createECDH, createHmac } from "node:crypto";
 import test from "node:test";
 import {
-  buildLockCommand, decodeLockCommandNotice, validLockCommandIdentity, type LockCommandIdentity,
+  buildLockCommand, confirmLockState, decodeLockCommandNotice, lockCommandOutcome, lockReadingEvidence, validLockCommandIdentity,
+  type LockCommandIdentity, type LockStateEvidence,
 } from "../src/provider/standalone-lock-control.js";
 
 const lock = createECDH("prime256v1"); lock.setPrivateKey(Buffer.alloc(32, 7));
@@ -105,4 +106,24 @@ test("a T8502 result must match this command's opcode, time and lock", () => {
   for (const value of [framedAnswer(0, { opcode: 34 }), framedAnswer(0, { opcode: 0x4a }), framedAnswer(0, { time: "65010204" }),
     framedAnswer(0, { serial: "T8502N1000000002" }), damaged, { cmd: 1955, payload: { code: 0, slState: "4" } },
     { cmd: 1916, payload: { lock_cmd: 34, seq_num: 9 } }]) assert.equal(decodeLockCommandNotice(value, "lock", framed), null);
+});
+
+test("only an authenticated reading of this lock and state, dated after the command, is proof", () => {
+  const sent = 1_800_000_000, serial = identity.serial;
+  const good: LockStateEvidence = { serial, state: "locked", available: true, authenticated: true, reportedAt: sent + 1 };
+  const proof = { serial, state: "locked", authenticated: true, reportedAt: sent + 1, requestedAt: sent } as const;
+  assert.deepEqual(confirmLockState(good, serial, "locked", sent), proof);
+  const accepted = { resultCode: 0, reported: true }, silent = { resultCode: null, reported: false }, refused = { resultCode: -110, reported: false };
+  assert.equal(lockCommandOutcome(accepted, proof), "confirmed"); assert.equal(lockCommandOutcome(silent, proof), "confirmed");
+  assert.equal(lockCommandOutcome(refused, proof), "refused", "a refusal stands although the state matches afterwards");
+  for (const [name, change] of [
+    ["stale", { reportedAt: sent - 60 }], ["same second", { reportedAt: sent }], ["missing time", { reportedAt: null }], ["unusable time", { reportedAt: Number.NaN }],
+    ["wrong lock", { serial: "T8520N2000000002" }], ["unnamed lock", { serial: null }], ["wrong state", { state: "unlocked" }], ["unknown", { state: "unknown" }],
+    ["unavailable", { available: false }], ["unauthenticated", { authenticated: false }],
+  ] as const) {
+    const confirmation = confirmLockState({ ...good, ...change } as LockStateEvidence, serial, "locked", sent);
+    assert.equal(confirmation, null, name); assert.equal(lockCommandOutcome(accepted, confirmation), "unconfirmed", name);
+  }
+  assert.equal(confirmLockState(lockReadingEvidence(null), serial, "locked", sent), null, "missing reading");
+  assert.equal(confirmLockState({ ...good, reportedAt: sent + 1 }, serial, "locked", Number.NaN), null, "unknown command time");
 });

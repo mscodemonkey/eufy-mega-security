@@ -5,7 +5,9 @@
  */
 import type { MegaDevice } from "../mega/types.js";
 import type { SmartLockState } from "../domain/types.js";
-import { framedLockFirmwareSupported, lockAccountRole, lockRoleMayOperate, standaloneLockFormat } from "./standalone-lock-status.js";
+import {
+  AUTHENTICATED_LOCK_FORMATS, framedLockFirmwareSupported, lockAccountMayOperate, standaloneLockFormat, type StandaloneLockFormat,
+} from "./standalone-lock-status.js";
 
 /** Eufy's cloud can take about two minutes to repeat a change that EMS has already read from the lock. */
 const DIRECT_READING_HOLD_MILLISECONDS = 180_000;
@@ -59,11 +61,12 @@ export function classicLockInventory(rows: readonly MegaDevice[], enabled: boole
 }
 
 /** Report whether the signed-in account may send this exact lock a command. Every command checks this again. */
-export function standaloneLockControllable(row: MegaDevice, authenticated: (userId: string) => boolean): boolean {
+export function standaloneLockControllable(row: MegaDevice, authenticated: (userId: string) => boolean,
+  formats: ReadonlySet<StandaloneLockFormat> = AUTHENTICATED_LOCK_FORMATS): boolean {
   const format = standaloneLockFormat({ serial: row.device_sn, model: row.device_model ?? "", deviceType: row.device_type ?? null });
-  if (!format || format === "framed" && !framedLockFirmwareSupported(row.main_sw_version ?? null)) return false;
-  const role = lockAccountRole({ memberType: row.member?.member_type ?? null, memberUserId: row.member?.member_user_id ?? null }, authenticated);
-  return lockRoleMayOperate(role);
+  if (!format || !formats.has(format) || format === "framed" && !framedLockFirmwareSupported(row.main_sw_version ?? null)) return false;
+  return lockAccountMayOperate({ memberType: row.member?.member_type ?? null, memberUserId: row.member?.member_user_id ?? null,
+    adminUserId: row.member?.admin_user_id ?? null }, authenticated);
 }
 
 /** A state that EMS read from the lock itself, with the local time of that reading. */

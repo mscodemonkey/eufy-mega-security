@@ -40,8 +40,11 @@ import { nvrGuardTimeZone, type NvrGuardEffective } from "./nvr-guard-schedule.j
 import { eventPictureUrl } from "./event-picture-url.js";
 import { ppcsQueryEvidenceSummary } from "../stream/ppcs-query-trace.js";
 import { T85V0StatusError, t85v0StatusFailureSummary, validT85V0StatusIdentity, type T85V0AdmissionReason, type LockAccountRole, type T85V0StatusBoundary, type T85V0StatusSummary } from "./t85v0-status.js";
-import { lockCommandTarget, validLockCommandIdentity, type LockCommand, type LockCommandResult } from "./standalone-lock-control.js";
-import { framedLockFirmwareSupported, lockAccountRole, lockRoleMayOperate, lockTimezone, STANDALONE_LOCK_CHANNEL, standaloneLockFormat } from "./standalone-lock-status.js";
+import { confirmLockState, lockCommandOutcome, lockEvidenceIsFresh, lockReadingEvidence, lockCommandTarget, validLockCommandIdentity, type LockCommand, type LockCommandResult } from "./standalone-lock-control.js";
+import {
+  AUTHENTICATED_LOCK_FORMATS, framedLockFirmwareSupported, lockAccountMayOperate, lockAccountRole, lockTimezone, STANDALONE_LOCK_CHANNEL,
+  standaloneLockFormat, type StandaloneLockFormat,
+} from "./standalone-lock-status.js";
 import { LocalMotionCollector, LocalMotionError, type LocalMotionSummary } from "../stream/local-motion-trial.js";
 import { C31IndexError, validateC31IndexWindow, type C31IndexSummary, type C31IndexWindow } from "../stream/c31-recording-index.js";
 import type { E30LockSettingChange, SmartLockState } from "../domain/types.js";
@@ -90,7 +93,7 @@ import { cameraCapabilityLogSummaries, describeCameraCapabilities, cameraDetecti
 import { generalRtcBinding, GeneralRtcTrial, GeneralRtcPinLimiter, type GeneralRtcTrialLease, type GeneralRtcBinding } from "./general-rtc-trial.js";
 import { GeneralRtcError } from "../stream/general-rtc-protocol.js";
 import { catalogueIntegrationStatus, hasMainsBatterySentinel } from "./camera-capability-core.js";
-import { GeneralRtcPreparationError, VerificationCodeCooldownError, type GeneralRtcPreparationState, type CameraProvider, type CaptchaChallenge, type CaptchaProvider, type ProviderEvents } from "./provider.js";
+import { GeneralRtcPreparationError, VerificationCodeCooldownError, type GeneralRtcPreparationState, type CameraProvider, type CaptchaChallenge, type CaptchaProvider, type LockActionResult, type ProviderEvents } from "./provider.js";
 import { GeneralRtcPreparation } from "./general-rtc-preparation.js";
 import { T8417ReadShapeTracker } from "./t8417-read-shape.js";
 import { PushEventDeduplicator } from "./push-event-deduplicator.js";
@@ -226,8 +229,14 @@ export interface EufyProviderConfig {
   /** Explicit E30 MQTT opt-in, independent of camera admission and controls. */
   readonly experimentalE30Locks?: boolean;
 
-  /** Independent opt-in for lock and unlock commands to a standalone T8520. */
+  /** Independent opt-in for lock and unlock commands to a standalone lock. */
   readonly experimentalLockControl?: boolean;
+
+  /**
+   * Replaces the reviewed list of lock formats with authenticated readings. The
+   * app never sets this. Tests use it to exercise control while that list is empty.
+   */
+  readonly authenticatedLockFormats?: ReadonlySet<StandaloneLockFormat>;
 
   /** Default-off NVR transport admission for private Diagnostics tests. */
   readonly experimentalNvrLive?: boolean;
@@ -1021,7 +1030,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   }
 
   /** Change lock state once and require an independent correlated query response. */
-  async setLockState(serial: string, locked: boolean, signal?: AbortSignal, onDispatch?: () => void): Promise<SmartLockState> {
+  async setLockState(serial: string, locked: boolean, signal?: AbortSignal, onDispatch?: () => void): Promise<LockActionResult> {
     this.#assertRtcPreparationIdle();
     if (this.#generalRtcReserved(serial)) throw new E30LockError("busy");
     if (this.#classicLocks.some(lock => lock.serial === serial && lock.controlSupported)) {
@@ -1034,7 +1043,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   }
 
   /** Run one owned command, publish what the lock itself reported and reduce failures to the public categories. */
-  async #setStandaloneLockState(serial: string, locked: boolean, signal?: AbortSignal, onDispatch?: () => void): Promise<SmartLockState> {
+  async #setStandaloneLockState(serial: string, locked: boolean, signal?: AbortSignal, onDispatch?: () => void): Promise<LockActionResult> {
 
     // An automation may ask again at once, so wait out the short rest between connections instead of failing.
     const rest = (this.#lockStatusCooldowns.get(serial) ?? 0) - Date.now();
@@ -1053,8 +1062,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const state = this.#publishStandaloneLock(serial, result.after === "unknown" ? null
       : { state: result.after, batteryPercent: result.batteryPercent, readAt: Date.now() });
     if (result.outcome === "refused") throw new E30LockError(result.after === result.before ? "refused" : "outcome_unknown");
-    if (result.outcome === "unconfirmed" || !state) throw new E30LockError("outcome_unknown");
-    return state;
+    if (result.outcome === "unconfirmed" || !result.confirmation || !state) throw new E30LockError("outcome_unknown");
+    return { ...state, confirmation: result.confirmation };
   }
 
   /** Publish one direct reading. Null means the bolt may have moved, so the state is unknown until the next observation. */
@@ -1583,10 +1592,11 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   /**
    * Send one lock or unlock command to an exact standalone T8520 or T8502 on explicit request.
    *
-   * It needs its own opt-in and an administrator or owner membership of the
-   * signed-in account. The lock is read first and nothing is sent when it is
-   * already in the requested state or its state is unknown. It is read again
-   * afterwards, and only that reading can confirm the command.
+   * It needs its own opt-in, the lock's owner account and a lock format with
+   * authenticated readings. The lock is read first and nothing is sent when that
+   * reading is not authenticated, already matches or is unknown. It is read again
+   * afterwards. Only that authenticated reading can confirm the command, and it
+   * never overrides a refusal.
    */
   async runLockCommandTrial(serial: string, command: LockCommand, signal: AbortSignal, onDispatch?: () => void): Promise<LockCommandResult> {
     this.#assertRtcPreparationIdle();
@@ -1602,8 +1612,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     const standalone = device ? standaloneLockFormat(device) : null;
     const peer = device ? standalone ? device : this.#devices.get(device.parentSerial) : undefined;
     if (command && !standalone) throw new T85V0StatusError("admission", "unsupported_model");
+    if (command && !this.#authenticatedLockFormats().has(standalone!)) throw new T85V0StatusError("admission", "authenticated_reading_unavailable");
     let accountRole: LockAccountRole | undefined, timezone: string | null = null;
-    let shortUserId = "", userName = "", commandSent = false;
+    let shortUserId = "", userName = "", commandSent = false, mayOperate = false;
     const standaloneReason = (rows: readonly MegaInventoryDevice[], lock: MegaInventoryDevice): T85V0AdmissionReason | null => {
       if (lock.category !== "eufy_security" || lock.parentSerial && lock.parentSerial !== lock.serial
         || !lock.p2pDid || !lock.p2pConnection) return "station_route_unavailable";
@@ -1656,6 +1667,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     let boundary: T85V0StatusBoundary = "inventory";
     let started = false;
     const began = Date.now(), timings: string[] = [];
+
+    // Every later query time must be greater, so an answer in the same second still shows which came first.
+    const markRequest = (): number => this.#lockStatusTime = Math.max(this.#lockStatusTime, Math.floor(Date.now() / 1000));
+    let requestedAt = command ? markRequest() : 0;
     const mark = (step: string): void => { timings.push(`${step}_ms=${Date.now() - began}`); };
     let failure: T85V0StatusError | null = null, finished = false;
     const abort = (): void => { controller.abort(); session?.close(); };
@@ -1695,6 +1710,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       if (standalone) {
         const row = rows.find(candidate => candidate.serial === serial);
         if (row) accountRole = lockAccountRole(row, id => this.#client.isAuthenticatedUser(id));
+        mayOperate = row !== undefined && lockAccountMayOperate(row, id => this.#client.isAuthenticatedUser(id));
         const source = inventory.devices.find(candidate => candidate.device_sn === serial);
         timezone = lockTimezone(source?.time_zone);
         const member = source?.member as Record<string, unknown> | undefined;
@@ -1705,7 +1721,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           : this.config.username.split("@")[0] || "Home Assistant";
       }
       if (reason) throw new T85V0StatusError("admission", reason);
-      if (command && !lockRoleMayOperate(accountRole)) throw new T85V0StatusError("admission", "administrator_required");
+      if (command && !mayOperate) throw new T85V0StatusError("admission", "owner_account_required");
       if (command && !/^[a-f0-9]{4}$/i.test(shortUserId)) {
         throw new T85V0StatusError("admission", shortUserId ? "member_number_unusable" : "member_number_missing");
       }
@@ -1767,18 +1783,23 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         const target = lockCommandTarget(command), first = await read(); mark("read");
         const before = first.reportedState;
         const role = accountRole ? { accountRole } : {};
-        if (before === "unknown" || first.protection !== "clear") throw new T85V0StatusError("admission", "current_state_unknown");
-        if (before === target) return { command, outcome: "already", before, after: before, batteryPercent: first.batteryPercent, resultCode: null, ...role };
+
+        // If this reading would not count as proof, no later one could confirm the command, so do not move the bolt.
+        const now = lockReadingEvidence(first);
+        if (!lockEvidenceIsFresh(now, serial, requestedAt)) throw new T85V0StatusError("admission", "authenticated_reading_unavailable");
+        if (before === "unknown") throw new T85V0StatusError("admission", "current_state_unknown");
+        const already = confirmLockState(now, serial, target, requestedAt);
+        if (already) return { command, outcome: "already", before, after: before, batteryPercent: first.batteryPercent, resultCode: null, ...role, confirmation: already };
 
         // The next step is the only one that can move the bolt.
         boundary = "command";
         const commandTime = nextKeyTime();
         const answer = await owned(() => session!.commandStandaloneLock({ format: standalone!, serial, accountId: device!.adminUserId!, shortUserId, userName,
-          publicKey, keyTime: commandTime }, command, standalone === "framed" ? commandTime : 1 + Math.floor(Math.random() * 999), current, () => { commandSent = true; onDispatch?.(); }));
+          publicKey, keyTime: commandTime }, command, standalone === "framed" ? commandTime : 1 + Math.floor(Math.random() * 999), current, () => { commandSent = true; requestedAt = markRequest(); onDispatch?.(); }));
         mark("answered");
 
         // Past this point the bolt may have moved, so report uncertainty instead of failing.
-        let last: Pick<T85V0StatusSummary, "reportedState" | "batteryPercent"> = { reportedState: "unknown", batteryPercent: first.batteryPercent };
+        let last: T85V0StatusSummary | null = null;
         try {
           last = await read();
 
@@ -1787,14 +1808,18 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
             await owned(() => new Promise(resolve => setTimeout(resolve, FRAMED_LOCK_READ_INTERVAL_MILLISECONDS)));
             last = await read();
           }
-        } catch { /* The outcome below stays unconfirmed unless the last reading showed the target. */ }
-        const after = last.reportedState, batteryPercent = last.batteryPercent ?? first.batteryPercent;
-        const outcome = after === target ? "confirmed" as const : answer.resultCode !== null && answer.resultCode < 0 ? "refused" as const : "unconfirmed" as const;
+        } catch { last = null; }
+
+        // Any other reading states nothing that may be published or acted on.
+        const evidence = lockReadingEvidence(last), proven = lockEvidenceIsFresh(evidence, serial, requestedAt) ? last : null;
+        const confirmation = confirmLockState(evidence, serial, target, requestedAt);
+        const after = proven?.reportedState ?? "unknown", batteryPercent = proven?.batteryPercent ?? first.batteryPercent;
+        const outcome = lockCommandOutcome(answer, confirmation);
 
         // A lock that was set up again has a new key, so fetch it again after any doubt.
         if (outcome !== "confirmed") this.#lockPublicKeys.delete(serial);
         logger.info("lock_command_trial", `command=${command} outcome=${outcome} before=${before} after=${after} result_code=${answer.resultCode ?? "none"} reported=${answer.reported} ${timings.join(" ")} finished_ms=${Date.now() - began}`);
-        return { command, outcome, before, after, batteryPercent, resultCode: answer.resultCode, ...role };
+        return { command, outcome, before, after, batteryPercent, resultCode: answer.resultCode, ...role, ...(outcome === "confirmed" ? { confirmation: confirmation! } : {}) };
       }
       const keyTime = nextKeyTime();
       const summary = await owned(() => standalone
@@ -2164,13 +2189,16 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (!this.#rtcPreparation.gated) this.#applyLockInventory(rows, initial);
   }
 
+  /** Name the lock formats that may be controlled at all, because their readings can be authenticated. */
+  #authenticatedLockFormats(): ReadonlySet<StandaloneLockFormat> { return this.config.authenticatedLockFormats ?? AUTHENTICATED_LOCK_FORMATS; }
+
   /** Publish cached read-only locks separately from the MQTT adapter's actuator authority. */
   #applyLockInventory(rows: MegaInventory["devices"], initial: boolean): void {
     const now = Date.now();
     this.#classicLocks = classicLockInventory(rows, this.config.experimentalModelControls === true, now).map(cloud => {
       const row = rows.find(candidate => candidate.device_sn === cloud.serial);
       const controllable = this.config.experimentalLockControl === true && row !== undefined
-        && standaloneLockControllable(row, id => this.#client.isAuthenticatedUser(id));
+        && standaloneLockControllable(row, id => this.#client.isAuthenticatedUser(id), this.#authenticatedLockFormats());
       const held = heldLockReading(cloud, row, this.#directLockReadings.get(cloud.serial), now);
       if (!held) this.#directLockReadings.delete(cloud.serial);
       return { ...held ?? cloud, ...(controllable ? { controlSupported: true as const } : {}) };

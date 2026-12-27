@@ -49,8 +49,9 @@ export interface LockCommandAnswer {
 }
 
 /**
- * Outcome of one trial. "already" means nothing was sent. Only "confirmed" means
- * a separate reading afterwards showed the requested state.
+ * Outcome of one command. "already" means nothing was sent. Only "confirmed" means
+ * that an authenticated reading dated after the command showed the requested
+ * state and the lock had not refused.
  */
 export interface LockCommandResult {
   readonly command: LockCommand;
@@ -60,11 +61,71 @@ export interface LockCommandResult {
   readonly batteryPercent: number | null;
   readonly resultCode: number | null;
   readonly accountRole?: LockAccountRole;
+
+  /** Present only for "already" and "confirmed". */
+  readonly confirmation?: LockConfirmation;
 }
 
 /** The state each command must reach, shared by admission and confirmation. */
 export function lockCommandTarget(command: LockCommand): "locked" | "unlocked" {
   return command === "lock" ? "locked" : "unlocked";
+}
+
+/**
+ * One reading offered as proof, from the lock itself or from Eufy's cloud. The
+ * time must date the lock's own report. The time EMS received or fetched it is
+ * not a substitute, because an old state can arrive late.
+ */
+export interface LockStateEvidence {
+  readonly serial: string | null;
+  readonly state: T85V0StatusSummary["reportedState"];
+  readonly available: boolean;
+  readonly authenticated: boolean;
+
+  /** Whole Unix seconds, or null when the reading does not say. */
+  readonly reportedAt: number | null;
+}
+
+/** Public proof returned with a successful action, so Home Assistant can check it again. */
+export interface LockConfirmation {
+  readonly serial: string;
+  readonly state: "locked" | "unlocked";
+  readonly authenticated: true;
+  readonly reportedAt: number;
+
+  /** Seconds when the command left, or when the action was requested if the lock was already there. */
+  readonly requestedAt: number;
+}
+
+/** Turn a direct reading into evidence. No reading at all is unavailable evidence. */
+export function lockReadingEvidence(reading: T85V0StatusSummary | null): LockStateEvidence {
+  return { serial: reading?.serial ?? null, state: reading?.reportedState ?? "unknown", available: reading !== null,
+    authenticated: reading?.authenticated === true, reportedAt: reading?.reportedAt ?? null };
+}
+
+/**
+ * Accept evidence only from this lock, authenticated and dated strictly after the
+ * request. Times are whole seconds, so the same second cannot show which came first.
+ */
+export function lockEvidenceIsFresh(evidence: LockStateEvidence, serial: string, requestedAt: number): boolean {
+  return evidence.serial === serial && evidence.available === true && evidence.authenticated === true
+    && uint32(requestedAt) && evidence.reportedAt !== null && uint32(evidence.reportedAt) && evidence.reportedAt > requestedAt;
+}
+
+/** Return proof that this lock reached the state after the request, or null for anything less. */
+export function confirmLockState(evidence: LockStateEvidence, serial: string, state: "locked" | "unlocked", requestedAt: number): LockConfirmation | null {
+  return lockEvidenceIsFresh(evidence, serial, requestedAt) && evidence.state === state
+    ? { serial, state, authenticated: true, reportedAt: evidence.reportedAt!, requestedAt } : null;
+}
+
+/**
+ * Judge one sent command. A refusal always wins, because auto-lock or a person
+ * can bring the lock to the requested state afterwards. Without a refusal, only
+ * proof of the requested state confirms the command.
+ */
+export function lockCommandOutcome(answer: LockCommandAnswer, confirmation: LockConfirmation | null): "confirmed" | "refused" | "unconfirmed" {
+  if (answer.resultCode !== null && answer.resultCode < 0) return "refused";
+  return (answer.resultCode === null || answer.resultCode === 0) && confirmation ? "confirmed" : "unconfirmed";
 }
 
 /** Accept only a complete identity for its own format. A classic public key must be a point on the curve. */

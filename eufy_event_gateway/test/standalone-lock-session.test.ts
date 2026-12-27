@@ -4,7 +4,7 @@
  * the session, so an actuator or settings write would fail them.
  */
 import assert from "node:assert/strict";
-import { createCipheriv, createDecipheriv, createECDH } from "node:crypto";
+import { createCipheriv, createDecipheriv, createECDH, createHmac } from "node:crypto";
 import { Socket } from "node:dgram";
 import test, { type TestContext } from "node:test";
 import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
@@ -29,7 +29,7 @@ function deliver(socket: Socket, command: number, payload: Buffer, sequence: num
 }
 
 /** Open one session on a synthetic peer without binding a socket or using the network. */
-async function open(context: TestContext, format: "classic" | "framed", options: { standaloneLockStatus?: boolean; standaloneLockControl?: boolean } = { standaloneLockStatus: true }) {
+async function open(context: TestContext, format: "classic" | "framed", options: { standaloneLockStatus?: boolean; standaloneLockControl?: boolean; resolveCipherKey?: () => Promise<string> } = { standaloneLockStatus: true }) {
   let socket!: Socket; const sent: Buffer[] = [];
   context.mock.method(Socket.prototype, "bind", function(this: Socket) {
     socket = this; queueMicrotask(() => this.emit("message", Buffer.from([0xf1, 0x42, 0, 0]), peerAddress)); return this;
@@ -283,5 +283,90 @@ test("a framed command needs the explicit key refusal and treats zero as accepte
     const answer = Buffer.concat([frame, Buffer.from([frame.reduce((sum, byte) => sum ^ byte, 0)])]).toString("hex");
     deliver(peer.socket, 1351, notice(1940, { dev_sn: identity.serial, time: "65010203", lock_payload: answer }), 3);
     assert.deepEqual(await operation, { resultCode: 0, reported: false }); assert.equal(peer.requests().length, 2);
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+test("a rejected sequence that is never corrected counts as a refusal", async context => {
+  const peer = await commanding(context);
+  try {
+    const operation = peer.issue(); deliver(peer.socket, 1350, result(-151), 0); context.mock.timers.tick(20_000);
+    assert.deepEqual(await operation, { resultCode: -151, reported: false }); assert.equal(peer.requests().length, 1);
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+/** Seal or open one synthetic level-two envelope under the key that the peer negotiated. */
+const sessionKey = Buffer.alloc(32, 9), extra = Buffer.from("eufy security");
+function seal(clear: Buffer): Buffer {
+  const nonce = Buffer.alloc(12, 7), cipher = createCipheriv("aes-256-gcm", sessionKey, nonce); cipher.setAAD(extra);
+  const sealed = Buffer.concat([cipher.update(clear), cipher.final()]);
+  return Buffer.concat([cipher.getAuthTag(), nonce, Buffer.alloc(4), sealed]);
+}
+function unseal(wire: Buffer): Record<string, unknown> {
+  const body = wire.subarray(24), decipher = createDecipheriv("aes-256-gcm", sessionKey, body.subarray(16, 28));
+  decipher.setAAD(extra); decipher.setAuthTag(body.subarray(0, 16));
+  return JSON.parse(Buffer.concat([decipher.update(body.subarray(32)), decipher.final()]).toString()) as Record<string, unknown>;
+}
+
+/** Complete a synthetic key exchange, which neither tested lock has offered. */
+async function negotiated(context: TestContext, format: "classic" | "framed" = "classic") {
+  const recipient = createECDH("prime256v1"); recipient.setPrivateKey(Buffer.alloc(32, 1));
+  const ephemeral = createECDH("prime256v1"); ephemeral.setPrivateKey(Buffer.alloc(32, 2));
+  const shared = ephemeral.computeSecret(recipient.getPublicKey()), label = Buffer.from("ECIES");
+  const hmac = (data: Buffer): Buffer => createHmac("sha256", shared).update(data).digest();
+  const wrap = createCipheriv("aes-128-cbc", hmac(Buffer.concat([hmac(label), label])).subarray(0, 16), Buffer.alloc(16, 3));
+  const plain = Buffer.alloc(144); plain.writeUInt16LE(1);
+  Buffer.concat([ephemeral.getPublicKey(undefined, "compressed"), Buffer.alloc(16, 3), wrap.update(sessionKey), wrap.final()]).copy(plain, 4);
+  const peer = await open(context, format, { standaloneLockStatus: true, standaloneLockControl: true,
+    resolveCipherKey: async () => recipient.getPrivateKey().toString("hex") });
+  const cipher = createCipheriv("aes-128-ecb", Buffer.from(queries[format].serial.slice(-7) + "-12345678"), null); cipher.setAutoPadding(false);
+  deliver(peer.socket, 1100, Buffer.concat([cipher.update(plain), cipher.final()]), 0, 1); await settle();
+  return peer;
+}
+
+test("only an answer under the session key is marked authenticated", async context => {
+  for (const sign of [8, 1]) {
+    const peer = await negotiated(context);
+    try {
+      const { operation } = await peer.start(); await peer.reach();
+      assert.equal(unseal(peer.requests()[0]!).cmd, 1955);
+      let settled = false; void operation.then(() => { settled = true; });
+      deliver(peer.socket, 1351, classicReply, 1); await settle(); assert.equal(settled, false, "a clear answer is ignored");
+      const weak = createCipheriv("aes-128-ecb", levelOneKey, null); weak.setAutoPadding(false);
+      const padded = Buffer.alloc(Math.ceil(classicReply.length / 16) * 16); classicReply.copy(padded);
+      deliver(peer.socket, 1351, sign === 8 ? seal(classicReply) : Buffer.concat([weak.update(padded), weak.final()]), 2, sign);
+      const summary = await operation;
+      assert.equal(summary.reportedState, "locked"); assert.equal(summary.authenticated, sign === 8 ? true : undefined);
+      assert.equal(summary.serial === undefined, sign === 1); assert.equal(summary.reportedAt, undefined, "a classic answer has no time to offer");
+    } finally { peer.session.close(); context.mock.timers.reset(); context.mock.restoreAll(); }
+  }
+});
+
+test("a framed answer under the session key is dated by the query time it repeats", async context => {
+  const peer = await negotiated(context, "framed");
+  try {
+    const { operation } = await peer.start(); await peer.reach();
+    const inner = createCipheriv("aes-128-cbc", Buffer.concat([Buffer.from(accountId.slice(-12)), Buffer.from("65010203", "hex")]), Buffer.from(queries.framed.serial));
+    const sealed = Buffer.concat([inner.update(Buffer.from([0, 0xa1, 1, 91, 0xa2, 1, 4])), inner.final()]);
+    const frame = Buffer.concat([Buffer.from([0xff, 9, 26, 0, 3, 0, 2, 0x48, 34]), sealed]);
+    const answer = Buffer.concat([frame, Buffer.from([frame.reduce((sum, byte) => sum ^ byte, 0)])]).toString("hex");
+    const report = (time: string) => seal(notice(1940, { dev_sn: queries.framed.serial, time, lock_payload: answer }));
+    let settled = false; void operation.then(() => { settled = true; });
+    deliver(peer.socket, 1351, report("65010202"), 1, 8); await settle(); assert.equal(settled, false, "an answer to an earlier query is ignored");
+    deliver(peer.socket, 1351, report("65010203"), 2, 8);
+    const summary = await operation;
+    assert.deepEqual([summary.reportedState, summary.authenticated, summary.serial, summary.reportedAt], ["locked", true, queries.framed.serial, keyTime]);
+  } finally { peer.session.close(); context.mock.timers.reset(); }
+});
+
+test("a command under the session key ignores answers outside it", async context => {
+  const peer = await negotiated(context);
+  try {
+    const operation = peer.session.commandStandaloneLock(member, "lock", 7, () => undefined, () => undefined);
+    assert.equal(unseal(peer.requests()[0]!).cmd, 1961);
+    const report = notice(1955, { code: 0, slState: "4" }); let settled = false; void operation.then(() => { settled = true; });
+    const damaged = seal(report); damaged[40]! ^= 1;
+    deliver(peer.socket, 1351, report, 1); deliver(peer.socket, 1351, damaged, 2, 8); await settle(); assert.equal(settled, false);
+    deliver(peer.socket, 1351, seal(report), 3, 8);
+    assert.deepEqual(await operation, { resultCode: 0, reported: true });
   } finally { peer.session.close(); context.mock.timers.reset(); }
 });

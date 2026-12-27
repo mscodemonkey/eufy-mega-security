@@ -26,6 +26,7 @@ import type { E30LockSettingChange } from "../domain/types.js";
 import type { NvrSavedEventHistory, NvrSavedEventPage } from "../stream/nvr-saved-event-history.js";
 import type { NvrStateSummary } from "../stream/nvr-protocol.js";
 import type { SmartLockState } from "../domain/types.js";
+import type { LockConfirmation } from "./standalone-lock-control.js";
 import type { ModelControlTrial, ModelControlTrialAdmission, ModelControlTrialResult } from "./model-control-trials.js";
 import type { CloudHistoryQuery, CloudHistoryRecord } from "../mega/cloud-history.js";
 import type { CloudCalendarQuery, CloudCalendarResult } from "../mega/cloud-calendar.js";
@@ -53,6 +54,9 @@ export class VerificationCodeCooldownError extends Error {
     super(`Eufy sent a code less than a minute ago. Check your email, or try again in ${retryAfterSeconds} seconds.`);
   }
 }
+
+/** Result of one lock action. A standalone lock adds the proof, which is never kept with its cached state. */
+export type LockActionResult = SmartLockState & { readonly confirmation?: LockConfirmation };
 
 /** Callbacks through which a provider reports normalized observations. */
 export interface ProviderEvents {
@@ -157,8 +161,8 @@ export interface CameraProvider {
   /** Refresh one admitted experimental lock without actuating it. */
   refreshLock?(serial: string, signal?: AbortSignal): Promise<SmartLockState>;
 
-  /** Submit one absolute lock state and return only fresh confirmed readback. */
-  setLockState?(serial: string, locked: boolean, signal?: AbortSignal, onDispatch?: () => void): Promise<SmartLockState>;
+  /** Submit one absolute lock state and return only fresh confirmed readback, with its proof for a standalone lock. */
+  setLockState?(serial: string, locked: boolean, signal?: AbortSignal, onDispatch?: () => void): Promise<LockActionResult>;
 
   /** Write one closed E30 setting and return independently confirmed facts. */
   setLockSetting?(serial: string, change: E30LockSettingChange, signal?: AbortSignal, onDispatch?: () => void): Promise<SmartLockState>;

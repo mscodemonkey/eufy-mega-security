@@ -88,12 +88,24 @@ export function lockAccountRole(device: { readonly memberType?: number | null; r
 }
 
 /**
- * Decide which memberships may operate a lock. This is the only place that
- * holds the rule. Guests, other members and unknown roles are always refused.
+ * Decide whether the signed-in account may operate a lock. This is the only
+ * place that holds the rule. It must be the lock's owner by both its membership
+ * and the owner identity that Eufy names. Admins, guests and others are refused.
  */
-export function lockRoleMayOperate(role: LockAccountRole | undefined): boolean {
-  return role === "owner" || role === "admin";
+export function lockAccountMayOperate(device: { readonly memberType?: number | null; readonly memberUserId?: string | null;
+  readonly adminUserId?: string | null }, authenticated: (userId: string) => boolean): boolean {
+  return lockAccountRole(device, authenticated) === "owner" && Boolean(device.adminUserId) && authenticated(device.adminUserId!);
 }
+
+/**
+ * Lock formats whose readings EMS can authenticate, so that a command can be
+ * confirmed. It is empty: both tested locks decline the session key, and nothing
+ * else in their answers proves who sent them. Control therefore stays off.
+ *
+ * Before adding a format, show on hardware that its command and status work
+ * under the session key, and that a status answer belongs to its own request.
+ */
+export const AUTHENTICATED_LOCK_FORMATS: ReadonlySet<StandaloneLockFormat> = new Set();
 
 /** Build the single read this query describes. The framed sequence may be corrected once by the lock. */
 export function buildStandaloneLockStatusQuery(query: StandaloneLockQuery, sequence: number, unixTime: number): Buffer {

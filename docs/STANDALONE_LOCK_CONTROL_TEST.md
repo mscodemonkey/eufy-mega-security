@@ -1,56 +1,69 @@
 # Standalone lock control
 
-This experimental option can lock and unlock a T8520,
-T8520J11 or T8520S (type 51), or a T8502 (type 180) with firmware earlier than
-2.2.0.0. **It moves a real bolt.**
+**No lock can use this option yet.** The gateway contains lock and unlock support for
+the T8520, T8520J11 and T8520S (type 51), and the T8502 (type 180) with firmware
+earlier than 2.2.0.0. It stays off, and no lock entity appears, because EMS cannot
+prove that an answer really came from the lock.
 
-One T8520 and one T8502 (firmware 2.1.1.1) have locked and unlocked from
-the Home Assistant lock. A T8520 command took 6 to 10 seconds to confirm, and
-a T8502 command took about 12 seconds.
+## Why it stays off
 
-## Before you start
+Home Assistant may report success only after a fresh, authenticated reading from the
+same lock shows the requested state. Neither tested lock can supply one:
 
-- Complete the [direct status check](STANDALONE_LOCK_STATUS_TEST.md) in both positions.
-- Keep the door open, stand next to it and have a key that works.
-- Turn on `experimental_model_controls` and `experimental_lock_control`. Turn the
-  second one off to remove the lock and unlock control.
+- Both decline the session key that would authenticate the connection.
+- A T8520 then answers in clear.
+- A T8502 encrypts its answer, but under a key built from values that are sent in
+  clear on the same connection.
 
-## Use the Home Assistant lock
+During development, one T8520 and one T8502 (firmware 2.1.1.1) locked and unlocked
+from Home Assistant, and every reading matched the bolt. That shows that the commands
+work. It does not show that a reading could not be forged.
 
-If the lock uses auto-lock, test **Unlock** first and **Lock** soon after. Auto-lock can
-otherwise make a lock command look confirmed.
+The reviewed list of lock formats with authenticated readings is
+`AUTHENTICATED_LOCK_FORMATS`, in `src/provider/standalone-lock-status.ts`. It is empty.
+Before adding one, show on hardware that its command and its status work under the
+session key, and that a status answer belongs to its own request.
 
-The matching version of the integration adds a lock entity to each supported lock
-when the signed-in Eufy account is an owner or admin. The **Reported lock state**
-sensor stays. Commands to two locks run one after the other.
+Eufy's cloud inventory arrives over EMS's authenticated connection to Eufy, and each
+of its values can carry an `update_time`. It cannot confirm a command yet. The
+[eufy-sdk source](https://github.com/mega-yfue/eufy-sdk/blob/main/src/core/types.ts)
+describes that time as when Eufy's server last wrote the value, and says that devices
+upload their values periodically. If so, an old state that is uploaded again would
+look new. Nobody has checked this on a T8520 or T8502. EMS uses the time only to
+choose which state to display.
 
-The entity changes only to a state that the lock itself reported:
+A T8520 status answer carries no time and does not name the request it answers. It
+therefore could not confirm a command even with a session key. A T8502 repeats the
+unique time of the request.
 
-- If the lock refuses a command and does not move, Home Assistant shows an error and
-  keeps the last state.
-- If the result is uncertain, Home Assistant shows an error and the lock is
+## Rules once a lock qualifies
+
+- `experimental_model_controls` and `experimental_lock_control` must both be on.
+- The signed-in Eufy account must be the lock's owner. Admins and guests are refused.
+- The gateway reads the lock first. It sends nothing if that reading would not count
+  as proof, is unknown or already shows the requested state.
+- After one command it reads the lock again. The action succeeds only if that reading
+  is proof that the lock reached the requested state.
+- Proof names the same lock and the requested state, is available and authenticated,
+  and carries a time strictly later than the command. Times are whole seconds, so the
+  same second is not later. A missing time is never replaced by the time EMS received
+  the reading.
+- The gateway sends the proof with its answer. Home Assistant checks it again and
+  shows an error if any part is missing or wrong.
+- If the lock refuses the command, the action fails, even if auto-lock or a person
+  then brings the lock to the requested state.
+- If the result is uncertain, Home Assistant shows an error, and the lock is
   unavailable until the gateway's next update, usually within a minute.
-- A second command to the same lock waits up to ten seconds before it starts.
-
-An automation can rely on this: the lock action succeeds only after the lock itself
-reports the requested state. Otherwise the action fails, and the automation stops
-there unless that step sets `continue_on_error`.
-
-Between commands the state comes from Eufy's cloud, which can lag by about two
-minutes. A notification from the lock makes the gateway check the cloud sooner.
-
-## What it does
-
-The gateway checks that the signed-in Eufy account is an owner or admin of the lock.
-Your profile name on that lock goes with the command, because the lock's history shows who used it. If Eufy sends no name, the gateway uses the part of its sign-in email before the @.
-It reads the lock first, and sends nothing if the lock is already in that state or its
-state is unknown. It sends one command, then reads the lock again. The log line `lock_command_trial`
-records how many milliseconds each step had taken. Only that later
-reading can produce "Confirmed".
+- Commands to two locks run one after the other. A second command to the same lock
+  waits up to ten seconds before it starts.
 
 A command is never repeated because of silence. It is sent a second time only if the
 lock rejects its sequence number with result -151, which means that it did not act, and
 then states the number that it expects.
+
+The account's profile name on that lock goes with the command, because the lock's
+history shows who used it. If Eufy sends no name, the gateway uses the part of its
+sign-in email before the @.
 
 The two models use different commands with opposite values. A T8520 locks with 1, under
 a new key sealed for the public key that Eufy publishes for that lock. A T8502 locks

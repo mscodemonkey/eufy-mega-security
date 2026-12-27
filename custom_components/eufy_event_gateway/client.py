@@ -245,9 +245,26 @@ class GatewayClient:
             payload={"locked": locked}, timeout=110,
         )
         state = self._lock_state(payload.get("lock"))
-        if state.get("readOnly") is True and state.get("controlSupported") is not True:
-            raise GatewayClientError("Read-only lock observations cannot confirm a motor command")
+        if state.get("readOnly") is True:
+            if state.get("controlSupported") is not True:
+                raise GatewayClientError("Read-only lock observations cannot confirm a motor command")
+            if not self._lock_confirmed(payload["lock"], serial, "locked" if locked else "unlocked"):
+                raise GatewayClientError("Gateway did not prove that the lock reached the requested state")
         return state
+
+    @staticmethod
+    def _lock_confirmed(lock: dict[str, Any], serial: str, state: str) -> bool:
+        """Check the gateway's proof again: this lock, this state, authenticated and dated after the request.
+
+        Both times are whole seconds, so an equal second cannot show which came first.
+        """
+        proof = lock.get("confirmation")
+        if (lock.get("serial") != serial or lock.get("state") != state or lock.get("available") is not True
+                or not isinstance(proof, dict) or proof.get("serial") != serial or proof.get("state") != state
+                or proof.get("authenticated") is not True):
+            return False
+        reported, requested = proof.get("reportedAt"), proof.get("requestedAt")
+        return type(reported) is int and type(requested) is int and 0 < requested < reported
 
     async def set_lock_setting(self, serial: str, setting: str, value: bool | int) -> dict[str, Any]:
         """Wait for the gateway's independent setting readback, without optimistic state."""

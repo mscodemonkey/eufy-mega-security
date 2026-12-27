@@ -73,17 +73,17 @@ capabilities:
     lock:
       connections:
         direct:
-          status: tested
+          status: declared
       write:
         action: lock
-      notes: "Physically confirmed on one T8520 type 51 from Home Assistant, with an admin account. Requires experimental_model_controls and experimental_lock_control. The T8520J11 and T8520S have not been tested."
+      notes: "One T8520 type 51 moved on this command during development. Control stays off because its answers cannot be authenticated."
     unlock:
       connections:
         direct:
-          status: tested
+          status: declared
       write:
         action: unlock
-      notes: "Physically confirmed on one T8520 type 51 from Home Assistant, with an admin account. Requires experimental_model_controls and experimental_lock_control. The T8520J11 and T8520S have not been tested."
+      notes: "One T8520 type 51 moved on this command during development. Control stays off because its answers cannot be authenticated."
     add_user:
       connections:
         direct:

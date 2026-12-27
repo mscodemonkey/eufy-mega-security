@@ -3,8 +3,8 @@
 This experimental check opens Eufy's direct (P2P) connection to a lock on its own
 Wi-Fi connection and asks for the reported state and battery. It supports the
 T8520, T8520J11 and T8520S (type 51), and the T8502 (type 180). It does not lock,
-unlock, change settings or add a Home Assistant lock control. The separate
-[lock and unlock test](STANDALONE_LOCK_CONTROL_TEST.md) can.
+unlock, change settings or add a Home Assistant lock control. See also
+[why lock control stays off](STANDALONE_LOCK_CONTROL_TEST.md).
 
 It answers three questions that lock control depends on:
 
@@ -69,7 +69,7 @@ number, or if no answer arrives in 12 seconds. Repeating a read cannot move the 
 - T8502 firmware 2.2.0.0 or later is refused, because it reportedly derives its key
   differently.
 - An answer sent without a session key is not authenticated by the connection. It
-  is suitable for this diagnostic, but not as the only confirmation of a lock command.
+  is suitable for this diagnostic, but it can never confirm a lock command.
 
 ## Sources
 

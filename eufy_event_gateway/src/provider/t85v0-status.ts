@@ -16,7 +16,7 @@ const ADMISSION_REASONS = [
   "identity_unavailable", "connection_key_unavailable", "ambiguous_inventory",
   "inventory_changed", "operation_unavailable", "query_counter_exhausted",
   "timezone_unavailable", "firmware_unsupported",
-  "administrator_required", "member_number_missing", "member_number_unusable", "lock_key_unavailable", "current_state_unknown",
+  "authenticated_reading_unavailable", "member_number_missing", "member_number_unusable", "lock_key_unavailable", "current_state_unknown",
 ] as const;
 
 /** Finite, value-free explanations of an existing read-only admission check. */
@@ -127,6 +127,19 @@ export interface T85V0StatusSummary {
   readonly accountRole?: LockAccountRole;
   readonly protection?: LockStatusProtection;
   readonly keyReply?: LockKeyReply;
+
+  /** Present only when this answer itself arrived under the connection's session key. Only such a reading can confirm a command. */
+  readonly authenticated?: true;
+
+  /** The lock whose session delivered an authenticated answer. */
+  readonly serial?: string;
+
+  /**
+   * Whole seconds that date an authenticated answer, taken from the unique query
+   * time that the lock repeated. Absent when the answer carries no time, because
+   * the time it arrived would not show when the lock was asked.
+   */
+  readonly reportedAt?: number;
 }
 
 /** Reject identities outside the native ASCII derivation before any connection. */
