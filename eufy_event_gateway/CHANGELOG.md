@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.328
+
+- Added regression tests for event images that use camera or HomeBase identities, including missing and mismatched identities (#946, #1156).
+- Home Assistant now accepts different capitalisation when selecting a custom HomeBase guard mode. The displayed name keeps its original spelling, and built-in modes still require an exact match (#1151, #1157).
+
 ## 0.1.327
 
 - Document reporter-confirmed E340 live video through HomeBase Professional S1 using the opt-in v0.1.321 trial. Poor picture quality, live listening and two-way talk remain unresolved (#1152, #1150).
