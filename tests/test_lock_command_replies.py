@@ -145,6 +145,21 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         # Both entities read the coordinator's current record, as they do in Home Assistant.
         self.entity.lock_state = self.setting_entity.lock_state = entities["EufyLockEntity"].lock_state
 
+        class CoordinatorEntity:
+            """Stand in for a connected Home Assistant coordinator entity."""
+
+            available = True
+
+            def __class_getitem__(cls, _item: Any) -> type:
+                return cls
+
+            def __init__(self, coordinator: Any) -> None:
+                self.coordinator = coordinator
+
+        self.shipped_setting_entity = load("lock.py", {"EufyLockEntity": None, "EufyLockSettingEntity": None}, {
+            "CoordinatorEntity": CoordinatorEntity, "EufyGatewayCoordinator": object, "EntityCategory": SimpleNamespace(CONFIG="config"),
+            **{name: client[name] for name in ("lock_reading_is_current", "lock_setting_is_current")}})["EufyLockSettingEntity"]
+
     async def act(self, serial: str, locked: bool, status: int, body: Any) -> None:
         """Send one command through the entity and give it the chosen reply."""
         FrozenClock.current = SENT
@@ -658,15 +673,91 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                 await self.while_waiting(self.change_setting("autoLock", True, reply), lambda: self.coordinator.async_set_lock(update))
                 self.assertEqual(self.coordinator.locks, {**before, "e30": {**update, "settings": reply["settings"]}})
 
-    async def test_each_fact_in_a_late_reply_is_compared_by_its_own_time(self) -> None:
-        """A newer group of settings or a newer event does not depend on the bolt reading's age."""
-        reply, newer = self.with_settings(autoLock=True), stamp(RECEIVED - timedelta(milliseconds=500))
-        event = {"action": "unlocked", "method": "manual", "userName": None, "receivedAt": newer}
-        settings = {**reply["settings"], "notifications": False, "notificationsObservedAt": newer, "observedAt": STAMP, "autoLock": False}
-        self.coordinator.locks["e30"] = {**E30, "settings": settings, "lastEvent": event}
-        await self.change_setting("autoLock", True, {**reply, "lastEvent": {**event, "receivedAt": STAMP}})
-        self.assertEqual(self.coordinator.locks["e30"], {**reply, "lastEvent": event, "settings": {
-            **reply["settings"], "notifications": False, "notificationsObservedAt": newer}})
+    # Each group of settings with its time, one value that it can have, and a setting of the other group to change.
+    GROUPS = (("observedAt", {"volume": 3, "autoLock": False, "autoLockDelaySeconds": 90}, "notifications"),
+              ("notificationsObservedAt", {"notifications": False, "lockedNotifications": False, "unlockedNotifications": False}, "autoLock"))
+
+    async def change_during_update(self, setting: str, before: Any, cached: Any, reply: dict[str, Any]) -> dict[str, Any]:
+        """Turn a setting on, replace the cached settings while the reply is held, and return the resulting record."""
+        for serial, lock in (("e30", E30), ("other", OTHER)):
+            self.coordinator.locks[serial] = {**lock, **({"settings": before} if before else {})}
+        others, record = dict(self.coordinator.locks), dict(E30)
+        if cached:
+            record["settings"] = cached
+        await self.while_waiting(self.change_setting(setting, True, reply),
+                                 lambda: cached is before or self.coordinator.async_set_lock(record))
+        self.assertEqual({**self.coordinator.locks, "e30": None}, {**others, "e30": None})
+        return self.coordinator.locks["e30"]
+
+    def shows_available(self, setting: str) -> bool:
+        """Ask the shipped availability rule about one E30 setting."""
+        return self.shipped_setting_entity(self.coordinator, "e30", setting).available
+
+    async def test_other_settings_that_arrive_during_a_change_survive_a_reply_without_them(self) -> None:
+        """The reply confirms one group and has no reading of the other, which was just updated."""
+        old = {**self.with_settings()["settings"], "observedAt": STAMP, "notificationsObservedAt": STAMP}
+        fresh = stamp(RECEIVED - timedelta(seconds=3))
+        for time, values, setting in self.GROUPS:
+            missing = {time: None, **dict.fromkeys(values)}
+            reply = self.with_settings(**{setting: True}, **missing)
+            withdrawn = {**old, **missing}
+            cases = {"updated": (old, {**old, **values, time: fresh}, {**values, time: fresh}),
+                     "updated after being withdrawn": (withdrawn, {**old, **values, time: fresh}, {**values, time: fresh}),
+                     "not updated": (old, old, missing),
+                     "withdrawn before the request": (withdrawn, withdrawn, missing),
+                     "withdrawn during the request": (old, withdrawn, missing)}
+            for name, (before, cached, expected) in cases.items():
+                with self.subTest(name, changed=setting):
+                    record = await self.change_during_update(setting, before, cached, reply)
+                    self.assertEqual(record, {**reply, "settings": {**reply["settings"], **expected}})
+                    self.assertTrue(self.shows_available(setting))
+                    for other in values:
+                        self.assertEqual(self.shows_available(other), expected is not missing)
+
+    async def test_every_order_of_times_for_a_group_of_settings(self) -> None:
+        """Each row gives the group's second before the request, in the cache and in the reply, and which one stands."""
+        rows = ((1, 1, 2, "reply"), (1, 2, 2, "reply"), (1, 3, 2, "cache"), (None, None, 2, "reply"), (None, 1, 2, "reply"), (None, 3, 2, "cache"),
+                (1, 1, 1, "reply"), (2, 1, 2, "reply"), (3, 3, 2, "cache"),
+                (1, 1, None, "reply"), (1, 2, None, "cache"), (2, 1, None, "reply"), (None, 1, None, "cache"), (None, None, None, "reply"), (1, None, None, "reply"),
+                (1, None, 2, "reply"), (1, None, 1, "cache"), (2, None, 1, "cache"))
+        for time, values, setting in self.GROUPS:
+            def group(second: int | None, source: str) -> dict[str, Any]:
+                """Author the settings with this group read at one second, and values that show their source."""
+                own = dict.fromkeys(values) if second is None else {key: value if source == "cache" else
+                                                                    60 if key == "autoLockDelaySeconds" else 2 if key == "volume" else True
+                                                                    for key, value in values.items()}
+                return {**self.with_settings(**{setting: True})["settings"], **own,
+                        time: None if second is None else stamp(RECEIVED - timedelta(seconds=9 - second))}
+            for before, cached, replied, stands in rows:
+                with self.subTest(group=time, before=before, cached=cached, reply=replied):
+                    first, second, answer = group(before, "cache"), group(cached, "cache"), group(replied, "reply")
+                    record = await self.change_during_update(setting, first, second, self.with_settings(**answer))
+                    expected = second if stands == "cache" else answer
+                    self.assertEqual({key: record["settings"][key] for key in (time, *values)}, {key: expected[key] for key in (time, *values)})
+                    self.assertIs(record["settings"][setting], True)
+
+    async def test_command_reply_without_settings_keeps_only_those_that_just_arrived(self) -> None:
+        """A lock or unlock reply may have no settings at all."""
+        settings = self.with_settings()["settings"]
+        reply = {**E30, "state": "locked", "stateObservedAt": stamp(RECEIVED - timedelta(seconds=1))}
+        for before, kept in ((E30, True), ({**E30, "settings": settings}, False)):
+            with self.subTest(kept=kept):
+                self.coordinator.locks["e30"], self.sent = before, []
+                await self.while_waiting(self.act("e30", True, 200, {"lock": reply}),
+                                         lambda: self.coordinator.async_set_lock({**E30, "settings": settings}))
+                self.assertEqual(self.coordinator.locks["e30"], {**reply, **({"settings": settings} if kept else {})})
+
+    async def test_last_event_follows_its_own_time(self) -> None:
+        """An event that arrives during the request stays, and one that the gateway has cleared does not come back."""
+        reply = {**E30, "state": "locked", "stateObservedAt": stamp(RECEIVED - timedelta(seconds=1))}
+        old, new = ({"action": "unlocked", "method": "manual", "userName": None, "receivedAt": stamp(SENT + timedelta(seconds=second))} for second in (1, 2))
+        for name, before, cached, replied, expected in (("newer", old, new, old, new), ("older", old, old, new, new), ("arrived", None, new, None, new),
+                                                        ("cleared", old, old, None, None), ("cleared during the request", old, None, old, None)):
+            with self.subTest(name):
+                record, update, answer = ({**lock, **({"lastEvent": event} if event else {})} for lock, event in ((E30, before), (E30, cached), (reply, replied)))
+                self.coordinator.locks["e30"], self.sent = record, []
+                await self.while_waiting(self.act("e30", True, 200, {"lock": answer}), lambda: self.coordinator.async_set_lock(update))
+                self.assertEqual(self.coordinator.locks["e30"].get("lastEvent"), expected)
 
     async def test_reply_with_the_cached_reading_time(self) -> None:
         """The same reading may arrive twice, but one that the gateway has withdrawn does not come back."""

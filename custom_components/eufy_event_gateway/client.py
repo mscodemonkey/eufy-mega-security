@@ -50,35 +50,50 @@ def lock_setting_is_current(settings: dict[str, Any], setting: str) -> bool:
     return lock_reading_is_current(settings.get(key))
 
 
-def keep_newer_lock_facts(cached: dict[str, Any], reply: dict[str, Any]) -> dict[str, Any]:
+def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply: dict[str, Any]) -> dict[str, Any]:
     """Return a confirmed reply without undoing anything newer that arrived while it was on its way.
 
-    Bolt facts, each group of settings and the last event carry their own time. All
-    of them come from the gateway's clock, so they can be compared with each other.
-    A reply wins a tie, unless the cache already says that this same bolt reading no
-    longer stands: the gateway withdraws a reading without changing its time.
+    ``before`` is the cached record when the request left. Bolt facts, each group of
+    settings and the last event carry their own time. All of them come from the
+    gateway's clock, so they can be compared with each other. The reply wins a tie.
+
+    The gateway withdraws a group of settings by clearing its time, which says nothing
+    about when. A reply without a time therefore gives way only to an update that
+    arrived during the request, and a group that was withdrawn during the request does
+    not come back with the reading that it had before. A withdrawn bolt reading keeps
+    its time but is unavailable.
     """
-    def newer(old: Any, new: Any, *, tie: bool = False) -> bool:
-        """Compare two times, letting the reply win when either is missing or invalid."""
+    def moment(record: Any, key: str) -> datetime | None:
+        """Read one usable time from an optional record."""
         try:
-            old, new = (datetime.fromisoformat(value.replace("Z", "+00:00")) for value in (old, new))
-            return old > new or tie and old == new
-        except (TypeError, ValueError, AttributeError):
-            return False
+            value = datetime.fromisoformat(record[key].replace("Z", "+00:00"))
+            return value if value.tzinfo else None
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
+
+    def cache_is_newer(old: Any, now: Any, new: Any, key: str) -> bool:
+        """Decide between the cache and the reply for facts that share one time."""
+        old, now, new = moment(old, key), moment(now, key), moment(new, key)
+        if now and new:
+            return now > new
+        if now:
+            return old is None or now > old
+        return old is not None and new is not None and new <= old
 
     merged = dict(reply)
-    if newer(cached.get("stateObservedAt"), reply.get("stateObservedAt"), tie=cached.get("available") is not True):
+    now, new = moment(cached, "stateObservedAt"), moment(reply, "stateObservedAt")
+    if now and new and (now > new or now == new and cached.get("available") is not True):
         merged.update({key: cached.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
-    old, new = cached.get("settings"), reply.get("settings")
-    if isinstance(old, dict) and isinstance(new, dict):
-        merged["settings"] = dict(new)
-        for stamp, keys in (("observedAt", ("volume", "autoLock", "autoLockDelaySeconds")),
-                            ("notificationsObservedAt", ("notifications", "lockedNotifications", "unlockedNotifications"))):
-            if newer(old.get(stamp), new.get(stamp)):
-                merged["settings"].update({key: old.get(key) for key in (stamp, *keys)})
-    old, new = cached.get("lastEvent"), reply.get("lastEvent")
-    if isinstance(old, dict) and (not isinstance(new, dict) or newer(old.get("receivedAt"), new.get("receivedAt"))):
-        merged["lastEvent"] = old
+    groups = (("observedAt", "volume", "autoLock", "autoLockDelaySeconds"),
+              ("notificationsObservedAt", "notifications", "lockedNotifications", "unlockedNotifications"))
+    for keys in groups:
+        if cache_is_newer(before.get("settings"), cached.get("settings"), reply.get("settings"), keys[0]):
+            settings = merged.get("settings") or {key: None for group in groups for key in group}
+            merged["settings"] = {**settings, **{key: (cached.get("settings") or {}).get(key) for key in keys}}
+    if cache_is_newer(before.get("lastEvent"), cached.get("lastEvent"), reply.get("lastEvent"), "receivedAt"):
+        merged.pop("lastEvent", None)
+        if cached.get("lastEvent"):
+            merged["lastEvent"] = cached["lastEvent"]
     return merged
 
 

@@ -145,8 +145,9 @@ class EufySmartLock(EufyLockEntity, LockEntity):
             self.async_write_ha_state()
 
     async def _set_locked(self, locked: bool) -> None:
+        before = self.lock_state
         try:
-            state = await self.coordinator.client.set_lock_state(self.serial, locked, self.lock_state.get("model"))
+            state = await self.coordinator.client.set_lock_state(self.serial, locked, before.get("model"))
         except (GatewayClientError, asyncio.CancelledError) as error:
 
             # Unless the gateway says that nothing moved, the bolt may have, also after a cancelled request.
@@ -156,7 +157,7 @@ class EufySmartLock(EufyLockEntity, LockEntity):
             if isinstance(error, asyncio.CancelledError):
                 raise
             raise HomeAssistantError(str(error)) from error
-        self.coordinator.async_set_lock(keep_newer_lock_facts(self.lock_state, state))
+        self.coordinator.async_set_lock(keep_newer_lock_facts(before, self.lock_state, state))
 
 
 class EufyLockBattery(EufyLockEntity, SensorEntity):
@@ -243,6 +244,7 @@ class EufyLockSettingEntity(EufyLockEntity):
 
     async def async_set_setting(self, value: bool | int) -> None:
         """Publish confirmed facts; ambiguous failures and cancellation clear settings alone."""
+        before = self.lock_state
         try:
             state = await self.coordinator.client.set_lock_setting(self.serial, self.setting, value)
         except (GatewayClientError, asyncio.CancelledError) as error:
@@ -256,4 +258,4 @@ class EufyLockSettingEntity(EufyLockEntity):
             if cancelled:
                 raise
             raise HomeAssistantError(str(error)) from error
-        self.coordinator.async_set_lock(keep_newer_lock_facts(self.lock_state, state))
+        self.coordinator.async_set_lock(keep_newer_lock_facts(before, self.lock_state, state))
