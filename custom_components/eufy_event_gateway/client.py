@@ -272,7 +272,10 @@ class GatewayClient:
             payload={"locked": locked}, timeout=110, lock=True,
         )
         received = datetime.now(timezone.utc)
-        state = self._lock_state(payload.get("lock"))
+        try:
+            state = self._lock_state(payload.get("lock"))
+        except GatewayClientError as error:
+            raise GatewayClientError(str(error), code="outcome_unknown") from error
         if state["serial"] != serial or state["model"] != model or state["state"] != expected:
             raise GatewayClientError("Gateway answered for another lock or state", code="outcome_unknown")
         if state["available"] is not True or not lock_reading_is_current(state["stateObservedAt"]):
@@ -312,7 +315,10 @@ class GatewayClient:
             f"/api/locks/{quote(serial, safe='')}/settings", method="POST",
             payload={"setting": setting, "value": value}, timeout=100, lock=True,
         )
-        state = self._lock_state(payload.get("lock"))
+        try:
+            state = self._lock_state(payload.get("lock"))
+        except GatewayClientError as error:
+            raise GatewayClientError(str(error), code="outcome_unknown") from error
         if state["serial"] != serial or state["model"] != "T85F1":
             raise GatewayClientError("Gateway answered for another lock", code="outcome_unknown")
         settings = state.get("settings")
@@ -1182,11 +1188,20 @@ class GatewayClient:
                         if isinstance(error_payload, dict)
                         else None
                     )
+                    code = error_payload.get("code") if isinstance(error_payload, dict) else None
+                    known = ("unavailable", "busy", "rate_limited", "outcome_unknown", "disabled", "refused")
+
+                    # The gateway names every failure of a command that it started. It gives these other answers before it
+                    # contacts the lock, so any unnamed one, such as a proxy's, may follow a command that acted.
+                    if lock and response.status not in (400, 404, 415) and code != "read_only" and code not in known:
+                        code = "outcome_unknown"
+                    code = code if code in known else None
                     if isinstance(detail, str) and detail and len(detail) <= 300:
                         raise GatewayClientError(
-                            f"Gateway returned HTTP {response.status}: {detail}",
-                            status=response.status, code=error_payload.get("code") if error_payload.get("code") in ("unavailable", "busy", "rate_limited", "outcome_unknown", "disabled", "refused") else None
+                            f"Gateway returned HTTP {response.status}: {detail}", status=response.status, code=code
                         )
+                    if lock:
+                        raise GatewayClientError(f"Gateway returned HTTP {response.status}", status=response.status, code=code)
                 self._raise_for_status(response)
                 payload = await response.json()
                 if not isinstance(payload, dict):

@@ -208,6 +208,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaises(RuntimeError) as raised:
                             await (entity.async_lock() if locked else entity.async_unlock())
                         self.assertIsInstance(raised.exception.__cause__, self.error)
+                        self.assertEqual(raised.exception.__cause__.code, "outcome_unknown")
                         self.assertEqual(len(self.sent), 1)
                         self.assertEqual(self.coordinator.locks, {**before, serial: {**before[serial], "state": "unknown", "available": False}})
                         self.assertEqual(entity.shown, [(locked, not locked), (False, False)])
@@ -234,13 +235,45 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_unreadable_setting_reply_clears_only_the_settings(self) -> None:
         """An uncertain setting says nothing about the bolt, so its last reading stays."""
-        self.coordinator.locks["e30"] = {**E30, "settings": {"autoLock": False}}
-        before, self.reply = dict(self.coordinator.locks), (200, self.UNREADABLE["malformed JSON"])
-        entity = self.setting_entity()
-        entity.serial, entity.setting, entity.coordinator, entity.lock_state = "e30", "autoLock", self.coordinator, self.coordinator.locks["e30"]
-        with self.assertRaises(RuntimeError):
-            await entity.async_set_setting(True)
-        self.assertEqual((len(self.sent), self.coordinator.locks), (1, {**before, "e30": E30}))
+        for name, body in self.UNREADABLE.items():
+            with self.subTest(name):
+                await self.setting_fails_as_unknown("autoLock", True, (200, body))
+
+    # Failures that name no known category, as a proxy in front of the gateway would send.
+    UNNAMED = {
+        "gateway timeout page": (504, b"<html>timeout</html>"),
+        "bad gateway without a body": (502, b""),
+        "server error without a code": (500, {"error": "synthetic reason"}),
+        "unknown code": (409, {"error": "synthetic reason", "code": "unexpected"}),
+        "conflict without details": (409, {}),
+        "request timeout": (408, b""),
+    }
+
+    async def test_unnamed_failure_after_a_command_is_an_unknown_outcome(self) -> None:
+        """The gateway may have passed the command on before something else failed."""
+        before = dict(self.coordinator.locks)
+        for name, reply in self.UNNAMED.items():
+            for serial in ("e30", "classic"):
+                for locked in (True, False):
+                    with self.subTest(name, serial=serial, locked=locked):
+                        self.coordinator.locks, self.sent = dict(before), []
+                        with self.assertRaises(RuntimeError) as raised:
+                            await self.act(serial, locked, *reply)
+                        self.assertEqual((raised.exception.__cause__.code, raised.exception.__cause__.status, len(self.sent)), ("outcome_unknown", reply[0], 1))
+                        self.assertEqual(self.coordinator.locks, {**before, serial: {**before[serial], "state": "unknown", "available": False}})
+            self.coordinator.locks = dict(before)
+            with self.subTest(name, setting="autoLock"):
+                await self.setting_fails_as_unknown("autoLock", True, reply)
+
+    async def test_requests_turned_away_before_the_lock_keep_no_unknown_code(self) -> None:
+        """The gateway sends these before it contacts the lock."""
+        for status, body in ((400, {"error": "synthetic"}), (404, {"error": "Lock not found"}), (415, {"error": "synthetic"}),
+                             (409, {"error": "synthetic", "code": "read_only"})):
+            for command in (self.coordinator.client.set_lock_state("e30", True, "T85F1"), self.coordinator.client.set_lock_setting("e30", "autoLock", True)):
+                self.reply = (status, body)
+                with self.subTest(status=status), self.assertRaises(self.error) as raised:
+                    await command
+                self.assertEqual((raised.exception.code, raised.exception.status), (None, status))
 
     async def test_wrong_model_serial_or_state_fails_without_updating_another_lock(self) -> None:
         """A valid reply about something else is no answer to this command."""
@@ -394,21 +427,21 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                     "unlockedNotifications": True, "observedAt": observed, "notificationsObservedAt": observed}
         return {**E30, "stateObservedAt": observed, "settings": {**settings, **changes}}
 
-    async def change_setting(self, setting: str, value: bool | int, lock: dict[str, Any]) -> None:
-        """Change one E30 setting through its entity and give it the chosen HTTP 200 reply."""
+    async def change_setting(self, setting: str, value: bool | int, reply: dict[str, Any] | tuple[int, Any]) -> None:
+        """Change one E30 setting through its entity and give it a lock with HTTP 200, or a chosen status and body."""
         FrozenClock.current = SENT
-        self.sent, self.reply = [], (200, {"lock": lock})
+        self.sent, self.reply = [], reply if isinstance(reply, tuple) else (200, {"lock": reply})
         entity = self.setting_entity()
         entity.serial, entity.setting, entity.coordinator, entity.lock_state = "e30", setting, self.coordinator, self.coordinator.locks["e30"]
         await entity.async_set_setting(value)
 
-    async def setting_fails_as_unknown(self, setting: str, value: bool | int, lock: dict[str, Any]) -> None:
+    async def setting_fails_as_unknown(self, setting: str, value: bool | int, reply: dict[str, Any] | tuple[int, Any]) -> None:
         """Check that one unconfirmed change clears only the requested lock's settings."""
         for serial, original in (("e30", E30), ("other", OTHER)):
             self.coordinator.locks[serial] = {**original, "settings": {"autoLock": False, "volume": 3}}
         before = dict(self.coordinator.locks)
         with self.assertRaises(RuntimeError) as raised:
-            await self.change_setting(setting, value, lock)
+            await self.change_setting(setting, value, reply)
         self.assertIsInstance(raised.exception.__cause__, self.error)
         self.assertEqual(raised.exception.__cause__.code, "outcome_unknown")
         self.assertEqual(self.sent, [("POST", "http://synthetic/api/locks/e30/settings", {"setting": setting, "value": value})])
