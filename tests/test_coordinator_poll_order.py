@@ -55,14 +55,26 @@ _CLIENT = _load("client.py", {"lock_reading_is_current", "lock_setting_is_curren
                               "keep_newer_lock_facts", "doubt_lock_facts", "settle_lock_facts", "keep_latest_lock_facts",
                               "latest_lock_facts", "lock_time_is_impossible",
                               "GatewayClientError"}, {"Any": Any, "datetime": datetime, "timezone": timezone})
-_LOCK = _load("lock.py", {"EufyLockEntity", "EufySmartLock", "EufyLockSettingEntity"}, {
+_LOCK = _load("lock.py", {"EufyLockEntity", "EufySmartLock", "EufyLockSettingEntity", "EufyLockKeypadLockout"}, {
     **_CLIENT, "asyncio": asyncio, "CoordinatorEntity": _CoordinatorEntity, "LockEntity": type("LockEntity", (), {
         "_attr_is_locking": None, "_attr_is_unlocking": None}), "EufyGatewayCoordinator": object,
+    "SensorEntity": type("SensorEntity", (), {}), "SensorDeviceClass": SimpleNamespace(TIMESTAMP="timestamp"), "datetime": datetime,
     "EntityCategory": SimpleNamespace(CONFIG="config"), "HomeAssistantError": RuntimeError})
 _NAMESPACE = {"asyncio": asyncio, "Any": Any, "GatewayClientError": RuntimeError,
               "UpdateFailed": RuntimeError, **{name: _CLIENT[name] for name in (
                   "keep_newer_lock_facts", "doubt_lock_facts", "settle_lock_facts", "keep_latest_lock_facts", "latest_lock_facts")}}
 exec(compile(ast.fix_missing_locations(_METHODS), str(_SOURCE), "exec"), _NAMESPACE)
+
+
+def _project_lock() -> Any:
+    """Load the client's own check of one lock record."""
+    tree = ast.parse((_SOURCE.parent / "client.py").read_text())
+    client = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GatewayClient")
+    node = next(node for node in client.body if isinstance(node, ast.FunctionDef) and node.name == "_lock_state")
+    node.decorator_list = []
+    namespace = {"Any": Any, "datetime": datetime, "GatewayClientError": _CLIENT["GatewayClientError"]}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), "client.py", "exec"), namespace)
+    return namespace["_lock_state"]
 
 
 class PollOrderTests(unittest.IsolatedAsyncioTestCase):
@@ -206,6 +218,35 @@ class LockPollOrderTests(unittest.IsolatedAsyncioTestCase):
         owner.async_set_updated_data(result)
         self.assertEqual(result["locks"]["sibling"]["name"], "Recovered")
         return result["locks"]
+
+    async def test_keypad_lockout_during_a_poll_is_not_lost(self) -> None:
+        """A C33 lockout has its own time and changes neither the reading nor the last event, so the newer time stays."""
+        base = {"serial": "door", "name": "Door", "model": "T85L0", "state": "locked", "available": True, "batteryPercent": 70, "readOnly": True,
+                "observationSource": "device_query", "stateObservedAt": self.BEFORE,
+                "lastEvent": {"action": "locked", "method": "keypad", "userName": None, "receivedAt": self.BEFORE}}
+        old, event, newer = self.BEFORE, self.POLLED, self.REPLIED
+        for cached in (None, old):
+            for polled, wanted in ((None, event), (old, event), (event, event), (newer, newer)):
+                for single in (True, False):
+                    with self.subTest(cached=cached, polled=polled, single=single):
+                        owner, gate, entered, sibling = self.lock_fixture({**base, "keypadLockoutAt": cached}, [
+                            {**base, "stateObservedAt": self.POLLED, "keypadLockoutAt": polled}], None)
+                        sensor = _LOCK["EufyLockKeypadLockout"](owner, "door")
+
+                        async def lockout() -> None:
+                            """Deliver the lockout while the poll is open."""
+                            record = {**base, "keypadLockoutAt": event}
+                            _NAMESPACE["_apply_event"](owner, {"lock": record} if single else {"locks": [record, {**sibling, "name": "Recovered"}]})
+                            self.assertEqual(sensor.native_value, datetime.fromisoformat(event))
+
+                        locks = await self.poll_around(owner, gate, entered, lockout)
+                        self.assertEqual(sensor.native_value, datetime.fromisoformat(wanted))
+                        self.assertEqual(locks["door"], {**base, "stateObservedAt": self.POLLED, "keypadLockoutAt": wanted})
+
+                        # A later poll with a genuinely newer lockout replaces it.
+                        owner.client.locks = lambda: asyncio.sleep(0, [{**base, "keypadLockoutAt": self.LATER}, sibling])
+                        owner.async_set_updated_data(await _NAMESPACE["_async_update_data"](owner))
+                        self.assertEqual(sensor.native_value, datetime.fromisoformat(self.LATER))
 
     async def test_poll_decides_presence_and_control_after_a_command(self) -> None:
         """A successful command is no proof that the lock is still listed or controllable."""

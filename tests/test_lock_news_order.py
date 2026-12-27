@@ -18,8 +18,11 @@ entities through many seeded sequences and check the rules after every step:
 6. Entities show exactly the readings from the last six minutes, as the gateway had them
    at that time. A reading with a wrong or unreadable time is never shown, and does not
    delay the good ones after it.
+7. The last event and the last keypad lockout have their own times. An update during a
+   poll never loses to an older one, or to none at all, in that poll.
 
-Two locks take part, an E30 and a standalone one. Time is simulated, and the gateway's
+Three locks take part: an E30, a C33 and one of the standalone models, so that every model
+that the client accepts has its turn. All records pass the client's own checks first. Time is simulated, and the gateway's
 clock may be slightly ahead, an hour off or unreadable.
 """
 from __future__ import annotations
@@ -28,6 +31,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from functools import partial
 import random
+import re
 from typing import Any
 import unittest
 
@@ -37,6 +41,9 @@ GROUPS = shipped._CLIENT["LOCK_SETTING_GROUPS"]
 FACTS = ("stateObservedAt", *GROUPS)
 NAMES = {"stateObservedAt": ("state", "batteryPercent"), **GROUPS}
 READ = shipped._CLIENT["lock_fact_time"]
+STANDALONE = ("T8520", "T8520J11", "T8520S", "T8502", "T8506")
+EVENTS = {"T85F1": ("lastEvent",), "T85L0": ("lastEvent", "keypadLockoutAt"), **dict.fromkeys(STANDALONE, ())}
+PROJECT = shipped._project_lock()
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 FAR = 360
 
@@ -78,17 +85,28 @@ def current(record: dict[str, Any] | None) -> dict[str, datetime | None]:
     return {fact: moment if moment and 0 <= age(moment) <= FAR else None for fact, moment in readings(record).items()}
 
 
+def happened(record: dict[str, Any] | None, key: str) -> datetime | None:
+    """Give the time of the last event or keypad lockout in a record."""
+    return READ((record or {}).get("lastEvent"), "receivedAt") if key == "lastEvent" else READ(record or {}, key)
+
+
 class Lock:
     """Hold one lock as the gateway has it, and what the rules expect Home Assistant to show."""
 
-    def __init__(self, world: World, serial: str, facts: tuple[str, ...]) -> None:
+    def __init__(self, world: World, serial: str, model: str) -> None:
         """Start with a lock that has been read once."""
-        self.world, self.serial, self.facts, self.present, self.names = world, serial, facts, True, 0
-        self.gateway: dict[str, Any] = {"serial": serial, "name": "Name 0", "model": "T85F1" if len(facts) > 1 else "T8520", "controlSupported": True}
+        facts = FACTS if model == "T85F1" else FACTS[:1]
+        self.world, self.serial, self.facts, self.present, self.names, self.events = world, serial, facts, True, 0, EVENTS[model]
+        self.controllable = model not in ("T85L0", "T8506")
+        self.gateway: dict[str, Any] = {"serial": serial, "name": "Name 0", "model": model}
+        if model != "T85L0":
+            self.gateway["controlSupported"] = True  # Also for a C220, where the client has to ignore it.
         if len(facts) > 1:
             self.gateway["settings"] = dict.fromkeys(key for group in GROUPS.items() for key in (group[0], *group[1]))
         else:
-            self.gateway.update(readOnly=True, observationSource="cloud_inventory")
+            self.gateway.update(readOnly=True, observationSource="device_query" if model == "T85L0" else "cloud_inventory")
+        if "keypadLockoutAt" in self.events:
+            self.gateway["keypadLockoutAt"] = None
         self.truth: dict[Any, Any] = {}
         for fact in facts:
             self.read(fact)
@@ -109,7 +127,8 @@ class Lock:
         if world.random.random() < world.broken:
             moment = world.random.choice((None, "", "soon", moment[:19]))
         value = world.random.randrange(100)
-        facts = {"state": world.random.choice(("locked", "unlocked")), "batteryPercent": value} if fact == "stateObservedAt" else {key: value for key in GROUPS[fact]}
+        facts = {"state": world.random.choice(("locked", "unlocked")), "batteryPercent": value} if fact == "stateObservedAt" else {
+            key: value % 4 if key == "volume" else value + 1 if key == "autoLockDelaySeconds" else world.random.random() < 0.5 for key in GROUPS[fact]}
 
         # A clock that was set back can give two readings the same time.
         self.truth.setdefault((fact, moment), []).append(facts)
@@ -117,6 +136,16 @@ class Lock:
             self.gateway.update(facts, available=True, stateObservedAt=moment)
         else:
             self.gateway["settings"] = {**self.gateway["settings"], **facts, fact: moment}
+
+    def happen(self) -> None:
+        """Let the gateway report the lock being used, or its keypad being locked out."""
+        world = self.world
+        world.wait(1)
+        moment = (Clock.current + timedelta(seconds=world.skew)).isoformat()
+        if world.random.choice(self.events) == "lastEvent":
+            self.gateway["lastEvent"] = {"action": "locked", "method": "keypad", "userName": None, "receivedAt": moment}
+        else:
+            self.gateway["keypadLockoutAt"] = moment
 
     def withdraw(self, fact: str) -> None:
         """Let the gateway take back one group of facts."""
@@ -132,7 +161,7 @@ class Lock:
         record = dict(self.gateway)
         if "settings" in record and all(value is None for value in record["settings"].values()):
             del record["settings"]
-        return record
+        return PROJECT(record)
 
     @property
     def cached(self) -> dict[str, Any] | None:
@@ -141,7 +170,7 @@ class Lock:
 
 
 class World:
-    """Hold one coordinator, both locks and the news still to deliver."""
+    """Hold one coordinator, all locks and the news still to deliver."""
 
     def __init__(self, seed: int) -> None:
         """Start with an empty Home Assistant."""
@@ -156,7 +185,7 @@ class World:
         self.owner.client.set_lock_setting = lambda serial, *_args: self.answer(serial, *GROUPS)
         for family in ("cameras", "stations", "sensors"):
             setattr(self.owner.client, family, self.nothing)
-        self.locks = {"door": Lock(self, "door", FACTS), "other": Lock(self, "other", FACTS[:1])}
+        self.locks = {serial: Lock(self, serial, model) for serial, model in (("door", "T85F1"), ("other", STANDALONE[seed % len(STANDALONE)]), ("lever", "T85L0"))}
         self.history = [self.snapshot()]
         self.poll: asyncio.Task[Any] | None = None
 
@@ -213,6 +242,12 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         for seed in range(self.SEQUENCES):
             await self.run_seed(seed)
 
+    def test_every_accepted_model_takes_part(self) -> None:
+        """A model that is added to the client has to be added here as well."""
+        source = (shipped._SOURCE.parent / "client.py").read_text()
+        accepted = re.search(r'value\.get\("model"\) not in \(([^)]*)\)', source)
+        self.assertEqual(set(re.findall(r'"(\w+)"', accepted[1])), set(EVENTS))
+
     async def run_seed(self, seed: int) -> None:
         """Run one sequence and clean up after it."""
         world = World(seed)
@@ -239,15 +274,17 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         world.skew, world.broken = 0, 0.0
         world.wait(60)
         for lock in world.locks.values():
-            lock.present = lock.gateway["controlSupported"] = True
+            lock.present = True
+            if lock.controllable:
+                lock.gateway["controlSupported"] = True
             for fact in lock.facts:
                 lock.read(fact)
         world.history.append(world.snapshot())
         await self.start_poll(world)
         await self.end_poll(world, newest=True)
         for lock in world.locks.values():
-            self.assertEqual(lock.cached, lock.gateway, "the last poll restores everything")
-            self.assertTrue(all(entity.available for entity in (lock.bolt, *lock.settings.values())), "and shows it")
+            self.assertEqual(lock.cached, lock.snapshot(), "the last poll restores everything")
+            self.assertEqual({entity.available for entity in (lock.bolt, *lock.settings.values())}, {lock.controllable}, "and shows it")
 
     async def time(self, world: World) -> None:
         """Let time pass, or change the gateway's clock."""
@@ -264,7 +301,8 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         """Change the gateway's own record, which becomes news for later."""
         lock = world.random.choice(list(world.locks.values()))
         fact = world.random.choice(lock.facts)
-        action = world.random.choice(("read", "read", "read", "read", "withdraw", "rename", "control", "remove"))
+        action = world.random.choice(("read", "read", "read", "read", "withdraw", "rename", "remove",
+                                     *(("control",) if lock.controllable else ()), *(("happen", "happen") if lock.events else ())))
         if action == "read":
             lock.read(fact)
         elif action == "withdraw":
@@ -272,6 +310,8 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         elif action == "rename":
             lock.names += 1
             lock.gateway["name"] = f"Name {lock.names}"
+        elif action == "happen":
+            lock.happen()
         elif action == "control" and "controlSupported" in lock.gateway:
             del lock.gateway["controlSupported"]
         elif action == "control":
@@ -304,7 +344,7 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         if world.poll:
             return
         world.poll, world.during, world.poll_since = asyncio.create_task(shipped._NAMESPACE["_async_update_data"](world.owner)), {}, set()
-        world.opened = len(world.history) - 1
+        world.opened, world.before = len(world.history) - 1, dict(world.owner.locks)
         world.log.append("poll starts")
         await settle()
 
@@ -329,6 +369,7 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         # An update during the poll decides presence and description. Its readings are judged by time like any others.
         described = {serial: world.during.get(serial, record) for serial, record in news.items()}
         expected = {serial: self.expect(world.locks[serial], record if described[serial] else None) for serial, record in news.items()}
+        events = [(lock, key, self.newest(world, lock, key, news[serial])) for serial, lock in world.locks.items() if described[serial] for key in lock.events]
         world.gate.set_result(news)
         world.owner.async_set_updated_data(await world.poll)
         world.poll = None
@@ -336,10 +377,22 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         for serial, record in described.items():
             world.locks[serial].described = record
         self.check(world, expected, news)
+        for lock, key, allowed in events:
+            self.assertIn(happened(lock.cached, key), allowed, f"rule 7: {lock.serial} {key}")
+
+    @staticmethod
+    def newest(world: World, lock: Lock, key: str, polled: dict[str, Any] | None) -> tuple[datetime | None, ...]:
+        """Find the times of an event that rule 7 allows after a poll."""
+        before, cached, answer = (happened(record, key) for record in (world.before.get(lock.serial), lock.cached, polled))
+        if cached and lock.serial in world.during and (before is None or cached > before):
+            return (latest(cached, answer),)
+        return cached, answer
 
     async def request(self, world: World) -> None:
         """Send one lock command or settings change, one of each kind at a time."""
         lock = world.random.choice(list(world.locks.values()))
+        if not lock.controllable:
+            return
         kind = world.random.choice(("bolt", *(("autoLock", "volume") if lock.settings else ())))
         if not lock.cached or any(request["lock"] is lock and request["kind"] == kind for request in world.requests):
             return
@@ -425,18 +478,19 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         return result
 
     def check(self, world: World, expected: dict[str, Any], records: dict[str, Any]) -> None:
-        """Compare what Home Assistant now has with every rule, for both locks."""
+        """Compare what Home Assistant now has with every rule, for every lock."""
         for serial, lock in world.locks.items():
             self.check_lock(world, lock, expected.get(serial, {}), records.get(serial))
 
     def check_lock(self, world: World, lock: Lock, expected: dict[str, datetime | None], arrived: dict[str, Any] | None) -> None:
-        """Check one lock after any step, also one that was about the other lock."""
+        """Check one lock after any step, also one that was about another lock."""
         cached = lock.cached
         world.log.append(f"    {Clock.current:%H:%M:%S} {lock.serial}: {self.brief(lock, arrived) if arrived else '-'} shows {self.brief(lock, cached)}")
         described = ("name", "controlSupported")
         self.assertEqual({key: cached[key] for key in described if key in cached} if cached else None,
                          {key: lock.described[key] for key in described if key in lock.described} if lock.described else None, "rule 4")
         entities = {"stateObservedAt": lock.bolt, **({"observedAt": lock.settings["autoLock"], "notificationsObservedAt": lock.settings["notifications"]} if lock.settings else {})}
+        self.assertFalse(cached and "controlSupported" in cached and not lock.controllable, "rule 4: this model has no control")
         if not cached:
             self.assertFalse(any(entity.available for entity in entities.values()), "rule 6: a removed lock shows nothing")
             return

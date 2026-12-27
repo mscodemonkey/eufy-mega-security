@@ -77,7 +77,7 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     """Return a confirmed reply without undoing anything newer that arrived while it was on its way.
 
     ``before`` is the cached record when the request left. Bolt facts, each group of
-    settings and the last event carry their own time. All of them come from the
+    settings, the last event and the last keypad lockout carry their own time. All of them come from the
     gateway's clock, so they can be compared with each other. The reply wins a tie.
 
     The gateway withdraws a group of settings by clearing its time, which says nothing
@@ -95,9 +95,10 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     def cache_is_newer(old: Any, now: Any, new: Any, key: str) -> bool:
         """Decide between the cache and the reply for facts that share one time."""
         old, now, new = lock_fact_time(old, key), lock_fact_time(now, key), lock_fact_time(new, key)
-        if lock_time_is_impossible(now):
-            return False
-        old = None if lock_time_is_impossible(old) else old
+        if key in LOCK_SETTING_GROUPS:
+            if lock_time_is_impossible(now):
+                return False
+            old = None if lock_time_is_impossible(old) else old
         if now and new:
             return now > new
         if now:
@@ -119,6 +120,8 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
         merged.pop("lastEvent", None)
         if cached.get("lastEvent"):
             merged["lastEvent"] = cached["lastEvent"]
+    if cache_is_newer(before, cached, reply, "keypadLockoutAt"):
+        merged["keypadLockoutAt"] = cached.get("keypadLockoutAt")
     return merged
 
 
