@@ -249,16 +249,16 @@ class GatewayClient:
         expected = "locked" if locked else "unlocked"
         payload = await self._json(
             f"/api/locks/{quote(serial, safe='')}/state", method="POST",
-            payload={"locked": locked}, timeout=110,
+            payload={"locked": locked}, timeout=110, lock=True,
         )
         state = self._lock_state(payload.get("lock"))
         if state["serial"] != serial or state["model"] != model or state["state"] != expected:
-            raise GatewayClientError("Gateway answered for another lock or state")
+            raise GatewayClientError("Gateway answered for another lock or state", code="outcome_unknown")
         if model != "T85F1":
             if state.get("controlSupported") is not True:
-                raise GatewayClientError("Read-only lock observations cannot confirm a motor command")
+                raise GatewayClientError("Read-only lock observations cannot confirm a motor command", code="outcome_unknown")
             if not self._lock_confirmed(payload["lock"], serial, expected):
-                raise GatewayClientError("Gateway did not prove that the lock reached the requested state")
+                raise GatewayClientError("Gateway did not prove that the lock reached the requested state", code="outcome_unknown")
         return state
 
     @staticmethod
@@ -279,7 +279,7 @@ class GatewayClient:
         """Wait for the gateway's independent setting readback, without optimistic state."""
         payload = await self._json(
             f"/api/locks/{quote(serial, safe='')}/settings", method="POST",
-            payload={"setting": setting, "value": value}, timeout=100,
+            payload={"setting": setting, "value": value}, timeout=100, lock=True,
         )
         state = self._lock_state(payload.get("lock"))
         raw = payload.get("lock")
@@ -1116,9 +1116,14 @@ class GatewayClient:
 
     async def _json(
         self, path: str, method: str = "GET", payload: dict[str, Any] | None = None,
-        *, timeout: int = 60, nvr: bool = False,
+        *, timeout: int = 60, nvr: bool = False, lock: bool = False,
     ) -> dict[str, Any]:
-        """Send a JSON request and require an object-shaped response body."""
+        """Send a JSON request and require an object-shaped response body.
+
+        An NVR or lock command may already have acted when its reply is lost or
+        unreadable, so those failures carry the unknown-outcome code.
+        """
+        uncertain = nvr or lock
         try:
             request_kwargs: dict[str, Any] = {"headers": self._headers, "timeout": ClientTimeout(total=timeout)}
             if payload is not None:
@@ -1148,17 +1153,17 @@ class GatewayClient:
                 self._raise_for_status(response)
                 payload = await response.json()
                 if not isinstance(payload, dict):
-                    raise GatewayClientError("Request outcome is unknown. Check Eufy before trying again." if nvr else "Gateway returned an invalid response", code="outcome_unknown" if nvr else None)
+                    raise GatewayClientError("Request outcome is unknown. Check Eufy before trying again." if uncertain else "Gateway returned an invalid response", code="outcome_unknown" if uncertain else None)
                 return payload
         except (ClientError, TimeoutError) as error:
             if isinstance(error, GatewayClientError):
                 raise
-            if nvr:
+            if uncertain:
                 raise GatewayClientError("Request outcome is unknown. Check Eufy before trying again.", code="outcome_unknown") from None
             raise GatewayClientError(str(error)) from error
 
         except ValueError:
-            if nvr:
+            if uncertain:
                 raise GatewayClientError("Request outcome is unknown. Check Eufy before trying again.", code="outcome_unknown") from None
             raise
 

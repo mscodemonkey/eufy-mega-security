@@ -58,15 +58,17 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         """Connect the shipped client, coordinator update and entity around one synthetic reply."""
         self.reply: tuple[int, Any] = (200, {})
         self.sent: list[tuple[str, str, Any]] = []
+        self.failure: Exception | None = None
         self.answered = asyncio.Event()
         self.answered.set()
         owner = self
 
         class Response:
-            """Return the test's status and body as an HTTP response would."""
+            """Return the test's status and body as an HTTP response would. Bytes are sent as they are."""
 
             def __init__(self) -> None:
-                self.status, self.text = owner.reply[0], json.dumps(owner.reply[1])
+                self.status, body = owner.reply
+                self.body = body if isinstance(body, (bytes, Exception)) else json.dumps(body).encode()
 
             async def __aenter__(self) -> Response:
                 await owner.answered.wait()
@@ -76,8 +78,10 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                 return False
 
             async def json(self) -> Any:
-                """Decode the body as sent."""
-                return json.loads(self.text)
+                """Read and decode the raw body. The HTTP library returns None for an empty one."""
+                if isinstance(self.body, Exception):
+                    raise self.body
+                return json.loads(self.body.decode("utf-8")) if self.body.strip() else None
 
             def raise_for_status(self) -> None:
                 """Raise for an error status, as the HTTP library does."""
@@ -86,10 +90,13 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
 
         def request(verb: str, url: str, **kwargs: Any) -> Response:
             self.sent.append((verb, url, kwargs.get("json")))
+            if isinstance(owner.failure, Exception):
+                raise owner.failure
             return Response()
 
         client = load("client.py", {"GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
-            "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "set_lock_state"}},
+            "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "set_lock_state",
+            "set_lock_setting"}},
             {"ClientError": TransportError, "ClientResponseError": TransportError, "ClientTimeout": lambda total: total,
              "quote": quote, "datetime": datetime})
         coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock"}}, {})["EufyGatewayCoordinator"]()
@@ -99,8 +106,11 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         coordinator._sync_device_names = lambda _data: None
         coordinator.async_set_updated_data = lambda data: setattr(coordinator, "locks", data["locks"])
         self.coordinator = coordinator
-        self.entity = load("lock.py", {"EufySmartLock": {"async_lock", "async_unlock", "_operate", "_set_locked"}},
-                           {"GatewayClientError": client["GatewayClientError"], "HomeAssistantError": RuntimeError})["EufySmartLock"]
+        self.error = client["GatewayClientError"]
+        entities = load("lock.py", {"EufySmartLock": {"async_lock", "async_unlock", "_operate", "_set_locked"},
+                                    "EufyLockSettingEntity": {"async_set_setting"}},
+                        {"asyncio": asyncio, "GatewayClientError": self.error, "HomeAssistantError": RuntimeError})
+        self.entity, self.setting_entity = entities["EufySmartLock"], entities["EufyLockSettingEntity"]
 
     async def act(self, serial: str, locked: bool, status: int, body: Any) -> None:
         """Send one command through the entity and give it the chosen reply."""
@@ -141,6 +151,66 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(serial=serial, body=body), self.assertRaises(RuntimeError):
                     await self.act(serial, True, 409, body)
                 self.assertEqual(self.coordinator.locks, {**before, serial: {**before[serial], "state": "unknown", "available": False}})
+
+    # Every reply that can be lost or unreadable after the gateway received the command.
+    UNREADABLE = {
+        "malformed JSON": b'{"lock": {"serial": ',
+        "text that is not JSON": b"<html>proxy</html>",
+        "bytes that are not text": b"\xff\xfe\x00{",
+        "empty body": b"",
+        "wrong JSON shape": b'["locked"]',
+        "JSON null": b"null",
+        "no lock": b"{}",
+        "lock of the wrong shape": b'{"lock": "locked"}',
+        "timeout while reading": TimeoutError(),
+        "connection dropped while reading": TransportError(200),
+    }
+
+    async def test_unreadable_reply_after_a_command_is_an_unknown_outcome(self) -> None:
+        """An HTTP 200 without a usable body may follow a moved bolt, so the old state must go."""
+        before = dict(self.coordinator.locks)
+        for serial in ("e30", "classic"):
+            for locked in (True, False):
+                for name, body in self.UNREADABLE.items():
+                    with self.subTest(name, serial=serial, locked=locked):
+                        self.coordinator.locks, self.sent, self.reply = dict(before), [], (200, body)
+                        entity = self.make_entity(serial)
+                        with self.assertRaises(RuntimeError) as raised:
+                            await (entity.async_lock() if locked else entity.async_unlock())
+                        self.assertIsInstance(raised.exception.__cause__, self.error)
+                        self.assertEqual(len(self.sent), 1)
+                        self.assertEqual(self.coordinator.locks, {**before, serial: {**before[serial], "state": "unknown", "available": False}})
+                        self.assertEqual(entity.shown, [(locked, not locked), (False, False)])
+
+    async def test_lost_or_undecodable_replies_carry_the_unknown_outcome_code(self) -> None:
+        """Callers can tell an uncertain command from a refused one without reading the message."""
+        client = self.coordinator.client
+        for name in ("malformed JSON", "bytes that are not text", "empty body", "wrong JSON shape", "timeout while reading", "connection dropped while reading"):
+            self.reply = (200, self.UNREADABLE[name])
+            for command in (client.set_lock_state("e30", True, "T85F1"), client.set_lock_state("classic", True, "T8520"),
+                            client.set_lock_setting("e30", "autoLock", True)):
+                with self.subTest(name), self.assertRaises(self.error) as raised:
+                    await command
+                self.assertEqual(raised.exception.code, "outcome_unknown")
+
+    async def test_connection_that_fails_before_a_reply_is_an_unknown_outcome(self) -> None:
+        """The request may have arrived even when no response starts."""
+        before = dict(self.coordinator.locks)
+        for failure in (TimeoutError(), TransportError(0)):
+            self.failure, self.coordinator.locks = failure, dict(before)
+            with self.subTest(failure=failure), self.assertRaises(RuntimeError):
+                await self.make_entity("e30").async_lock()
+            self.assertEqual(self.coordinator.locks, {**before, "e30": {**E30, "state": "unknown", "available": False}})
+
+    async def test_unreadable_setting_reply_clears_only_the_settings(self) -> None:
+        """An uncertain setting says nothing about the bolt, so its last reading stays."""
+        self.coordinator.locks["e30"] = {**E30, "settings": {"autoLock": False}}
+        before, self.reply = dict(self.coordinator.locks), (200, self.UNREADABLE["malformed JSON"])
+        entity = self.setting_entity()
+        entity.serial, entity.setting, entity.coordinator, entity.lock_state = "e30", "autoLock", self.coordinator, self.coordinator.locks["e30"]
+        with self.assertRaises(RuntimeError):
+            await entity.async_set_setting(True)
+        self.assertEqual((len(self.sent), self.coordinator.locks), (1, {**before, "e30": E30}))
 
     async def test_wrong_model_serial_or_state_fails_without_updating_another_lock(self) -> None:
         """A valid reply about something else is no answer to this command."""
@@ -233,8 +303,9 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                         await entity.async_lock()
                         self.assertEqual((len(self.sent), entity.shown[-1]), (2, (False, False)))
 
-    async def test_a_cancelled_command_clears_its_indicator(self) -> None:
-        """Stopping an automation must not leave the entity refusing every later command."""
+    async def test_a_cancelled_command_clears_its_indicator_and_state(self) -> None:
+        """The bolt may still move, and the entity must accept a later command."""
+        before = dict(self.coordinator.locks)
         self.answered.clear()
         entity = self.make_entity("e30")
         running = asyncio.create_task(entity.async_lock())
@@ -243,6 +314,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await running
         self.assertEqual(entity.shown, [(True, False), (False, False)])
+        self.assertEqual(self.coordinator.locks, {**before, "e30": {**E30, "state": "unknown", "available": False}})
 
     async def test_two_locks_can_be_asked_at_the_same_time(self) -> None:
         """Each entity guards only its own lock. The gateway decides how to order them."""

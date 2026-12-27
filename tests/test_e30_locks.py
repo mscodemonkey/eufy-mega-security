@@ -6,6 +6,7 @@ synthetic dictionaries and mocked gateway responses, never account sessions.
 from __future__ import annotations
 
 import ast
+import asyncio
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -188,7 +189,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         class ClientError(Exception):
             """Stand in for the production client exception."""
 
-        command = method("lock.py", "EufySmartLock", "_set_locked", {"GatewayClientError": ClientError, "HomeAssistantError": RuntimeError})
+        command = method("lock.py", "EufySmartLock", "_set_locked", {"asyncio": asyncio, "GatewayClientError": ClientError, "HomeAssistantError": RuntimeError})
         confirmed = {"serial": "synthetic", "state": "unlocked", "available": True}
         published = []
         client = SimpleNamespace(set_lock_state=AsyncMock(return_value=confirmed))
@@ -470,7 +471,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
                 super().__init__("synthetic")
                 self.code = code
 
-        callback = method("lock.py", "EufySmartLock", "_set_locked", {"GatewayClientError": ClientError, "HomeAssistantError": RuntimeError})
+        callback = method("lock.py", "EufySmartLock", "_set_locked", {"asyncio": asyncio, "GatewayClientError": ClientError, "HomeAssistantError": RuntimeError})
         original = {"serial": "synthetic", "state": "locked", "available": True,
                     "stateObservedAt": "2026-10-14T00:00:00Z", "settings": {"autoLock": False}}
         published = []

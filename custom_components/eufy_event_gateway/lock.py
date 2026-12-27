@@ -7,6 +7,7 @@ publish command results only after the gateway's independent device readback.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
@@ -151,10 +152,14 @@ class EufySmartLock(EufyLockEntity, LockEntity):
     async def _set_locked(self, locked: bool) -> None:
         try:
             state = await self.coordinator.client.set_lock_state(self.serial, locked, self.lock_state.get("model"))
-        except GatewayClientError as error:
+        except (GatewayClientError, asyncio.CancelledError) as error:
+
+            # Unless the gateway says that nothing moved, the bolt may have, also after a cancelled request.
             if getattr(error, "code", None) not in ("busy", "rate_limited", "unavailable", "disabled", "refused"):
                 self.coordinator.async_set_lock({**self.lock_state, "serial": self.serial,
                                                  "state": "unknown", "available": False})
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise HomeAssistantError(str(error)) from error
         self.coordinator.async_set_lock(state)
 
