@@ -1591,6 +1591,34 @@ test("a partial standalone T8224 row refreshes the published battery without cha
   } finally { await f.provider.close(); f.state.close(); }
 });
 
+test("matching partial standalone T8224 guest rows retain previously reported battery fields", async context => {
+  const f = discoveryFixture(context);
+  const member = { admin_user_id: "fixture-owner", member_user_id: "fixture-guest", member_type: 2 };
+  const full = { device_sn: "bell", device_model: "T8224", device_type: 96, category: "eufy_security",
+    parent_sn: "bell", device_channel: 0, member,
+    params: [{ param_type: 1101, param_value: 55 }, { param_type: 1198, param_value: 99 }] };
+  const matching = { device_sn: "bell", member,
+    params: [{ param_type: 1138, param_value: 24 }] };
+  const mismatched = { device_sn: "bell", member: { ...member, member_type: 1 },
+    params: [{ param_type: 1101, param_value: 12 }, { param_type: 2111, param_value: 1 }] };
+  let polls = 0;
+  context.mock.method(MegaClient.prototype, "inventory", async () => ({
+    devices: [[full, matching, mismatched][polls++]!],
+  }));
+  try {
+    await f.provider.start(f.events);
+    latestInventoryPoll(f)(); await settleDiscovery();
+    const battery = f.state.getCamera("bell").battery;
+    assert.deepEqual(battery?.supported, ["level", "health", "temperature"]);
+    assert.equal(battery?.level, 55);
+    assert.equal(battery?.health, 99);
+    assert.equal(battery?.temperature, 24);
+    latestInventoryPoll(f)(); await settleDiscovery();
+    assert.deepEqual(f.state.getCamera("bell").battery, battery);
+  } finally { await f.provider.close(); f.state.close(); }
+});
+
+
 test("periodic session rejection uses one-shot recovery and retires old poll callbacks", async context => {
   const f = discoveryFixture(context);
   const modes: (boolean | undefined)[] = [];

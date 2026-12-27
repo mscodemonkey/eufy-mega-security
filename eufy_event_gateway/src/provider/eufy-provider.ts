@@ -30,7 +30,8 @@ import type { NvrLiveSettings } from "../stream/nvr-live-control-protocol.js";
 import { InventoryMotionClock, type InventoryMotionOutcome } from "./inventory-motion.js";
 import {
   cameraEnableRawValue, integer, inventoryBindingChanged, isDoorbellDevice, isRecord, mergeInventoryMetadata,
-  parseMegaInventory, safeInventoryReads, safeValue, type MegaInventoryDevice, type MegaInventoryReads,
+  isStandaloneT8224InventoryDevice, parseMegaInventory, safeInventoryReads, safeValue,
+  type MegaInventoryDevice, type MegaInventoryReads,
 } from "./inventory-normalization.js";
 
 import { NvrPowerError, runNvrPowerTrial, type NvrPowerRequest, type NvrPowerSummary } from "./nvr-power-trial.js";
@@ -6928,9 +6929,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       const observed = clock ? this.#motionBaselineReads(refreshedDevice, clock) : refreshedDevice;
       const liveReads = isE21(device) ? undefined : this.#liveDeviceReads.get(device.serial);
       const liveParamTypes = this.#liveDeviceParamTypes.get(device.serial) ?? [];
+      const paramTypes = isStandaloneT8224InventoryDevice(observed) ? observed.paramTypes : device.paramTypes;
       this.#devices.set(device.serial, {
         ...observed,
-        paramTypes: [...new Set([...device.paramTypes, ...liveParamTypes])].sort((left, right) => left - right),
+        paramTypes: [...new Set([...paramTypes, ...liveParamTypes])].sort((left, right) => left - right),
         reads: liveReads ? { ...observed.reads, ...liveReads } : observed.reads,
       });
     }
