@@ -10,8 +10,9 @@ entities through many seeded sequences and check the rules after every step:
    a reading newer than any from before. An answer that was already on its way does not
    count, whether to a poll or to another request.
 3. A current reading that is newer than all of that is shown at once, and older ones do
-   not take a shown reading away. A failed poll changes nothing, and a poll without a
-   reading does not take away one that arrived while it was open.
+   not take a shown reading away. A failed poll changes nothing, and an answer
+   without a reading, or with an impossible time, does not take away one that arrived
+   while it was on its way.
 4. Only inventory decides whether the lock exists, may be controlled and what it is
    called. An update that arrives during a poll is newer than the poll.
 5. The bolt, the lock settings and the notifications each follow these rules alone, and
@@ -126,7 +127,10 @@ class Lock:
         """Let the gateway read one group of facts again."""
         world = self.world
         world.wait(1)
-        moment = (Clock.current + timedelta(seconds=world.skew)).isoformat()
+
+        # One reading in eight has a wrong time of its own, so good and bad ones often overlap.
+        skew = world.random.choice((3_600, 3_600, -3_600, 20)) if world.random.random() < world.glitches else world.skew
+        moment = (Clock.current + timedelta(seconds=skew)).isoformat()
         if world.random.random() < world.broken:
             moment = world.random.choice((None, "", "soon", moment[:19]))
         value = world.random.randrange(100)
@@ -186,7 +190,7 @@ class World:
 
     def __init__(self, seed: int) -> None:
         """Start with an empty Home Assistant."""
-        self.random, self.log, self.skew, self.broken = random.Random(seed), [], 0, 0.0
+        self.random, self.log, self.skew, self.broken, self.glitches = random.Random(seed), [], 0, 0.0, 0.125
         Clock.current = Clock(2026, 1, 1, tzinfo=timezone.utc)
         self.owner = shipped.PollOrderTests().fixture()[0]
         for name in ("async_set_lock", "async_doubt_lock", "lock_doubt_counts", "async_confirm_lock"):
@@ -283,7 +287,7 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         while world.requests:
             await self.end_request(world)
         await self.end_poll(world)
-        world.skew, world.broken = 0, 0.0
+        world.skew, world.broken, world.glitches = 0, 0.0, 0.0
         world.wait(60)
         for lock in world.locks.values():
             lock.present = True
@@ -384,12 +388,8 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         described = {serial: world.during.get(serial, record) for serial, record in news.items()}
         expected = {serial: self.expect(world.locks[serial], record if described[serial] else None) for serial, record in news.items()}
         for serial, lock in world.locks.items():
-            for fact, moment in (current(lock.cached) if described[serial] and serial in world.during and news[serial] else {}).items():
-
-                # The poll has no time for this reading, which arrived while the poll was open.
-                old = times(world.before.get(serial))[fact]
-                if moment and not times(news[serial])[fact] and (old is None or moment > old):
-                    expected[serial][fact] = moment
+            if described[serial] and news[serial]:
+                expected[serial].update(self.meanwhile(world.before.get(serial), lock.cached, news[serial]))
         events = [(lock, key, self.newest(world, lock, key, news[serial])) for serial, lock in world.locks.items() if described[serial] for key in lock.events]
         world.gate.set_result(news)
         world.owner.async_set_updated_data(await world.poll)
@@ -408,6 +408,12 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         if cached and lock.serial in world.during and (before is None or cached > before):
             return (latest(cached, answer),)
         return cached, answer
+
+    @staticmethod
+    def meanwhile(before: dict[str, Any] | None, cached: dict[str, Any] | None, answer: dict[str, Any]) -> dict[str, datetime]:
+        """Find the shown readings that arrived while an answer was on its way that has no possible time for them."""
+        old, new = ({fact: moment if moment and age(moment) >= -FAR else None for fact, moment in times(record).items()} for record in (before, answer))
+        return {fact: moment for fact, moment in current(cached).items() if moment and not new[fact] and (old[fact] is None or moment > old[fact])}
 
     async def request(self, world: World) -> None:
         """Send one lock command or settings change, one of each kind at a time."""
@@ -458,7 +464,7 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
             self.outdate_lock(request["since"], lock, request["reply"])
             if cached:
                 records = {serial: request["reply"]}
-                expected = {serial: self.expect(lock, request["reply"])}
+                expected = {serial: {**self.expect(lock, request["reply"]), **self.meanwhile(request["before"], cached, request["reply"])}}
             request["future"].set_result(request["reply"])
         elif outcome == "refused":
             expected = {serial: current(cached)}

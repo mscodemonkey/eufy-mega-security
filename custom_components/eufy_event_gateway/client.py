@@ -86,7 +86,8 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     arrived during the request, and a group that was withdrawn during the request does
     not come back with the reading that it had before. A withdrawn bolt reading keeps
     its time but is unavailable. A bolt that was never read has no time, so the rule for
-    settings holds for it too. A cached reading with an impossible time gives way.
+    settings holds for it too. A cached reading with an impossible time gives way, and
+    one in the reply counts as no time at all.
 
     A reply confirms none of the facts that describe the lock itself, such as its name
     or whether it may be controlled. Those always come from the current inventory,
@@ -100,7 +101,7 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
         if key in ("stateObservedAt", *LOCK_SETTING_GROUPS):
             if lock_time_is_impossible(now):
                 return False
-            old = None if lock_time_is_impossible(old) else old
+            old, new = (None if lock_time_is_impossible(time) else time for time in (old, new))
         if now and new:
             return now > new
         if now:

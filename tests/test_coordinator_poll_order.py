@@ -826,7 +826,11 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(owner.locks["door"]["state"], "locked")
 
     async def test_first_reading_during_a_poll_is_not_lost(self) -> None:
-        """An E30 or C33 has no reading and no time until the gateway first asks it, which a poll may still report."""
+        """An E30 or C33 has no reading and no time until the gateway first asks it, which a poll may still report.
+
+        A poll whose time cannot be right proves no more than one without a time.
+        """
+        ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
         nothing = {"state": "unknown", "available": False, "batteryPercent": None}
         settings = {"observedAt": None, "notificationsObservedAt": None, **dict.fromkeys(self.SETTINGS)}
         lever = {"model": "T85L0", "readOnly": True, "observationSource": "device_query", "keypadLockoutAt": None}
@@ -836,9 +840,14 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
             if model == "C33":
                 fresh, initial = ({**{key: value for key, value in record.items() if key != "settings"}, **lever} for record in (fresh, initial))
             for single in (True, False):
-                for withdrawn in (False, True):
-                    with self.subTest(model=model, single=single, withdrawn=withdrawn):
+                for answer in ("undated", "ahead", "withdrawn"):
+                    with self.subTest(model=model, single=single, answer=answer):
+                        withdrawn = answer == "withdrawn"
                         polled = {**fresh, **nothing} if withdrawn else initial
+                        if answer == "ahead":
+                            polled = {**fresh, "state": "locked", "stateObservedAt": ahead}
+                            if model == "E30":
+                                polled["settings"] = {**dict.fromkeys(fresh["settings"], False), "observedAt": ahead, "notificationsObservedAt": ahead}
                         owner, gate, entered, sibling = self.lock_fixture(initial, [polled], None)
                         owner.sibling = sibling
                         entity = _LOCK["EufyLockEntity"](owner, "door")
@@ -851,9 +860,11 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
                         owner.async_set_updated_data(await asyncio.wait_for(task, 1))
                         wanted = ("unknown", False) if withdrawn else ("unlocked", True)
                         self.assertEqual((owner.locks["door"]["state"], entity.available), wanted)
+                        self.assertEqual(owner.locks["door"].get("settings"), fresh.get("settings"))
                         for path in self.PATHS:
                             await self.deliver(owner, path, fresh)
                             self.assertEqual((owner.locks["door"]["state"], entity.available), wanted)
+                            self.assertEqual(owner.locks["door"].get("settings"), fresh.get("settings"))
 
                         # The gateway withdraws the reading, which keeps its time, or starts again without one.
                         for gone in ({**fresh, **nothing}, initial):
@@ -864,6 +875,48 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
                         later = {**fresh, "state": "locked", "stateObservedAt": self.REPLIED}
                         await self.deliver(owner, "poll", later)
                         self.assertEqual((owner.locks["door"]["state"], entity.available), ("locked", True))
+
+    async def test_each_group_survives_a_poll_with_an_impossible_time_on_its_own(self) -> None:
+        """Only the groups that the poll misdates keep the reading that arrived meanwhile. A withdrawal still counts."""
+        ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        fresh, newer = self.e30("unlocked", self.POLLED), self.e30("locked", self.REPLIED)
+        newer["settings"] = {**newer["settings"], "autoLock": True, "notifications": False}
+        groups = {"stateObservedAt": ("state", "available", "batteryPercent"), **_CLIENT["LOCK_SETTING_GROUPS"]}
+
+        def part(record: dict[str, Any], fact: str) -> dict[str, Any]:
+            """Return one group of facts with its time."""
+            source = record if fact == "stateObservedAt" else record["settings"]
+            return {key: source[key] for key in (*groups[fact], fact)}
+
+        def change(record: dict[str, Any], fact: str, facts: dict[str, Any]) -> dict[str, Any]:
+            """Return the record with one group replaced."""
+            return {**record, **facts} if fact == "stateObservedAt" else {**record, "settings": {**record["settings"], **facts}}
+
+        for wrong in groups:
+            for single in (True, False):
+                with self.subTest(wrong=wrong, single=single):
+                    polled = change(newer, wrong, {wrong: ahead})
+                    owner, gate, entered, sibling = self.lock_fixture(self.e30("locked", self.BEFORE), [polled], None)
+                    owner.sibling = sibling
+                    task = asyncio.create_task(_NAMESPACE["_async_update_data"](owner))
+                    await asyncio.wait_for(entered.wait(), 1)
+                    _NAMESPACE["_apply_event"](owner, {"lock": fresh} if single else {"locks": [fresh, sibling]})
+                    gate.set()
+                    owner.async_set_updated_data(await asyncio.wait_for(task, 1))
+                    expected = change(newer, wrong, part(fresh, wrong))
+                    self.assertEqual(owner.locks["door"], expected)
+                    for path in self.PATHS:
+                        await self.deliver(owner, path, fresh)
+                        self.assertEqual(owner.locks["door"], expected)
+
+                    # Once the gateway withdraws the group, only a strictly newer reading restores it.
+                    gone = {"state": "unknown", "available": False, "batteryPercent": None} if wrong == "stateObservedAt" else dict.fromkeys((*groups[wrong], wrong))
+                    withdrawn = change(expected, wrong, gone)
+                    for record in (withdrawn, fresh, expected):
+                        await self.deliver(owner, "poll", record)
+                        self.assertEqual(owner.locks["door"], withdrawn)
+                    await self.deliver(owner, "poll", newer)
+                    self.assertEqual(owner.locks["door"], newer)
 
     async def test_poll_settles_only_doubts_from_before_it_started(self) -> None:
         """A request that ends in doubt during a poll says nothing about facts that it could not change.
