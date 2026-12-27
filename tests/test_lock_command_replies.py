@@ -265,15 +265,44 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name, setting="autoLock"):
                 await self.setting_fails_as_unknown("autoLock", True, reply)
 
-    async def test_requests_turned_away_before_the_lock_keep_no_unknown_code(self) -> None:
-        """The gateway sends these before it contacts the lock."""
-        for status, body in ((400, {"error": "synthetic"}), (404, {"error": "Lock not found"}), (415, {"error": "synthetic"}),
-                             (409, {"error": "synthetic", "code": "read_only"})):
-            for command in (self.coordinator.client.set_lock_state("e30", True, "T85F1"), self.coordinator.client.set_lock_setting("e30", "autoLock", True)):
-                self.reply = (status, body)
-                with self.subTest(status=status), self.assertRaises(self.error) as raised:
-                    await command
-                self.assertEqual((raised.exception.code, raised.exception.status), (None, status))
+    # Answers that the gateway gives before it contacts the lock.
+    REJECTED = {
+        "invalid request": (400, {"error": "Invalid lock request"}),
+        "unknown lock": (404, {"error": "Lock not found"}),
+        "wrong content type": (415, {"error": "Lock operations require application/json"}),
+        "read-only profile": (409, {"error": "This lock profile is read-only", "code": "read_only"}),
+        "wrong token": (401, {"error": "Unauthorized"}),
+        "invalid request without details": (400, b""),
+    }
+
+    async def test_rejected_request_keeps_every_lock_as_it_was(self) -> None:
+        """Nothing reached the lock, so its bolt state, availability and settings still stand."""
+        for serial, lock in (("e30", E30), ("other", OTHER)):
+            self.coordinator.locks[serial] = {**lock, "settings": {"autoLock": False, "volume": 3}}
+        before = {serial: dict(lock) for serial, lock in self.coordinator.locks.items()}
+        for name, reply in self.REJECTED.items():
+            requests = {
+                "lock": lambda: self.act("e30", True, *reply), "unlock": lambda: self.act("e30", False, *reply),
+                "standalone lock": lambda: self.act("classic", True, *reply), "standalone unlock": lambda: self.act("classic", False, *reply),
+                "setting": lambda: self.change_setting("autoLock", True, reply),
+            }
+            for request, send in requests.items():
+                with self.subTest(name, request=request):
+                    self.sent = []
+                    with self.assertRaises(RuntimeError) as raised:
+                        await send()
+                    self.assertEqual((raised.exception.__cause__.code, raised.exception.__cause__.status, len(self.sent)), ("rejected", reply[0], 1))
+                    self.assertEqual(self.coordinator.locks, before)
+                    self.coordinator.locks = {serial: dict(lock) for serial, lock in before.items()}
+
+    async def test_named_failures_leave_the_settings_cache_alone(self) -> None:
+        """Every category except an unknown outcome means that the setting did not change."""
+        self.coordinator.locks["e30"] = {**E30, "settings": {"autoLock": False}}
+        before = dict(self.coordinator.locks)
+        for code, status in (("refused", 409), ("busy", 409), ("rate_limited", 429), ("unavailable", 503), ("disabled", 409)):
+            with self.subTest(code=code), self.assertRaisesRegex(RuntimeError, "synthetic reason"):
+                await self.change_setting("autoLock", True, (status, {"error": "synthetic reason", "code": code}))
+            self.assertEqual((len(self.sent), self.coordinator.locks), (1, before))
 
     async def test_wrong_model_serial_or_state_fails_without_updating_another_lock(self) -> None:
         """A valid reply about something else is no answer to this command."""

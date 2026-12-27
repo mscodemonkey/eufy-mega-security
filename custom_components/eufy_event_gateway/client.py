@@ -1164,7 +1164,8 @@ class GatewayClient:
         """Send a JSON request and require an object-shaped response body.
 
         An NVR or lock command may already have acted when its reply is lost or
-        unreadable, so those failures carry the unknown-outcome code.
+        unreadable, so those failures carry the unknown-outcome code. A lock request
+        that the gateway turned away before it contacted the lock carries "rejected".
         """
         uncertain = nvr or lock
         try:
@@ -1191,17 +1192,19 @@ class GatewayClient:
                     code = error_payload.get("code") if isinstance(error_payload, dict) else None
                     known = ("unavailable", "busy", "rate_limited", "outcome_unknown", "disabled", "refused")
 
-                    # The gateway names every failure of a command that it started. It gives these other answers before it
-                    # contacts the lock, so any unnamed one, such as a proxy's, may follow a command that acted.
-                    if lock and response.status not in (400, 404, 415) and code != "read_only" and code not in known:
-                        code = "outcome_unknown"
-                    code = code if code in known else None
+                    # The gateway names every failure of a command that it started. An unnamed one, such as a proxy's,
+                    # may follow a command that acted, unless it is an answer that the gateway gives beforehand.
+                    if code not in known:
+                        rejected = response.status in (400, 404, 415) or response.status == 409 and code == "read_only"
+                        code = None if not lock else "rejected" if rejected else "outcome_unknown"
                     if isinstance(detail, str) and detail and len(detail) <= 300:
                         raise GatewayClientError(
                             f"Gateway returned HTTP {response.status}: {detail}", status=response.status, code=code
                         )
                     if lock:
                         raise GatewayClientError(f"Gateway returned HTTP {response.status}", status=response.status, code=code)
+                if lock and response.status == 401:
+                    raise GatewayAuthenticationError("Gateway rejected the API token", status=401, code="rejected")
                 self._raise_for_status(response)
                 payload = await response.json()
                 if not isinstance(payload, dict):

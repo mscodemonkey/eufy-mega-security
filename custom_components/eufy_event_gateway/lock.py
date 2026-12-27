@@ -150,7 +150,7 @@ class EufySmartLock(EufyLockEntity, LockEntity):
         except (GatewayClientError, asyncio.CancelledError) as error:
 
             # Unless the gateway says that nothing moved, the bolt may have, also after a cancelled request.
-            if getattr(error, "code", None) not in ("busy", "rate_limited", "unavailable", "disabled", "refused"):
+            if getattr(error, "code", None) not in ("busy", "rate_limited", "unavailable", "disabled", "refused", "rejected"):
                 self.coordinator.async_set_lock({**self.lock_state, "serial": self.serial,
                                                  "state": "unknown", "available": False})
             if isinstance(error, asyncio.CancelledError):
@@ -249,7 +249,7 @@ class EufyLockSettingEntity(EufyLockEntity):
             cancelled = isinstance(error, asyncio.CancelledError)
 
             # The gateway may still apply a cancelled change, so the old settings must not stay.
-            if cancelled or error.code in (None, "outcome_unknown") and getattr(error, "status", None) != 400:
+            if cancelled or error.code in (None, "outcome_unknown"):
                 state = {**self.lock_state, "serial": self.serial}
                 state.pop("settings", None)
                 self.coordinator.async_set_lock(state)
