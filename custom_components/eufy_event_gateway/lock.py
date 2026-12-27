@@ -256,9 +256,7 @@ class EufyLockSettingEntity(EufyLockEntity):
             # The gateway may still apply a cancelled change, so the old settings must not stay.
             # A lock that was removed meanwhile stays removed.
             if self.serial in self.coordinator.locks and (cancelled or error.code in (None, "outcome_unknown")):
-                state = {**self.lock_state, "serial": self.serial}
-                state.pop("settings", None)
-                self.coordinator.async_set_lock(state)
+                self.coordinator.async_clear_lock_settings(self.serial)
             if cancelled:
                 raise
             raise HomeAssistantError(str(error)) from error

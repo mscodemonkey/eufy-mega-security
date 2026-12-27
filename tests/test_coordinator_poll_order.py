@@ -20,7 +20,7 @@ _CLASS = next(node for node in _TREE.body if isinstance(node, ast.ClassDef)
               and node.name == "EufyGatewayCoordinator")
 _METHODS = ast.Module(body=[node for node in _CLASS.body
                            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                           and node.name in {"_async_update_data", "async_set_camera", "async_set_lock", "_apply_event"}],
+                           and node.name in {"_async_update_data", "async_set_camera", "async_set_lock", "async_clear_lock_settings", "_apply_event"}],
                       type_ignores=[])
 
 
@@ -72,7 +72,7 @@ class PollOrderTests(unittest.IsolatedAsyncioTestCase):
                 "stations": {}, "sensors": {}, "locks": {}}
         fetched = {"cameras": [old, {"serial": "sibling", "battery": 20}],
                    "stations": [{"serial": "base"}], "sensors": [], "locks": []}
-        owner = SimpleNamespace(data=data, _lock_events={}, _lock_inventories=0)
+        owner = SimpleNamespace(data=data, _lock_events={}, _lock_inventories=0, _lock_settings_cleared={})
 
         async def read(family):
             entered.set()
@@ -180,6 +180,7 @@ class LockPollOrderTests(unittest.IsolatedAsyncioTestCase):
                 raise outcome
             return outcome
 
+        owner.async_clear_lock_settings = lambda serial: _NAMESPACE["async_clear_lock_settings"](owner, serial)
         owner.client._lock_state = lambda lock: lock
         owner.client.set_lock_state = owner.client.set_lock_setting = finish
         owner.async_set_lock = lambda row: _NAMESPACE["async_set_lock"](owner, row)
@@ -325,3 +326,60 @@ class LockPollOrderTests(unittest.IsolatedAsyncioTestCase):
                     locks = await self.poll_around(owner, gate, entered, change)
                     expected = {**{key: value for key, value in polled.items() if key != "settings"}, "stateObservedAt": observed}
                     self.assertEqual(locks.get("door"), {**expected, **({"settings": settings} if settings else {})} if kept else None)
+
+    async def test_poll_cannot_restore_settings_withdrawn_before_an_uncertain_change(self) -> None:
+        """The settings were already missing when the poll started, so only the request shows that they are in doubt."""
+        unknown = _CLIENT["GatewayClientError"]("synthetic", code="outcome_unknown")
+        cached = {"serial": "door", "name": "Door", "model": "T85F1", "state": "locked", "available": True, "batteryPercent": 70,
+                  "stateObservedAt": self.BEFORE, "settings": self.SETTINGS}
+        withdrawn = {key: value for key, value in cached.items() if key != "settings"}
+        old = {**cached, "stateObservedAt": self.POLLED, "settings": {**self.SETTINGS, "observedAt": self.POLLED}}
+        fresh = {**cached, "stateObservedAt": self.LATER, "settings": {**self.SETTINGS, "autoLock": True, "observedAt": self.LATER}}
+        for name in ("cancelled", "uncertain", "lock command"):
+            with self.subTest(name):
+                owner, gate, entered, sibling = self.lock_fixture(cached, [old], None)
+                sent, answer = asyncio.Event(), asyncio.Event()
+
+                async def request(*_args: Any) -> dict[str, Any]:
+                    """Hold the request until the poll is waiting, then end it."""
+                    sent.set()
+                    await answer.wait()
+                    if name == "lock command":
+                        return {**withdrawn, "stateObservedAt": self.REPLIED}
+                    raise unknown
+
+                owner.client.set_lock_state = owner.client.set_lock_setting = request
+                entity = _LOCK["EufyLockSettingEntity"](owner, "door", "autoLock")
+                self.assertTrue(entity.available)
+                change = asyncio.create_task(_LOCK["EufySmartLock"](owner, "door").async_lock() if name == "lock command"
+                                             else entity.async_set_setting(True))
+                await asyncio.wait_for(sent.wait(), 1)
+                _NAMESPACE["_apply_event"](owner, {"locks": [withdrawn, sibling]})
+                self.assertFalse(entity.available)
+
+                async def finish() -> None:
+                    """End the request while the poll waits, and check the caller's own error."""
+                    if name == "cancelled":
+                        change.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await change
+                        return
+                    answer.set()
+                    if name == "uncertain":
+                        with self.assertRaises(RuntimeError) as raised:
+                            await change
+                        self.assertIs(raised.exception.__cause__, unknown)
+                    else:
+                        await change
+
+                locks = await self.poll_around(owner, gate, entered, finish)
+                if name == "lock command":
+
+                    # Nothing put the settings in doubt, so the poll may recover them.
+                    self.assertEqual(locks["door"], {**old, "stateObservedAt": self.REPLIED})
+                    self.assertTrue(entity.available)
+                    continue
+                self.assertEqual(locks["door"], {**withdrawn, "stateObservedAt": self.POLLED})
+                self.assertFalse(entity.available)
+                _NAMESPACE["_apply_event"](owner, {"locks": [fresh, sibling]})
+                self.assertEqual((entity.available, entity.setting_value), (True, True))

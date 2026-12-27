@@ -105,18 +105,21 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     return merged
 
 
-def merge_polled_lock(before: dict[str, Any], replied: dict[str, Any], polled: dict[str, Any]) -> dict[str, Any]:
+def merge_polled_lock(before: dict[str, Any], replied: dict[str, Any], polled: dict[str, Any],
+                      settings_cleared: bool = False) -> dict[str, Any]:
     """Combine a polled lock with the outcome of a command that ended while the poll was running.
 
     The poll describes the lock and decides whether it may be controlled. Readings are
     compared by their times. An uncertain outcome left the bolt unknown or removed the
     settings, and the poll may have read either one before the command acted, so those
-    stay as they are until the next update.
+    stay as they are until the next update. ``settings_cleared`` says that a request
+    removed the settings during the poll, which the records cannot show if they were
+    already missing when it started.
     """
     merged = keep_newer_lock_facts(before, replied, polled, inventory=polled)
     if replied.get("available") is not True:
         merged.update({key: replied.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
-    if "settings" in before and "settings" not in replied:
+    if (settings_cleared or "settings" in before) and "settings" not in replied:
         merged.pop("settings", None)
     return merged
 

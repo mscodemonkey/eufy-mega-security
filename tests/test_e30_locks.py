@@ -290,7 +290,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         update = method("coordinator.py", "EufyGatewayCoordinator", "_async_update_data", {"asyncio": asyncio, "GatewayClientError": ValueError, "UpdateFailed": RuntimeError})
         client = SimpleNamespace(**{family: AsyncMock(return_value=[{"serial": family}])
                                     for family in ("cameras", "stations", "sensors", "locks")})
-        coordinator = SimpleNamespace(client=client, data=None, _lock_events={}, _lock_inventories=0, _sync_device_names=lambda value: None)
+        coordinator = SimpleNamespace(client=client, data=None, _lock_events={}, _lock_inventories=0, _lock_settings_cleared={}, _sync_device_names=lambda value: None)
         result = await update(coordinator)
         self.assertEqual(set(result), {"cameras", "stations", "sensors", "locks"})
         client.locks.return_value = []
@@ -401,7 +401,10 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         published = []
         client = SimpleNamespace(set_lock_setting=AsyncMock())
         entity = SimpleNamespace(serial="synthetic", setting="autoLock", lock_state=original,
-                                 coordinator=SimpleNamespace(client=client, locks={"synthetic": {}}, async_set_lock=published.append))
+                                 coordinator=SimpleNamespace(client=client, locks={"synthetic": original}, async_set_lock=published.append,
+                                                             _lock_settings_cleared={}))
+        clear = method("coordinator.py", "EufyGatewayCoordinator", "async_clear_lock_settings", {})
+        entity.coordinator.async_clear_lock_settings = lambda serial: clear(entity.coordinator, serial)
         for code in ("busy", "rate_limited", "unavailable", "disabled"):
             client.set_lock_setting.side_effect = ClientError(code)
             with self.assertRaises(RuntimeError):

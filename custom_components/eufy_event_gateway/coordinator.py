@@ -74,6 +74,10 @@ class EufyGatewayCoordinator(
         # to tell a gateway event from a command reply, which changes no count.
         self._lock_events: dict[str, int] = {}
 
+        # How many requests have cleared each lock's settings because their outcome
+        # is uncertain. The settings may already have been missing.
+        self._lock_settings_cleared: dict[str, int] = {}
+
         # How many full lock inventories have replaced the cache. One that arrives
         # during a poll also settles which locks are absent.
         self._lock_inventories = 0
@@ -184,6 +188,7 @@ class EufyGatewayCoordinator(
         before = {family: dict((self.data or {}).get(family, {}))
                   for family in ("cameras", "stations", "sensors", "locks")}
         lock_events, lock_inventories = dict(self._lock_events), self._lock_inventories
+        settings_cleared = dict(self._lock_settings_cleared)
 
         # Polling is recovery only. Normal updates arrive through the long-lived
         # SSE connection started after the first successful refresh.
@@ -207,7 +212,9 @@ class EufyGatewayCoordinator(
                 elif current[serial] is not previous.get(serial):
                     if family == "locks" and serial in previous and self._lock_events.get(serial) == lock_events.get(serial):
                         if serial in updated[family]:
-                            updated[family][serial] = merge_polled_lock(previous[serial], current[serial], updated[family][serial])
+                            updated[family][serial] = merge_polled_lock(
+                                previous[serial], current[serial], updated[family][serial],
+                                self._lock_settings_cleared.get(serial) != settings_cleared.get(serial))
                     else:
                         updated[family][serial] = current[serial]
         if self._lock_inventories != lock_inventories:
@@ -243,6 +250,13 @@ class EufyGatewayCoordinator(
         updated["locks"][lock["serial"]] = lock
         self._sync_device_names(updated)
         self.async_set_updated_data(updated)
+
+    def async_clear_lock_settings(self, serial: str) -> None:
+        """Remove one lock's settings after an uncertain request, also for a poll that is already running."""
+        self._lock_settings_cleared[serial] = self._lock_settings_cleared.get(serial, 0) + 1
+        lock = {**self.locks[serial], "serial": serial}
+        lock.pop("settings", None)
+        self.async_set_lock(lock)
 
     def async_set_station(self, station: dict[str, Any]) -> None:
         """Merge confirmed station state and refresh owned HA device metadata."""

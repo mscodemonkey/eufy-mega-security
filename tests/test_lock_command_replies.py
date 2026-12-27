@@ -128,12 +128,13 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             "set_lock_setting"}},
             {"ClientError": TransportError, "ClientResponseError": TransportError, "ClientTimeout": lambda total: total,
              "quote": quote, "datetime": FrozenClock, "timezone": timezone})
-        coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock", "_apply_event"}},
+        coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock", "async_clear_lock_settings", "_apply_event"}},
                            {"GatewayClientError": client["GatewayClientError"]})["EufyGatewayCoordinator"]()
         coordinator.client = client["GatewayClient"](SimpleNamespace(request=request), "http://synthetic")
         coordinator.cameras, coordinator.stations, coordinator.sensors = {}, {}, {}
         coordinator.locks = {lock["serial"]: dict(lock) for lock in (E30, CLASSIC, OTHER)}
         coordinator._sync_device_names, coordinator._lock_events, coordinator._lock_inventories = lambda _data: None, {}, 0
+        coordinator._lock_settings_cleared = {}
         coordinator.async_set_updated_data = lambda data: setattr(coordinator, "locks", data["locks"])
         self.coordinator = coordinator
         self.error = client["GatewayClientError"]
