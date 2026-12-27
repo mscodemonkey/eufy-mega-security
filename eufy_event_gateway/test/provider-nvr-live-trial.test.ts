@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { MegaClient } from '../src/mega/client.js';
 import { MegaPushReceiver } from '../src/mega/push.js';
 import { observeLogEvents } from '../src/logging.js';
-import { EufyProvider } from '../src/provider/eufy-provider.js';
+import { EufyProvider, nvrLiveAudioAdmitted } from '../src/provider/eufy-provider.js';
 import type { ProviderEvents } from '../src/provider/provider.js';
 import { NvrTrialError } from '../src/stream/nvr-protocol.js';
 import { FirstPartyPpcsSession } from '../src/stream/first-party-ppcs.js';
@@ -138,6 +138,31 @@ for (const mode of [...additional.keys(), 'state-read', 'state-read-failure', 's
   } finally { stopObserving(); finishSign(); finishRead(); finishClose(); await provider.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
+test('S1 listening requires normal admission and both exact hardware identities', () => {
+  const camera = { model: 'T8214', deviceType: 94 };
+  const station = { model: 'T9000', deviceType: 27 };
+  assert.equal(nvrLiveAudioAdmitted(camera, station), false);
+  assert.equal(nvrLiveAudioAdmitted(camera, station, false), false);
+  assert.equal(nvrLiveAudioAdmitted(camera, station, true), true);
+  assert.equal(nvrLiveAudioAdmitted({ ...camera, model: 'T8215' }, station, true), false);
+  assert.equal(nvrLiveAudioAdmitted({ ...camera, deviceType: 95 }, station, true), false);
+  assert.equal(nvrLiveAudioAdmitted(camera, { ...station, model: 'T8030' }, true), false);
+  assert.equal(nvrLiveAudioAdmitted(camera, { ...station, deviceType: 300 }, true), false);
+  assert.equal(nvrLiveAudioAdmitted(camera, undefined, true), false);
+  assert.equal(nvrLiveAudioAdmitted({ model: 'T8417', deviceType: 105 }, station, true), false);
+});
+
+test('history-only, state-only and diagnostic requests suppress otherwise admitted listening', () => {
+  const camera = { model: 'T8214', deviceType: 94 };
+  const live = { diagnostic: false, stateOnly: false, historyOnly: false };
+  for (const station of [{ model: 'T9000', deviceType: 27 }, { model: 'T8N00', deviceType: 300 }]) {
+    assert.equal(nvrLiveAudioAdmitted(camera, station, true, live), true);
+    assert.equal(nvrLiveAudioAdmitted(camera, station, true, { ...live, historyOnly: true }), false);
+    assert.equal(nvrLiveAudioAdmitted(camera, station, true, { ...live, stateOnly: true }), false);
+    assert.equal(nvrLiveAudioAdmitted(camera, station, true, { ...live, diagnostic: true }), false);
+  }
+});
+
 for (const route of [
   { cameraModel: "T8E00", cameraType: 301, stationModel: "T8N00", stationType: 300 },
   { cameraModel: "T8E00", cameraType: 301, stationModel: "T9000", stationType: 27 },
@@ -155,6 +180,10 @@ for (const route of [
 ]) {
   test(`NVR provider offers opted-in ${route.cameraModel} live view without startup capture`, async context => {
     const directory = await mkdtemp(join(tmpdir(), "nvr-normal-live-"));
+    const s1Audio = route.cameraModel === "T8214" && route.cameraType === 94
+      && route.stationModel === "T9000" && route.stationType === 27;
+    const expectedAudio = s1Audio || (route.stationModel === "T8N00" && route.stationType === 300
+      && ["T8E00", "T8P10", "T8416", "T8214"].includes(route.cameraModel));
     context.mock.method(globalThis, "fetch", async () => { assert.fail("Network forbidden"); });
     context.mock.method(MegaClient.prototype, "connect", async () => ({ state: "authenticated" }));
     context.mock.getter(MegaClient.prototype, "isAuthenticated", () => true);
@@ -182,6 +211,7 @@ for (const route of [
       assert.equal(options.channel, 3);
       assert.equal(options.cameraType, route.cameraType);
       assert.equal(options.sensor, route.cameraModel === "T8E00" ? 1 : 0);
+      assert.equal(options.audio, expectedAudio);
       assert.equal(options.liveControls, false);
       if (route.stationModel === "T9000") assert.equal(options.onEffectiveMode, undefined);
       if (failStart) throw new NvrTrialError("video");
@@ -221,9 +251,14 @@ for (const route of [
         assert.deepEqual(discovered?.nvrViewOptions ?? [], []);
       }
 
-      // Live audio is proven only for these four models behind a T8N00.
-      assert.equal(discovered?.liveAudioSupported, route.stationModel === "T8N00"
-        && ["T8E00", "T8P10", "T8416", "T8214"].includes(route.cameraModel));
+      assert.equal(discovered?.liveAudioSupported, expectedAudio);
+      const identity = state.getCamera("synthetic-camera");
+      assert.equal(identity.liveAudioExperimental, s1Audio);
+      if (s1Audio) {
+        assert.equal(identity.talkbackSupported, false);
+        assert.equal(identity.liveTalkbackSupported, false);
+        assert.equal(identity.liveTalkbackEnabled, false);
+      }
       await provider.startStream("synthetic-camera");
       assert.equal(contexts, 1);
       assert.equal(starts, 1);
@@ -299,7 +334,12 @@ for (const route of [
     persistentDirectory: directory, maxStreamSeconds: 120, experimentalNvrLive: route.enabled, normalNvrLive: route.enabled });
   try {
     await provider.start(events);
-    assert.equal(state.listCameras().find(camera => camera.serial === "synthetic-camera")?.streamSupported ?? false, false);
+    const rejected = state.listCameras().find(camera => camera.serial === "synthetic-camera");
+    assert.equal(rejected?.streamSupported ?? false, false);
+    if (route.model === "T8214" && route.parent === "T9000") {
+      assert.equal(rejected?.liveAudioSupported ?? false, false);
+      assert.equal(rejected?.liveAudioExperimental ?? false, false);
+    }
     await assert.rejects(provider.startStream("synthetic-camera"));
     assert.equal(contexts, 0);
     if (["T8215", "T8210"].includes(route.model) && route.parent !== "T9000") {
