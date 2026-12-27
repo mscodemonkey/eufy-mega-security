@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.327
+
+- Document reporter-confirmed E340 live video through HomeBase Professional S1 using the opt-in v0.1.321 trial. Poor picture quality, live listening and two-way talk remain unresolved (#1152, #1150).
+- Retain C30 battery fields across partial inventory reads (#1153)
+
 ## 0.1.326
 
 - Added paging to saved E30 event history on HomeBase Professional S1. The existing action still returns the newest 100 events by default, with optional pages of up to 500 events from today.
