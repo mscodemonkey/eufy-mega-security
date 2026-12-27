@@ -254,12 +254,22 @@ class GatewayClient:
         state = self._lock_state(payload.get("lock"))
         if state["serial"] != serial or state["model"] != model or state["state"] != expected:
             raise GatewayClientError("Gateway answered for another lock or state", code="outcome_unknown")
+        if state["available"] is not True or not self._observation_dated(state["stateObservedAt"]):
+            raise GatewayClientError("Gateway answered without a current reading of the lock", code="outcome_unknown")
         if model != "T85F1":
             if state.get("controlSupported") is not True:
                 raise GatewayClientError("Read-only lock observations cannot confirm a motor command", code="outcome_unknown")
             if not self._lock_confirmed(payload["lock"], serial, expected):
                 raise GatewayClientError("Gateway did not prove that the lock reached the requested state", code="outcome_unknown")
         return state
+
+    @staticmethod
+    def _observation_dated(value: Any) -> bool:
+        """Require a time with an offset, because a state without one was never observed."""
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+        except (TypeError, ValueError, AttributeError):
+            return False
 
     @staticmethod
     def _lock_confirmed(lock: dict[str, Any], serial: str, state: str) -> bool:
@@ -283,6 +293,8 @@ class GatewayClient:
         )
         state = self._lock_state(payload.get("lock"))
         raw = payload.get("lock")
+        if state["serial"] != serial:
+            raise GatewayClientError("Gateway answered for another lock", code="outcome_unknown")
         if not isinstance(raw, dict) or not isinstance(raw.get("settings"), dict) or "settings" not in state:
             raise GatewayClientError("Gateway returned invalid lock settings")
         if setting == "autoLockDelaySeconds" and state["settings"].get(setting) != value:

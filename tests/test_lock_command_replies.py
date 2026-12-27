@@ -95,7 +95,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             return Response()
 
         client = load("client.py", {"GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
-            "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "set_lock_state",
+            "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "_observation_dated", "set_lock_state",
             "set_lock_setting"}},
             {"ClientError": TransportError, "ClientResponseError": TransportError, "ClientTimeout": lambda total: total,
              "quote": quote, "datetime": datetime})
@@ -260,6 +260,51 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             await self.act("e30", state == "locked", 200, {"lock": {**E30, "state": state}})
             self.assertEqual(self.coordinator.locks, {**before, "e30": {**E30, "state": state}})
             self.assertEqual(self.sent[-1], ("POST", "http://synthetic/api/locks/e30/state", {"locked": state == "locked"}))
+
+    async def fails_as_unknown(self, serial: str, locked: bool, lock: dict[str, Any]) -> None:
+        """Send one command and check that its contradictory HTTP 200 reply clears only the requested lock."""
+        before = dict(self.coordinator.locks)
+        self.sent, self.reply = [], (200, {"lock": lock})
+        entity = self.make_entity(serial)
+        with self.assertRaises(RuntimeError) as raised:
+            await (entity.async_lock() if locked else entity.async_unlock())
+        self.assertEqual((raised.exception.__cause__.code, len(self.sent)), ("outcome_unknown", 1))
+        self.assertEqual(self.coordinator.locks, {**before, serial: {**before[serial], "state": "unknown", "available": False}})
+        self.assertEqual(entity.shown, [(locked, not locked), (False, False)])
+        self.coordinator.locks = before
+
+    async def test_e30_lock_reply_marked_unavailable_is_not_success(self) -> None:
+        """A matching state does not count when the gateway says that the lock is unavailable."""
+        await self.fails_as_unknown("e30", True, {**E30, "state": "locked", "available": False})
+
+    async def test_e30_unlock_reply_marked_unavailable_is_not_success(self) -> None:
+        """The same applies when the bolt should have opened."""
+        await self.fails_as_unknown("e30", False, {**E30, "state": "unlocked", "available": False})
+
+    async def test_reply_without_a_dated_reading_is_not_success(self) -> None:
+        """A state that was never observed cannot show what the bolt did."""
+        undated = {key: value for key, value in E30.items() if key != "stateObservedAt"}
+        for stamp in (None, "", "bad", "2026-12-27T00:00:00", 1_800_000_000):
+            with self.subTest(stamp=stamp):
+                await self.fails_as_unknown("e30", True, {**E30, "state": "locked", "stateObservedAt": stamp})
+        await self.fails_as_unknown("e30", True, {**undated, "state": "locked"})
+        await self.fails_as_unknown("classic", True, {**self.confirmed(CLASSIC, "locked"), "stateObservedAt": None})
+
+    async def test_setting_reply_for_another_lock_changes_neither_bolt_state_nor_that_lock(self) -> None:
+        """Settings are published by serial too, so the reply must name the lock that was asked."""
+        settings = {"volume": 1, "autoLock": True, "notifications": True, "lockedNotifications": True, "unlockedNotifications": True,
+                    "observedAt": STAMP, "notificationsObservedAt": STAMP}
+        self.coordinator.locks["e30"] = {**E30, "settings": {**settings, "autoLock": False}}
+        before = dict(self.coordinator.locks)
+        entity = self.setting_entity()
+        entity.serial, entity.setting, entity.coordinator, entity.lock_state = "e30", "autoLock", self.coordinator, before["e30"]
+        self.reply = (200, {"lock": {**E30, "serial": "other", "settings": settings}})
+        with self.assertRaises(RuntimeError):
+            await entity.async_set_setting(True)
+        self.assertEqual(self.coordinator.locks, {**before, "e30": E30})
+        self.coordinator.locks, self.reply = dict(before), (200, {"lock": {**E30, "settings": settings}})
+        await entity.async_set_setting(True)
+        self.assertEqual(self.coordinator.locks, {**before, "e30": {**E30, "settings": settings}})
 
     async def test_unknown_model_sends_nothing(self) -> None:
         """Without a model there is no way to choose the checks, so the bolt must not move."""
