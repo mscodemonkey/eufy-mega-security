@@ -19,7 +19,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .client import GatewayClientError, keep_newer_lock_facts, lock_reading_is_current, lock_setting_is_current
+from .client import GatewayClientError, lock_reading_is_current, lock_setting_is_current
 from .const import DOMAIN
 from .coordinator import EufyGatewayCoordinator
 
@@ -145,7 +145,7 @@ class EufySmartLock(EufyLockEntity, LockEntity):
             self.async_write_ha_state()
 
     async def _set_locked(self, locked: bool) -> None:
-        before = self.lock_state
+        before, doubts = self.lock_state, self.coordinator.lock_doubt_counts(self.serial)
         try:
             state = await self.coordinator.client.set_lock_state(self.serial, locked, before.get("model"))
         except (GatewayClientError, asyncio.CancelledError) as error:
@@ -157,8 +157,7 @@ class EufySmartLock(EufyLockEntity, LockEntity):
             if isinstance(error, asyncio.CancelledError):
                 raise
             raise HomeAssistantError(str(error)) from error
-        if self.serial in self.coordinator.locks:
-            self.coordinator.async_set_lock(keep_newer_lock_facts(before, self.lock_state, state))
+        self.coordinator.async_confirm_lock(self.serial, before, doubts, state)
 
 
 class EufyLockBattery(EufyLockEntity, SensorEntity):
@@ -245,7 +244,7 @@ class EufyLockSettingEntity(EufyLockEntity):
 
     async def async_set_setting(self, value: bool | int) -> None:
         """Publish confirmed facts; ambiguous failures and cancellation clear settings alone."""
-        before = self.lock_state
+        before, doubts = self.lock_state, self.coordinator.lock_doubt_counts(self.serial)
         try:
             state = await self.coordinator.client.set_lock_setting(self.serial, self.setting, value)
         except (GatewayClientError, asyncio.CancelledError) as error:
@@ -257,5 +256,4 @@ class EufyLockSettingEntity(EufyLockEntity):
             if cancelled:
                 raise
             raise HomeAssistantError(str(error)) from error
-        if self.serial in self.coordinator.locks:
-            self.coordinator.async_set_lock(keep_newer_lock_facts(before, self.lock_state, state))
+        self.coordinator.async_confirm_lock(self.serial, before, doubts, state)

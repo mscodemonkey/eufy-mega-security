@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import asyncio
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,7 +21,8 @@ _CLASS = next(node for node in _TREE.body if isinstance(node, ast.ClassDef)
               and node.name == "EufyGatewayCoordinator")
 _METHODS = ast.Module(body=[node for node in _CLASS.body
                            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                           and node.name in {"_async_update_data", "async_set_camera", "async_set_lock", "async_doubt_lock", "_settle_lock", "_apply_event"}],
+                           and node.name in {"_async_update_data", "async_set_camera", "async_set_lock", "async_doubt_lock",
+                                           "_outdate_reading", "lock_doubt_counts", "async_confirm_lock", "_settle_lock", "_apply_event"}],
                       type_ignores=[])
 
 
@@ -51,7 +53,7 @@ class _CoordinatorEntity:
 
 _CLIENT = _load("client.py", {"lock_reading_is_current", "lock_setting_is_current", "LOCK_SETTING_GROUPS", "lock_fact_time",
                               "keep_newer_lock_facts", "doubt_lock_facts", "settle_lock_facts", "keep_latest_lock_facts",
-                              "latest_lock_facts",
+                              "latest_lock_facts", "lock_time_is_impossible",
                               "GatewayClientError"}, {"Any": Any, "datetime": datetime, "timezone": timezone})
 _LOCK = _load("lock.py", {"EufyLockEntity", "EufySmartLock", "EufyLockSettingEntity"}, {
     **_CLIENT, "asyncio": asyncio, "CoordinatorEntity": _CoordinatorEntity, "LockEntity": type("LockEntity", (), {
@@ -78,7 +80,8 @@ class PollOrderTests(unittest.IsolatedAsyncioTestCase):
                    "stations": [{"serial": "base"}], "sensors": [], "locks": []}
         owner = SimpleNamespace(data=data, _lock_events={}, _lock_inventories=0, _lock_doubts={},
                                 _lock_doubt_counts={}, _lock_latest={})
-        owner._settle_lock = lambda row: _NAMESPACE["_settle_lock"](owner, row)
+        for name in ("_settle_lock", "_outdate_reading"):
+            setattr(owner, name, partial(_NAMESPACE[name], owner))
 
         async def read(family):
             entered.set()
@@ -186,7 +189,8 @@ class LockPollOrderTests(unittest.IsolatedAsyncioTestCase):
                 raise outcome
             return outcome
 
-        owner.async_doubt_lock = lambda *args: _NAMESPACE["async_doubt_lock"](owner, *args)
+        for name in ("async_doubt_lock", "lock_doubt_counts", "async_confirm_lock"):
+            setattr(owner, name, partial(_NAMESPACE[name], owner))
         owner.client._lock_state = lambda lock: lock
         owner.client.set_lock_state = owner.client.set_lock_setting = finish
         owner.async_set_lock = lambda row: _NAMESPACE["async_set_lock"](owner, row)
@@ -476,6 +480,143 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
                         # Later records count as usual.
                         await self.deliver(owner, "poll", make("locked", self.LATER))
                         self.assertEqual((entity.available, entity.is_locked), (True, True))
+
+    async def test_reading_from_the_future_does_not_clear_a_doubt(self) -> None:
+        """It proves nothing, and must not let the reading from before the request return while that is still current."""
+        ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        for outcome in ("cancelled", "uncertain"):
+            for make in (self.e30, self.lock):
+                for path in self.PATHS:
+                    with self.subTest(outcome=outcome, model=make.__name__, path=path):
+                        original = make("locked", self.BEFORE)
+                        owner = await self.start(original, outcome, lambda owner: _LOCK["EufySmartLock"](owner, "door").async_unlock())
+                        entity = _LOCK["EufySmartLock"](owner, "door")
+                        for way, record in ((path, make("unlocked", ahead)), *((replay, original) for replay in self.PATHS)):
+                            await self.deliver(owner, way, record)
+                            self.assertEqual((owner.locks["door"]["state"], owner.locks["door"]["available"]), ("unknown", False))
+                            self.assertEqual((entity.available, entity.is_locked), (False, None))
+                        await self.deliver(owner, path, make("unlocked", self.REPLIED))
+                        self.assertEqual((entity.available, entity.is_locked), (True, False))
+
+        for path in self.PATHS:
+            with self.subTest("settings", path=path):
+                original = self.e30("locked", self.BEFORE)
+                owner = await self.start(original, "cancelled", lambda owner: _LOCK["EufyLockSettingEntity"](owner, "door", "autoLock").async_set_setting(True))
+                entities = [_LOCK["EufyLockSettingEntity"](owner, "door", setting) for setting in ("autoLock", "notifications")]
+                for way, record in ((path, self.e30("locked", ahead)), *((replay, original) for replay in self.PATHS)):
+                    await self.deliver(owner, way, record)
+                    self.assertEqual([entity.available for entity in entities], [False, False])
+                await self.deliver(owner, path, self.e30("locked", self.REPLIED))
+                self.assertEqual([entity.available for entity in entities], [True, True])
+
+    async def test_reading_slightly_ahead_clears_the_doubt_once_its_time_comes(self) -> None:
+        """The two clocks may differ a little, and the gateway repeats its last reading in every poll."""
+        class Later(datetime):
+            """Stand in for the same clock ten seconds later."""
+
+            @classmethod
+            def now(cls, tz: Any = None) -> datetime:
+                """Return the later time."""
+                return datetime.now(tz) + timedelta(seconds=10)
+
+        self.addCleanup(_CLIENT.__setitem__, "datetime", datetime)
+        for path in self.PATHS:
+            with self.subTest(path=path):
+                _CLIENT["datetime"] = datetime
+                owner = await self.start(self.e30("locked", self.BEFORE), "cancelled", lambda owner: _LOCK["EufySmartLock"](owner, "door").async_unlock())
+                moved = self.e30("unlocked", (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat())
+                await self.deliver(owner, path, moved)
+                self.assertEqual(owner.locks["door"]["state"], "unknown")
+                _CLIENT["datetime"] = Later
+                await self.deliver(owner, "poll", moved)
+                self.assertEqual(owner.locks["door"], moved)
+
+    async def test_poll_with_a_time_from_the_future_does_not_prolong_a_doubt(self) -> None:
+        """Otherwise the bolt would stay unknown until the clock reached that time."""
+        polled = self.lock("unlocked", (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
+        owner, gate, entered, sibling = self.lock_fixture(self.lock("locked", self.BEFORE), [polled],
+                                                          _CLIENT["GatewayClientError"]("synthetic", code="outcome_unknown"))
+        owner.sibling = sibling
+
+        task = asyncio.create_task(_NAMESPACE["_async_update_data"](owner))
+        await asyncio.wait_for(entered.wait(), 1)
+        with self.assertRaises(RuntimeError):
+            await _LOCK["EufySmartLock"](owner, "door").async_unlock()
+        gate.set()
+        owner.async_set_updated_data(await asyncio.wait_for(task, 1))
+        self.assertEqual(owner.locks["door"]["state"], "unknown")
+        await asyncio.sleep(0.002)
+        moved = self.lock("unlocked", datetime.now(timezone.utc).isoformat())
+        await self.deliver(owner, "poll", moved)
+        self.assertEqual(owner.locks["door"], moved)
+
+    async def test_reading_without_a_possible_time_withdraws_the_last_one(self) -> None:
+        """The gateway has replaced its reading, so neither that one nor an older one may return."""
+        newest, later = self.e30("locked", self.POLLED), self.e30("unlocked", self.REPLIED)
+        ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        for wrong in (ahead, None, "soon"):
+            for path in self.PATHS:
+                with self.subTest(wrong=wrong, path=path):
+                    owner, gate, _, sibling = self.lock_fixture(newest, [], None)
+                    owner.sibling = sibling
+                    gate.set()
+                    entities = [_LOCK["EufySmartLock"](owner, "door"), *(_LOCK["EufyLockSettingEntity"](owner, "door", setting)
+                                                                         for setting in ("autoLock", "notifications"))]
+                    await self.deliver(owner, path, newest)
+                    self.assertEqual([entity.available for entity in entities], [True, True, True])
+                    await self.deliver(owner, path, self.e30("unlocked", wrong))
+                    for replay in self.PATHS:
+                        for record in (newest, self.e30("unlocked", self.BEFORE)):
+                            self.assertEqual([entity.available for entity in entities], [False, False, False])
+                            await self.deliver(owner, replay, record)
+                    self.assertEqual([entity.available for entity in entities], [False, False, False])
+                    await self.deliver(owner, path, later)
+                    self.assertEqual(owner.locks["door"], later)
+
+    async def test_confirmed_reply_replaces_a_reading_from_the_future(self) -> None:
+        """A cached time that cannot be right does not beat the reply, also after the gateway withdrew it."""
+        ahead, reply = self.e30("locked", (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()), self.e30("unlocked", self.REPLIED)
+        withdrawn = {**ahead, "settings": dict.fromkeys(ahead["settings"])}
+        for arrived in (ahead, withdrawn):
+            with self.subTest(withdrawn=arrived is withdrawn):
+                owner, _, _, sibling = self.lock_fixture(ahead, [], None)
+
+                async def confirm(*_args: Any) -> dict[str, Any]:
+                    """Publish one more record before the reply."""
+                    _NAMESPACE["_apply_event"](owner, {"locks": [arrived, sibling]})
+                    return reply
+
+                owner.client.set_lock_setting = confirm
+                await _LOCK["EufyLockSettingEntity"](owner, "door", "autoLock").async_set_setting(False)
+                self.assertEqual(owner.locks["door"], reply)
+
+    async def test_reply_that_was_on_its_way_does_not_settle_a_later_doubt(self) -> None:
+        """The gateway may have read the lock for one request before it acted on the other."""
+        original, reply = self.e30("locked", self.BEFORE), self.e30("locked", self.POLLED)
+        reply["settings"] = {**reply["settings"], "autoLock": True}
+        owner, gate, _, sibling = self.lock_fixture(original, [], None)
+        owner.sibling, answer = sibling, asyncio.Event()
+        gate.set()
+
+        async def confirm(*_args: Any) -> dict[str, Any]:
+            """Hold the settings change open."""
+            await answer.wait()
+            return reply
+
+        async def fail(*_args: Any) -> None:
+            """End the command in doubt."""
+            raise _CLIENT["GatewayClientError"]("synthetic", code="outcome_unknown")
+
+        owner.client.set_lock_setting, owner.client.set_lock_state = confirm, fail
+        change = asyncio.create_task(_LOCK["EufyLockSettingEntity"](owner, "door", "autoLock").async_set_setting(True))
+        await asyncio.sleep(0)
+        with self.assertRaises(RuntimeError):
+            await _LOCK["EufySmartLock"](owner, "door").async_unlock()
+        answer.set()
+        await change
+        self.assertEqual(owner.locks["door"], {**reply, "state": "unknown", "available": False})
+        await self.deliver(owner, "poll", self.e30("unlocked", self.REPLIED))
+        self.assertEqual(owner.locks["door"]["state"], "unlocked")
 
     async def test_inventory_still_removes_the_lock_or_withdraws_control_in_doubt(self) -> None:
         """Only the bolt is in doubt, not whether the lock exists or may be controlled."""

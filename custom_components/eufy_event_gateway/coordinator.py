@@ -220,10 +220,7 @@ class EufyGatewayCoordinator(
             "locks": {lock["serial"]: lock for lock in locks},
         }
         for serial, polled in updated["locks"].items():
-            if serial in self._lock_doubts:
-                doubt, earlier = self._lock_doubts[serial], lock_doubts.get(serial, {})
-                fresh = tuple(fact for fact in doubt if self._lock_doubt_counts[serial][fact] != earlier.get(fact))
-                self._lock_doubts[serial] = doubt_lock_facts(doubt, fresh, polled)
+            self._outdate_reading(serial, lock_doubts.get(serial, {}), polled)
         for family, previous in before.items():
             current = (self.data or {}).get(family, {})
             for serial in previous.keys() | current.keys():
@@ -294,6 +291,27 @@ class EufyGatewayCoordinator(
                 del self._lock_doubts[serial]
         self._lock_latest[serial] = latest_lock_facts(lock, latest)
         return lock
+
+    def _outdate_reading(self, serial: str, earlier: dict[str, int], reading: dict[str, Any]) -> None:
+        """Keep an answer from settling doubts that arose while it was on its way.
+
+        ``earlier`` counts the doubts when the question left. The answer may have been
+        read before the later request acted, so it proves nothing about those facts.
+        """
+        if serial in self._lock_doubts:
+            doubt = self._lock_doubts[serial]
+            fresh = tuple(fact for fact in doubt if self._lock_doubt_counts[serial][fact] != earlier.get(fact))
+            self._lock_doubts[serial] = doubt_lock_facts(doubt, fresh, reading)
+
+    def lock_doubt_counts(self, serial: str) -> dict[str, int]:
+        """Count the doubts so far, to compare when the reply to a request arrives."""
+        return self._lock_doubt_counts.get(serial, {})
+
+    def async_confirm_lock(self, serial: str, before: dict[str, Any], doubts: dict[str, int], reply: dict[str, Any]) -> None:
+        """Publish a confirmed reply, given the cached record and doubt counts when its request left."""
+        self._outdate_reading(serial, doubts, reply)
+        if serial in self.locks:
+            self.async_set_lock(keep_newer_lock_facts(before, self.locks[serial], reply))
 
     def async_doubt_lock(self, serial: str, before: dict[str, Any], *facts: str) -> None:
         """Withhold facts that a cancelled or uncertain request may have changed.

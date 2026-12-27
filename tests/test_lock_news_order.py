@@ -7,17 +7,26 @@ entities through many seeded sequences and check the rules after every step:
 
 1. A shown reading is never older than one shown before, nor the one that was withdrawn.
 2. After a cancelled or uncertain request, what it may have changed stays withheld until
-   a reading newer than any from before. A poll that was already running does not count.
-3. A reading that is newer than all of that is shown at once, and older ones do not
-   take a shown reading away.
+   a reading newer than any from before. An answer that was already on its way does not
+   count, whether to a poll or to another request.
+3. A current reading that is newer than all of that is shown at once, and older ones do
+   not take a shown reading away. A failed poll changes nothing.
 4. Only inventory decides whether the lock exists, may be controlled and what it is
    called. An update that arrives during a poll is newer than the poll.
-5. The bolt, the lock settings and the notifications each follow these rules alone.
+5. The bolt, the lock settings and the notifications each follow these rules alone, and
+   so does each lock.
+6. Entities show exactly the readings from the last six minutes, as the gateway had them
+   at that time. A reading with a wrong or unreadable time is never shown, and does not
+   delay the good ones after it.
+
+Two locks take part, an E30 and a standalone one. Time is simulated, and the gateway's
+clock may be slightly ahead, an hour off or unreadable.
 """
 from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import random
 from typing import Any
 import unittest
@@ -26,57 +35,88 @@ from tests import test_coordinator_poll_order as shipped
 
 GROUPS = shipped._CLIENT["LOCK_SETTING_GROUPS"]
 FACTS = ("stateObservedAt", *GROUPS)
+NAMES = {"stateObservedAt": ("state", "batteryPercent"), **GROUPS}
 READ = shipped._CLIENT["lock_fact_time"]
+START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+FAR = 360
 
 
-class World:
-    """Hold one coordinator, the news still to deliver and what the rules expect."""
+class Clock(datetime):
+    """Give the shipped freshness rules a time that the sequence controls."""
 
-    def __init__(self, seed: int) -> None:
-        """Start with one lock that has been read once."""
-        self.random, self.log = random.Random(seed), []
-        self.start, self.tick = datetime.now(timezone.utc) - timedelta(seconds=300), 0
-        self.gateway: dict[str, Any] = {"serial": "door", "name": "Name 0", "model": "T85F1", "controlSupported": True, "batteryPercent": 70,
-                                        "settings": dict.fromkeys(key for group in GROUPS.items() for key in (group[0], *group[1]))}
-        self.present, self.names = True, 0
-        for fact in FACTS:
+    current = START
+
+    @classmethod
+    def now(cls, tz: Any = None) -> datetime:
+        """Return the simulated time."""
+        return cls.current
+
+
+def age(moment: datetime) -> float:
+    """Return how many seconds ago a reading was taken."""
+    return (Clock.current - moment).total_seconds()
+
+
+def latest(*moments: datetime | None) -> datetime | None:
+    """Return the last known time."""
+    return max((moment for moment in moments if moment), default=None)
+
+
+def times(record: dict[str, Any] | None) -> dict[str, datetime | None]:
+    """Give every usable time in a record, also of a withdrawn bolt reading, which keeps it."""
+    return {fact: READ(record if fact == "stateObservedAt" else (record or {}).get("settings"), fact) for fact in FACTS}
+
+
+def readings(record: dict[str, Any] | None) -> dict[str, datetime | None]:
+    """Give the time of every reading that a record really has, leaving out withdrawn ones."""
+    found = times(record)
+    return found if record and record.get("available") is True else {**found, "stateObservedAt": None}
+
+
+def current(record: dict[str, Any] | None) -> dict[str, datetime | None]:
+    """Give the time of every reading that is fresh enough to show."""
+    return {fact: moment if moment and 0 <= age(moment) <= FAR else None for fact, moment in readings(record).items()}
+
+
+class Lock:
+    """Hold one lock as the gateway has it, and what the rules expect Home Assistant to show."""
+
+    def __init__(self, world: World, serial: str, facts: tuple[str, ...]) -> None:
+        """Start with a lock that has been read once."""
+        self.world, self.serial, self.facts, self.present, self.names = world, serial, facts, True, 0
+        self.gateway: dict[str, Any] = {"serial": serial, "name": "Name 0", "model": "T85F1" if len(facts) > 1 else "T8520", "controlSupported": True}
+        if len(facts) > 1:
+            self.gateway["settings"] = dict.fromkeys(key for group in GROUPS.items() for key in (group[0], *group[1]))
+        else:
+            self.gateway.update(readOnly=True, observationSource="cloud_inventory")
+        self.truth: dict[Any, Any] = {}
+        for fact in facts:
             self.read(fact)
-        self.owner = shipped.PollOrderTests().fixture()[0]
-        self.owner.async_set_lock = lambda row: shipped._NAMESPACE["async_set_lock"](self.owner, row)
-        self.owner.async_doubt_lock = lambda *args: shipped._NAMESPACE["async_doubt_lock"](self.owner, *args)
-        self.owner.client._lock_state = lambda lock: lock
-        self.owner.client.locks = self.fetch
-        self.owner.client.set_lock_state = lambda *_args: self.answer("stateObservedAt")
-        self.owner.client.set_lock_setting = lambda *_args: self.answer(*GROUPS)
-        for family in ("cameras", "stations", "sensors"):
-            setattr(self.owner.client, family, self.nothing)
-        self.bolt = shipped._LOCK["EufySmartLock"](self.owner, "door")
-        self.setting = shipped._LOCK["EufyLockSettingEntity"](self.owner, "door", "autoLock")
-        self.history = [self.snapshot()]
-        self.poll: asyncio.Task[Any] | None = None
-        self.requests: list[dict[str, Any]] = []
+        self.bolt = shipped._LOCK["EufySmartLock"](world.owner, serial)
+        self.settings = {name: shipped._LOCK["EufyLockSettingEntity"](world.owner, serial, name)
+                         for name in ("autoLock", "volume", "notifications") if len(facts) > 1}
 
-        # What the rules know: the newest reading seen, the reading that a doubt needs to beat, and the last one withdrawn.
-        self.shown: dict[str, datetime | None] = dict.fromkeys(FACTS)
-        self.floor: dict[str, datetime | None] = dict.fromkeys(FACTS)
-        self.withdrawn: dict[str, datetime | None] = dict.fromkeys(FACTS)
-        self.tainted: set[str] = set()
+        # The newest reading published and shown, what a doubt has to beat, and the last reading withdrawn.
+        self.published, self.shown, self.floor, self.withdrawn = ({fact: None for fact in FACTS} for _ in range(4))
+        self.doubted: set[str] = set()
         self.described: dict[str, Any] | None = None
-        self.during: list[Any] = []
-
-    @staticmethod
-    async def nothing() -> list[Any]:
-        """Return an empty device family."""
-        return []
 
     def read(self, fact: str) -> None:
         """Let the gateway read one group of facts again."""
-        self.tick += 1
-        moment = (self.start + timedelta(seconds=self.tick)).isoformat()
+        world = self.world
+        world.wait(1)
+        moment = (Clock.current + timedelta(seconds=world.skew)).isoformat()
+        if world.random.random() < world.broken:
+            moment = world.random.choice((None, "", "soon", moment[:19]))
+        value = world.random.randrange(100)
+        facts = {"state": world.random.choice(("locked", "unlocked")), "batteryPercent": value} if fact == "stateObservedAt" else {key: value for key in GROUPS[fact]}
+
+        # A clock that was set back can give two readings the same time.
+        self.truth.setdefault((fact, moment), []).append(facts)
         if fact == "stateObservedAt":
-            self.gateway.update(state=self.random.choice(("locked", "unlocked")), available=True, batteryPercent=self.tick % 100, stateObservedAt=moment)
+            self.gateway.update(facts, available=True, stateObservedAt=moment)
         else:
-            self.gateway["settings"] = {**self.gateway["settings"], **{key: self.tick % 4 for key in GROUPS[fact]}, fact: moment}
+            self.gateway["settings"] = {**self.gateway["settings"], **facts, fact: moment}
 
     def withdraw(self, fact: str) -> None:
         """Let the gateway take back one group of facts."""
@@ -85,20 +125,69 @@ class World:
         else:
             self.gateway["settings"] = {**self.gateway["settings"], **dict.fromkeys((fact, *GROUPS[fact]))}
 
-    def snapshot(self) -> dict[str, Any] | None:
-        """Copy the gateway's record as one piece of news."""
-        return {**self.gateway, "settings": dict(self.gateway["settings"])} if self.present else None
+    def snapshot(self, always: bool = False) -> dict[str, Any] | None:
+        """Copy the gateway's record, which has no settings at all when none are known."""
+        if not self.present and not always:
+            return None
+        record = dict(self.gateway)
+        if "settings" in record and all(value is None for value in record["settings"].values()):
+            del record["settings"]
+        return record
+
+    @property
+    def cached(self) -> dict[str, Any] | None:
+        """Return what Home Assistant has now."""
+        return self.world.owner.locks.get(self.serial)
+
+
+class World:
+    """Hold one coordinator, both locks and the news still to deliver."""
+
+    def __init__(self, seed: int) -> None:
+        """Start with an empty Home Assistant."""
+        self.random, self.log, self.skew, self.broken = random.Random(seed), [], 0, 0.0
+        Clock.current = Clock(2026, 1, 1, tzinfo=timezone.utc)
+        self.owner = shipped.PollOrderTests().fixture()[0]
+        for name in ("async_set_lock", "async_doubt_lock", "lock_doubt_counts", "async_confirm_lock"):
+            setattr(self.owner, name, partial(shipped._NAMESPACE[name], self.owner))
+        self.owner.client._lock_state = lambda lock: lock
+        self.owner.client.locks = self.fetch
+        self.owner.client.set_lock_state = lambda serial, *_args: self.answer(serial, "stateObservedAt")
+        self.owner.client.set_lock_setting = lambda serial, *_args: self.answer(serial, *GROUPS)
+        for family in ("cameras", "stations", "sensors"):
+            setattr(self.owner.client, family, self.nothing)
+        self.locks = {"door": Lock(self, "door", FACTS), "other": Lock(self, "other", FACTS[:1])}
+        self.history = [self.snapshot()]
+        self.poll: asyncio.Task[Any] | None = None
+
+        # Every open question, with the doubts that arose since it was asked.
+        self.requests: list[dict[str, Any]] = []
+        self.poll_since: set[tuple[str, str]] = set()
+        self.during: dict[str, Any] = {}
+
+    @staticmethod
+    async def nothing() -> list[Any]:
+        """Return an empty device family."""
+        return []
+
+    @staticmethod
+    def wait(seconds: float) -> None:
+        """Let time pass."""
+        Clock.current += timedelta(seconds=seconds)
+
+    def snapshot(self) -> dict[str, Any]:
+        """Copy the whole inventory as one piece of news."""
+        return {serial: lock.snapshot() for serial, lock in self.locks.items()}
 
     async def fetch(self) -> list[dict[str, Any]]:
-        """Answer a poll with a record from any moment while it was open."""
+        """Answer a poll when the sequence says so."""
         self.gate = asyncio.get_running_loop().create_future()
-        row = await self.gate
-        return [row] if row else []
+        return [row for row in (await self.gate).values() if row]
 
-    async def answer(self, *facts: str) -> dict[str, Any]:
+    async def answer(self, serial: str, *facts: str) -> dict[str, Any]:
         """Hold one request until the sequence ends it."""
-        request = {"facts": facts, "future": asyncio.get_running_loop().create_future(), "task": asyncio.current_task(),
-                   "before": self.owner.locks.get("door")}
+        request = {"lock": self.locks[serial], "facts": facts, "future": asyncio.get_running_loop().create_future(), "task": asyncio.current_task(),
+                   "before": self.owner.locks.get(serial), "since": set(), "reply": None}
         self.requests.append(request)
         return await request["future"]
 
@@ -109,129 +198,155 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
-def readings(record: dict[str, Any] | None) -> dict[str, datetime | None]:
-    """Give the time of every group that a record really has, leaving out withdrawn ones."""
-    if not record:
-        return dict.fromkeys(FACTS)
-    return {fact: (READ(record, fact) if record.get("available") is True else None) if fact == "stateObservedAt"
-            else READ(record.get("settings"), fact) for fact in FACTS}
-
-
-def times(record: dict[str, Any] | None) -> dict[str, datetime | None]:
-    """Give the time of every group, also of a withdrawn bolt reading, which keeps it."""
-    return {**readings(record), "stateObservedAt": READ(record or {}, "stateObservedAt")}
-
-
-def latest(*moments: datetime | None) -> datetime | None:
-    """Return the last known time."""
-    return max((moment for moment in moments if moment), default=None)
-
-
 class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
     """Check the rules after every step of many random sequences."""
 
-    SEQUENCES, STEPS = 600, 30
+    SEQUENCES, STEPS = 600, 50
+
+    def setUp(self) -> None:
+        """Put the simulated clock into the shipped rules."""
+        shipped._CLIENT["datetime"] = Clock
+        self.addCleanup(shipped._CLIENT.__setitem__, "datetime", datetime)
 
     async def test_random_orders_of_news_follow_the_rules(self) -> None:
         """A failure names its seed and steps, so the same sequence can be run again."""
         for seed in range(self.SEQUENCES):
-            world = World(seed)
-            try:
-                await self.play(world)
-            except AssertionError as error:
-                raise AssertionError(f"seed {seed}: {error}\n" + "\n".join(world.log)) from None
-            finally:
-                for task in (world.poll, *(request["task"] for request in world.requests)):
-                    if task and not task.done():
-                        task.cancel()
-                await settle()
+            await self.run_seed(seed)
+
+    async def run_seed(self, seed: int) -> None:
+        """Run one sequence and clean up after it."""
+        world = World(seed)
+        try:
+            await self.play(world)
+        except Exception as error:
+            raise AssertionError(f"seed {seed}: {error!r}\n" + "\n".join(world.log)) from error
+        finally:
+            for task in (world.poll, *(request["task"] for request in world.requests)):
+                if task and not task.done():
+                    task.cancel()
+            await settle()
 
     async def play(self, world: World) -> None:
-        """Run one sequence and finish with a poll that must show the gateway's own record."""
-        self.arrive(world, "full inventory", world.snapshot())
+        """Run one sequence and finish with a poll that must show the gateway's own records."""
+        self.arrive(world, world.snapshot(), None)
+        steps = (self.change, self.change, self.change, self.update, self.update, self.update, self.start_poll, self.end_poll,
+                 self.request, self.request, self.end_request, self.end_request, self.time)
         for _ in range(self.STEPS):
-            await world.random.choice((self.change, self.change, self.update, self.update, self.start_poll, self.end_poll, self.request, self.end_request))(world)
+            await world.random.choice(steps)(world)
         while world.requests:
             await self.end_request(world)
         await self.end_poll(world)
-        world.present = True
-        for fact in FACTS:
-            world.read(fact)
+        world.skew, world.broken = 0, 0.0
+        world.wait(60)
+        for lock in world.locks.values():
+            lock.present = lock.gateway["controlSupported"] = True
+            for fact in lock.facts:
+                lock.read(fact)
         world.history.append(world.snapshot())
         await self.start_poll(world)
         await self.end_poll(world, newest=True)
-        self.assertEqual(world.owner.locks["door"], world.gateway, "the last poll restores everything")
+        for lock in world.locks.values():
+            self.assertEqual(lock.cached, lock.gateway, "the last poll restores everything")
+            self.assertTrue(all(entity.available for entity in (lock.bolt, *lock.settings.values())), "and shows it")
+
+    async def time(self, world: World) -> None:
+        """Let time pass, or change the gateway's clock."""
+        if world.random.random() < 0.6:
+            seconds = world.random.choice((5, 30, 30, 100, 400))
+            world.wait(seconds)
+            world.log.append(f"{seconds} seconds pass")
+        else:
+            world.skew, world.broken = world.random.choice(((0, 0), (0, 0), (0.4, 0), (20, 0), (-20, 0), (3_600, 0), (-3_600, 0), (0, 0.5)))
+            world.log.append(f"gateway clock: {world.skew} seconds off, {world.broken} unreadable")
+        self.check(world, {}, {})
 
     async def change(self, world: World) -> None:
         """Change the gateway's own record, which becomes news for later."""
-        fact = world.random.choice(FACTS)
-        action = world.random.choice(("read", "read", "read", "withdraw", "rename", "control", "remove"))
+        lock = world.random.choice(list(world.locks.values()))
+        fact = world.random.choice(lock.facts)
+        action = world.random.choice(("read", "read", "read", "read", "withdraw", "rename", "control", "remove"))
         if action == "read":
-            world.read(fact)
+            lock.read(fact)
         elif action == "withdraw":
-            world.withdraw(fact)
+            lock.withdraw(fact)
         elif action == "rename":
-            world.names += 1
-            world.gateway["name"] = f"Name {world.names}"
-        elif action == "control" and "controlSupported" in world.gateway:
-            del world.gateway["controlSupported"]
+            lock.names += 1
+            lock.gateway["name"] = f"Name {lock.names}"
+        elif action == "control" and "controlSupported" in lock.gateway:
+            del lock.gateway["controlSupported"]
         elif action == "control":
-            world.gateway["controlSupported"] = True
+            lock.gateway["controlSupported"] = True
         else:
-            world.present = not world.present
+            lock.present = not lock.present
         world.history.append(world.snapshot())
-        world.log.append(f"gateway: {action} {fact if action in ('read', 'withdraw') else ''} -> {self.brief(world.history[-1])}")
+        world.log.append(f"gateway: {action} {fact if action in ('read', 'withdraw') else ''} -> {self.brief(lock, world.history[-1][lock.serial])}")
 
     async def update(self, world: World) -> None:
         """Deliver recent or older news as a live update."""
-        record = world.random.choice(world.history[-4:])
-        self.arrive(world, "single update" if record and world.random.random() < 0.5 else "full inventory", record)
+        news = world.random.choice(world.history[-4:])
+        single = world.random.choice((None, *(serial for serial, record in news.items() if record)))
+        self.arrive(world, news, single)
 
-    def arrive(self, world: World, path: str, record: dict[str, Any] | None) -> None:
+    def arrive(self, world: World, news: dict[str, Any], single: str | None) -> None:
         """Apply one live update and check the result."""
-        expected = self.expect(world, record)
-        shipped._NAMESPACE["_apply_event"](world.owner, {"lock": record} if path == "single update" else {"locks": [record] if record else []})
-        world.described = record
-        if world.poll:
-            world.during.append(record)
-        world.log.append(f"{path}: {self.brief(record)}")
-        self.check(world, expected, record)
+        records = {single: news[single]} if single else news
+        expected = {serial: self.expect(world.locks[serial], record) for serial, record in records.items()}
+        shipped._NAMESPACE["_apply_event"](world.owner, {"lock": news[single]} if single else {"locks": [record for record in news.values() if record]})
+        world.log.append("single update" if single else "full inventory")
+        for serial, record in records.items():
+            world.locks[serial].described = record
+            if world.poll:
+                world.during[serial] = record
+        self.check(world, expected, records)
 
     async def start_poll(self, world: World) -> None:
         """Start a poll unless one is running, as Home Assistant does."""
         if world.poll:
             return
-        world.poll, world.during, world.tainted = asyncio.create_task(shipped._NAMESPACE["_async_update_data"](world.owner)), [], set()
+        world.poll, world.during, world.poll_since = asyncio.create_task(shipped._NAMESPACE["_async_update_data"](world.owner)), {}, set()
         world.opened = len(world.history) - 1
         world.log.append("poll starts")
         await settle()
 
     async def end_poll(self, world: World, newest: bool = False) -> None:
-        """Answer the poll with any record that the gateway had while it was open."""
+        """Fail the poll, or answer it with any records that the gateway had while it was open."""
         if not world.poll:
             return
-        record = world.history[-1] if newest else world.random.choice(world.history[world.opened:])
-        for fact in world.tainted:
-            world.floor[fact] = latest(world.floor[fact], times(record)[fact])
-        world.gate.set_result(record)
+        if not newest and world.random.random() < 0.2:
+            world.gate.set_exception(RuntimeError("synthetic"))
+            before = dict(world.owner.locks)
+            with self.assertRaises(RuntimeError):
+                await world.poll
+            world.poll = None
+            world.log.append("poll fails")
+            self.assertEqual(world.owner.locks, before)
+            self.check(world, {}, {})
+            return
+        news = world.history[-1] if newest else world.random.choice(world.history[world.opened:])
+        for serial, record in news.items():
+            self.outdate_lock(world.poll_since, world.locks[serial], record)
 
         # An update during the poll decides presence and description. Its readings are judged by time like any others.
-        shown = world.during[-1] if world.during else record
-        expected = self.expect(world, record if shown else None)
-        result = await world.poll
-        world.owner.async_set_updated_data(result)
-        world.poll, world.described = None, shown
-        world.log.append(f"poll ends: {self.brief(record)}")
-        self.check(world, expected, record)
+        described = {serial: world.during.get(serial, record) for serial, record in news.items()}
+        expected = {serial: self.expect(world.locks[serial], record if described[serial] else None) for serial, record in news.items()}
+        world.gate.set_result(news)
+        world.owner.async_set_updated_data(await world.poll)
+        world.poll = None
+        world.log.append("poll ends")
+        for serial, record in described.items():
+            world.locks[serial].described = record
+        self.check(world, expected, news)
 
     async def request(self, world: World) -> None:
-        """Send one lock command or settings change, one at a time as the gateway allows."""
-        if world.requests or not world.owner.locks.get("door"):
+        """Send one lock command or settings change, one of each kind at a time."""
+        lock = world.random.choice(list(world.locks.values()))
+        kind = world.random.choice(("bolt", *(("autoLock", "volume") if lock.settings else ())))
+        if not lock.cached or any(request["lock"] is lock and request["kind"] == kind for request in world.requests):
             return
-        setting = world.random.random() < 0.5
-        asyncio.create_task(self.quietly(world.setting.async_set_setting(True) if setting else world.bolt.async_unlock()))
+        asyncio.create_task(self.quietly(lock.bolt.async_unlock() if kind == "bolt" else lock.settings[kind].async_set_setting(1)))
         await settle()
-        world.log.append(f"request: {'setting' if setting else 'unlock'}")
+        world.requests[-1]["kind"] = kind
+        world.log.append(f"request: {lock.serial} {kind}")
 
     @staticmethod
     async def quietly(action: Any) -> None:
@@ -242,73 +357,123 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
             pass
 
     async def end_request(self, world: World) -> None:
-        """Confirm, refuse, doubt or cancel the request."""
+        """Confirm, refuse, doubt or cancel any open request."""
         if not world.requests:
             return
-        request = world.requests.pop()
-        outcome = world.random.choice(("confirmed", "refused", "uncertain", "cancelled"))
-        facts, cached = request["facts"], world.owner.locks.get("door")
-        world.log.append(f"request ends: {outcome} {facts}")
-        record = None
-        if outcome == "confirmed":
-            for fact in ("stateObservedAt", *facts):
-                world.read(fact)
-            present, world.present = world.present, True
-            record = world.snapshot()
-            world.present = present
+        request = world.random.choice(world.requests)
+        lock, facts, serial = request["lock"], request["facts"], request["lock"].serial
+
+        # The gateway may confirm now while its reply still takes a while.
+        if not request["reply"] and world.random.random() < 0.5:
+            for fact in dict.fromkeys(("stateObservedAt", *facts)):
+                lock.read(fact)
+            request["reply"] = lock.snapshot(always=True)
             world.history.append(world.snapshot())
-            expected = self.expect(world, record if cached else None)
-            request["future"].set_result(record)
+            world.log.append(f"gateway confirms: {serial} {request['kind']} -> {self.brief(lock, request['reply'])}")
+            if world.random.random() < 0.5:
+                return
+        world.requests.remove(request)
+        outcome = "confirmed" if request["reply"] else world.random.choice(("refused", "uncertain"))
+        if world.random.random() < 0.3:
+            outcome = "cancelled"
+        elif outcome == "confirmed" and not all(current(request["reply"])[fact] for fact in ("stateObservedAt", *facts[:1])):
+            outcome = "uncertain"  # The client refuses a reply without current readings.
+        world.log.append(f"request ends: {serial} {request['kind']} {outcome}")
+        cached, records, expected = lock.cached, {}, {}
+        if outcome == "confirmed":
+            self.outdate_lock(request["since"], lock, request["reply"])
+            if cached:
+                records = {serial: request["reply"]}
+                expected = {serial: self.expect(lock, request["reply"])}
+            request["future"].set_result(request["reply"])
+        elif outcome == "refused":
+            expected = {serial: current(cached)}
+            request["future"].set_exception(shipped._CLIENT["GatewayClientError"]("synthetic", code="refused"))
         else:
-            if outcome in ("uncertain", "cancelled"):
-                for fact in facts:
-                    world.floor[fact] = latest(world.floor[fact], times(request["before"])[fact], times(cached)[fact], world.shown[fact])
-                    if world.poll:
-                        world.tainted.add(fact)
-            expected = dict.fromkeys(FACTS) if outcome != "refused" else readings(cached)
+            for fact in facts:
+                self.bar(lock, fact, times(request["before"])[fact], times(cached)[fact], lock.published[fact], lock.withdrawn[fact])
+                lock.doubted.add(fact)
+                for since in (world.poll_since, *(other["since"] for other in world.requests)):
+                    since.add((serial, fact))
             if outcome == "cancelled":
                 request["task"].cancel()
             else:
-                request["future"].set_exception(shipped._CLIENT["GatewayClientError"]("synthetic", code="refused" if outcome == "refused" else "outcome_unknown"))
+                request["future"].set_exception(shipped._CLIENT["GatewayClientError"]("synthetic", code="outcome_unknown"))
         await settle()
-        self.check(world, expected, record)
-
-    def expect(self, world: World, record: dict[str, Any] | None) -> dict[str, datetime | None]:
-        """Find the readings that rule 3 requires once this record has arrived."""
-        kept = readings(world.owner.locks.get("door"))
-        return {fact: (moment if all(known is None or moment > known for known in (world.shown[fact], world.floor[fact], world.withdrawn[fact])) else kept[fact])
-                if moment else None for fact, moment in readings(record).items()}
-
-    def check(self, world: World, expected: dict[str, datetime | None], record: dict[str, Any] | None) -> None:
-        """Compare what Home Assistant now has with every rule."""
-        lock = world.owner.locks.get("door")
-        world.log.append(f"    shows {self.brief(lock)}")
-        described = {key: value for key, value in (world.described or {}).items() if key in ("name", "controlSupported")}
-        self.assertEqual({key: value for key, value in (lock or {}).items() if key in ("name", "controlSupported")}, described, "rule 4")
-        self.assertEqual(lock is None, world.described is None, "rule 4")
-        if not lock:
-            return
-        for fact, moment in readings(lock).items():
-            if moment:
-                self.assertFalse(world.shown[fact] and moment < world.shown[fact], f"rule 1: {fact} went back")
-                self.assertFalse(world.withdrawn[fact] and moment <= world.withdrawn[fact], f"rule 1: {fact} was withdrawn")
-                self.assertFalse(world.floor[fact] and moment <= world.floor[fact], f"rule 2: {fact} is in doubt")
-                world.shown[fact] = moment
-                world.tainted.discard(fact)
-            elif world.shown[fact]:
-                world.withdrawn[fact] = latest(world.withdrawn[fact], times(lock)[fact], world.shown[fact])
-            if expected[fact]:
-                self.assertEqual(moment, expected[fact], f"rule 3: {fact} is missing")
-        if lock.get("available") is not True:
-            self.assertEqual(lock["state"], "unknown", "an unavailable lock shows no state")
+        self.check(world, expected, records)
 
     @staticmethod
-    def brief(record: dict[str, Any] | None) -> str:
+    def bar(lock: Lock, fact: str, *moments: datetime | None) -> None:
+        """Raise what a doubt has to beat. A time that is far ahead counts as now."""
+        lock.floor[fact] = latest(lock.floor[fact], *(Clock.current if moment and age(moment) < -FAR else moment for moment in moments))
+
+    def outdate_lock(self, since: set[tuple[str, str]], lock: Lock, record: dict[str, Any] | None) -> None:
+        """Raise the bar for doubts that arose while this answer was on its way."""
+        for serial, fact in since:
+            if serial == lock.serial:
+                self.bar(lock, fact, times(record)[fact])
+
+    def expect(self, lock: Lock, record: dict[str, Any] | None) -> dict[str, datetime | None]:
+        """Find the readings that rule 3 requires once this record has arrived."""
+        kept, found, result = current(lock.cached), readings(record), {}
+        for fact, moment in current(record).items():
+            known = (lock.shown[fact], lock.floor[fact], *(time for time in (lock.published[fact], lock.withdrawn[fact]) if time and abs(age(time)) <= FAR))
+            if moment and all(time is None or moment > time for time in known):
+                result[fact] = moment
+            elif found[fact] and age(found[fact]) >= 0:
+                result[fact] = kept[fact]
+        return result
+
+    def check(self, world: World, expected: dict[str, Any], records: dict[str, Any]) -> None:
+        """Compare what Home Assistant now has with every rule, for both locks."""
+        for serial, lock in world.locks.items():
+            self.check_lock(world, lock, expected.get(serial, {}), records.get(serial))
+
+    def check_lock(self, world: World, lock: Lock, expected: dict[str, datetime | None], arrived: dict[str, Any] | None) -> None:
+        """Check one lock after any step, also one that was about the other lock."""
+        cached = lock.cached
+        world.log.append(f"    {Clock.current:%H:%M:%S} {lock.serial}: {self.brief(lock, arrived) if arrived else '-'} shows {self.brief(lock, cached)}")
+        described = ("name", "controlSupported")
+        self.assertEqual({key: cached[key] for key in described if key in cached} if cached else None,
+                         {key: lock.described[key] for key in described if key in lock.described} if lock.described else None, "rule 4")
+        entities = {"stateObservedAt": lock.bolt, **({"observedAt": lock.settings["autoLock"], "notificationsObservedAt": lock.settings["notifications"]} if lock.settings else {})}
+        if not cached:
+            self.assertFalse(any(entity.available for entity in entities.values()), "rule 6: a removed lock shows nothing")
+            return
+        visible, present, known = current(cached), readings(cached), times(arrived)
+        for fact in lock.facts:
+            moment = visible[fact]
+            record = cached if fact == "stateObservedAt" else cached.get("settings") or {}
+            shown = bool(moment) and (fact == "stateObservedAt" or bool(visible["stateObservedAt"])) and (len(lock.facts) > 1 or "controlSupported" in cached)
+            self.assertEqual(entities[fact].available, shown, f"rule 6: {fact} entity")
+            if moment:
+                self.assertIn({key: record[key] for key in NAMES[fact]}, lock.truth[fact, record[fact]], f"rule 6: {fact} value")
+                self.assertFalse(lock.shown[fact] and moment < lock.shown[fact], f"rule 1: {fact} went back")
+                self.assertFalse(lock.withdrawn[fact] and moment <= lock.withdrawn[fact], f"rule 1: {fact} was withdrawn")
+                self.assertFalse(fact in lock.doubted and lock.floor[fact] and moment <= lock.floor[fact], f"rule 2: {fact} is in doubt")
+                lock.shown[fact] = moment
+            if expected.get(fact):
+                self.assertEqual(moment, expected[fact], f"rule 3: {fact} is missing")
+            usable = present[fact] if present[fact] and age(present[fact]) >= -FAR else None
+            if usable:
+                lock.published[fact] = usable
+                lock.doubted.discard(fact)
+                for since in (world.poll_since, *(request["since"] for request in world.requests)):
+                    since.discard((lock.serial, fact))
+            else:
+                said = known[fact] if known[fact] and age(known[fact]) >= -FAR and not readings(arrived)[fact] else None
+                lock.withdrawn[fact] = latest(lock.withdrawn[fact], lock.published[fact], said)
+        if cached["available"] is not True:
+            self.assertEqual((cached["state"], lock.bolt.is_locked), ("unknown", None), "an unavailable lock shows no state")
+
+    @staticmethod
+    def brief(lock: Lock, record: dict[str, Any] | None) -> str:
         """Describe one record in the log."""
         if not record:
             return "absent"
+        raw = {fact: record.get(fact) if fact == "stateObservedAt" else (record.get("settings") or {}).get(fact) for fact in lock.facts}
         return " ".join((record["name"], "control" if record.get("controlSupported") else "read-only", record["state"],
-                         *(f"{fact[:5]}={moment.strftime('%M:%S') if moment else None}" for fact, moment in readings(record).items())))
+                         *(f"{fact[:5]}={str(value)[11:]}" for fact, value in raw.items())))
 
 
 if __name__ == "__main__":

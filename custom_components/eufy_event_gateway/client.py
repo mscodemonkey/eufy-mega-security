@@ -63,6 +63,15 @@ def lock_fact_time(record: Any, key: str) -> datetime | None:
         return None
 
 
+def lock_time_is_impossible(time: datetime | None) -> bool:
+    """Recognise a reading from more than six minutes ahead, which only a wrong clock can produce.
+
+    Such a time says nothing about which reading is newer. A smaller lead still counts,
+    because the two clocks may differ a little.
+    """
+    return time is not None and (time - datetime.now(timezone.utc)).total_seconds() > 360
+
+
 def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply: dict[str, Any],
                           inventory: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return a confirmed reply without undoing anything newer that arrived while it was on its way.
@@ -75,7 +84,7 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     about when. A reply without a time therefore gives way only to an update that
     arrived during the request, and a group that was withdrawn during the request does
     not come back with the reading that it had before. A withdrawn bolt reading keeps
-    its time but is unavailable.
+    its time but is unavailable. A cached reading with an impossible time gives way.
 
     A reply confirms none of the facts that describe the lock itself, such as its name
     or whether it may be controlled. Those always come from the current inventory,
@@ -86,6 +95,9 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     def cache_is_newer(old: Any, now: Any, new: Any, key: str) -> bool:
         """Decide between the cache and the reply for facts that share one time."""
         old, now, new = lock_fact_time(old, key), lock_fact_time(now, key), lock_fact_time(new, key)
+        if lock_time_is_impossible(now):
+            return False
+        old = None if lock_time_is_impossible(old) else old
         if now and new:
             return now > new
         if now:
@@ -96,7 +108,7 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     merged = {key: value for key, value in reply.items() if key not in described}
     merged.update({key: inventory[key] for key in described if key in inventory})
     now, new = lock_fact_time(cached, "stateObservedAt"), lock_fact_time(reply, "stateObservedAt")
-    if now and new and (now > new or now == new and cached.get("available") is not True):
+    if now and new and not lock_time_is_impossible(now) and (now > new or now == new and cached.get("available") is not True):
         merged.update({key: cached.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
     groups = [(key, *names) for key, names in LOCK_SETTING_GROUPS.items()]
     for keys in groups:
@@ -117,19 +129,24 @@ def doubt_lock_facts(doubt: dict[str, datetime | None], facts: tuple[str, ...], 
     A group is named by its own time: ``stateObservedAt`` for the bolt, ``observedAt`` or
     ``notificationsObservedAt`` for settings. The records are everything that may show it
     as it was before the request acted, and ``latest`` is what was published last, also
-    for a lock that is no longer listed. An existing doubt never moves back.
+    for a lock that is no longer listed. An existing doubt never moves back. An
+    impossible time counts as now, or the doubt would last until the clock got there.
     """
+    now = datetime.now(timezone.utc)
+
     def last_known(fact: str) -> datetime | None:
         """Find the last time that anything gives for this group."""
         found = [lock_fact_time(record if fact == "stateObservedAt" else record.get("settings"), fact) for record in records]
-        return max((time for time in (doubt.get(fact), (latest or {}).get(fact, (None,))[0], *found) if time), default=None)
+        known = (doubt.get(fact), (latest or {}).get(fact, (None,))[0], *found)
+        return max((now if lock_time_is_impossible(time) else time for time in known if time), default=None)
 
     return {**doubt, **{fact: last_known(fact) for fact in facts}}
 
 
 def settle_lock_facts(lock: dict[str, Any], doubt: dict[str, datetime | None]) -> tuple[dict[str, Any], dict[str, datetime | None]]:
-    """Withhold doubted facts from a record until it has a strictly newer reading of them.
+    """Withhold doubted facts from a record until it has a current and strictly newer reading of them.
 
+    A reading with an impossible time proves nothing, and would let the old one return.
     Returns the record to publish and the doubts that remain. All times come from the
     gateway's clock. Everything else in the record, such as whether the lock may be
     controlled, stays as reported.
@@ -137,10 +154,16 @@ def settle_lock_facts(lock: dict[str, Any], doubt: dict[str, datetime | None]) -
     lock, left = dict(lock), dict(doubt)
     for fact, before in doubt.items():
         settings = lock.get("settings")
-        time = lock_fact_time(lock if fact == "stateObservedAt" else settings, fact)
-        if time and (before is None or time > before) and (fact != "stateObservedAt" or lock.get("available") is True):
+        record = lock if fact == "stateObservedAt" else settings or {}
+        time = lock_fact_time(record, fact)
+        if time and lock_reading_is_current(record[fact]) and (before is None or time > before) and (fact != "stateObservedAt" or lock.get("available") is True):
             del left[fact]
         elif fact == "stateObservedAt":
+            if time and lock.get("available") is True and (before is None or time > before):
+
+                # A clock that is slightly ahead dates this reading in the future. It counts once
+                # that time comes, so its time must not stay as if the gateway withdrew it.
+                lock[fact] = None
             lock.update(state="unknown", available=False)
         elif settings:
             lock["settings"] = {**settings, **{key: None for key in LOCK_SETTING_GROUPS[fact]}, fact: None}
@@ -163,7 +186,7 @@ def keep_latest_lock_facts(lock: dict[str, Any], latest: dict[str, tuple[datetim
     lock, now = dict(lock), datetime.now(timezone.utc)
     for fact, (read, facts) in latest.items():
         time = lock_fact_time(lock if fact == "stateObservedAt" else lock.get("settings"), fact)
-        withdrawn = facts["available"] is not True if fact == "stateObservedAt" else facts[fact] is None
+        withdrawn = lock_fact_time(facts, fact) is None or fact == "stateObservedAt" and facts["available"] is not True
         if time and (time < read or withdrawn and time == read) and abs((now - read).total_seconds()) <= 360:
             if fact == "stateObservedAt":
                 lock.update(facts)
@@ -173,14 +196,23 @@ def keep_latest_lock_facts(lock: dict[str, Any], latest: dict[str, tuple[datetim
 
 
 def latest_lock_facts(lock: dict[str, Any], latest: dict[str, tuple[datetime, dict[str, Any]]]) -> dict[str, tuple[datetime, dict[str, Any]]]:
-    """Remember what is now published for each group. A withdrawn group keeps the time of its last reading."""
+    """Remember what is now published for each group. A withdrawn group keeps the time of its last reading.
+
+    A reading with an impossible time is never shown, and must not make this forget the
+    last good one. It only withdraws that one, so that older readings stay out.
+    """
     groups = {"stateObservedAt": (lock, ("state", "available", "batteryPercent")),
               **{fact: (lock.get("settings") or {}, names) for fact, names in LOCK_SETTING_GROUPS.items()}}
     result = {}
     for fact, (record, names) in groups.items():
-        read = lock_fact_time(record, fact) or latest.get(fact, (None,))[0]
-        if read:
-            result[fact] = (read, {key: record.get(key) for key in (*names, fact)})
+        read, last = lock_fact_time(record, fact), latest.get(fact, (None,))[0]
+        facts = {key: record.get(key) for key in (*names, fact)}
+        if lock_time_is_impossible(read):
+            read, facts = None, dict.fromkeys(facts)
+            if fact == "stateObservedAt":
+                facts.update(state="unknown", available=False, stateObservedAt=latest[fact][1][fact] if last else None)
+        if read or last:
+            result[fact] = (read or last, facts)
     return result
 
 

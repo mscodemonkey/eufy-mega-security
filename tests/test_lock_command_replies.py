@@ -126,13 +126,13 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             return Response()
 
         client = load("client.py", {"lock_reading_is_current": None, "lock_setting_is_current": None, "keep_newer_lock_facts": None, "lock_fact_time": None,
-                                    "doubt_lock_facts": None, "settle_lock_facts": None, "keep_latest_lock_facts": None, "latest_lock_facts": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
+                                    "doubt_lock_facts": None, "settle_lock_facts": None, "keep_latest_lock_facts": None, "latest_lock_facts": None, "lock_time_is_impossible": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
             "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "set_lock_state",
             "set_lock_setting"}},
             {"ClientError": TransportError, "ClientResponseError": TransportError, "ClientTimeout": lambda total: total,
              "quote": quote, "datetime": FrozenClock, "timezone": timezone})
-        coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock", "async_doubt_lock", "_settle_lock", "_apply_event"}},
-                           {name: client[name] for name in ("GatewayClientError", "doubt_lock_facts", "settle_lock_facts",
+        coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock", "async_doubt_lock", "_outdate_reading", "lock_doubt_counts", "async_confirm_lock", "_settle_lock", "_apply_event"}},
+                           {name: client[name] for name in ("GatewayClientError", "keep_newer_lock_facts", "doubt_lock_facts", "settle_lock_facts",
                                                           "keep_latest_lock_facts", "latest_lock_facts")})["EufyGatewayCoordinator"]()
         coordinator.client = client["GatewayClient"](SimpleNamespace(request=request), "http://synthetic")
         coordinator.cameras, coordinator.stations, coordinator.sensors = {}, {}, {}
@@ -144,8 +144,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         self.error = client["GatewayClientError"]
         entities = load("lock.py", {"EufyLockEntity": {"lock_state"}, "EufySmartLock": {"async_lock", "async_unlock", "_operate", "_set_locked"},
                                     "EufyLockSettingEntity": {"async_set_setting"}},
-                        {"asyncio": asyncio, "GatewayClientError": self.error, "HomeAssistantError": RuntimeError,
-                         "keep_newer_lock_facts": client["keep_newer_lock_facts"]})
+                        {"asyncio": asyncio, "GatewayClientError": self.error, "HomeAssistantError": RuntimeError})
         self.entity, self.setting_entity = entities["EufySmartLock"], entities["EufyLockSettingEntity"]
 
         # Both entities read the coordinator's current record, as they do in Home Assistant.

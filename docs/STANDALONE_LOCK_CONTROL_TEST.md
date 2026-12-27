@@ -68,8 +68,8 @@ unique time of the request.
   unavailable. The gateway keeps it unknown until the lock is read again, Eufy's cloud
   has a value stamped later, or three minutes have passed. An older cloud value does
   not end this sooner. Home Assistant also ignores any reading that is not strictly
-  newer than the last one before the command, by the gateway's clock. The same applies
-  after a cancelled command.
+  newer than the last one before the command, by the gateway's clock, or that is dated
+  in the future. The same applies after a cancelled command.
 - Home Assistant never replaces a lock reading with an older one, whichever way it
   arrives. A reading that the gateway has withdrawn does not come back either. A removed
   lock stays removed, and one that loses control stays without it.
