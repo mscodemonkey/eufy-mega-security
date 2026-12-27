@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import asyncio
 from datetime import datetime, timezone, timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -30,11 +31,22 @@ def method(file: str, owner: str, name: str, namespace: dict):
 def freshness_rules():
     """Load the shipped freshness rules that entities share with command replies."""
     tree = ast.parse((ROOT / "client.py").read_text())
-    names = ("lock_reading_is_current", "lock_setting_is_current", "keep_newer_lock_facts")
-    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    namespace = {"datetime": datetime, "timezone": timezone}
+    names = ("lock_reading_is_current", "lock_setting_is_current", "keep_newer_lock_facts", "lock_fact_time",
+             "doubt_lock_facts", "settle_lock_facts")
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
+             or isinstance(node, ast.Assign) and node.targets[0].id == "LOCK_SETTING_GROUPS"]
+    namespace = {"Any": Any, "datetime": datetime, "timezone": timezone}
     exec(compile(ast.Module(body=[tree.body[1], *nodes], type_ignores=[]), "client.py", "exec"), namespace)
     return {name: namespace[name] for name in names}
+
+
+def doubting_coordinator(client, record, published):
+    """Run the shipped doubt handling over one cached record, collecting what it publishes."""
+    owner = SimpleNamespace(client=client, locks={record["serial"]: record}, _lock_doubts={}, _lock_doubt_counts={})
+    for name in ("_settle_lock", "async_doubt_lock"):
+        setattr(owner, name, partial(method("coordinator.py", "EufyGatewayCoordinator", name, freshness_rules()), owner))
+    owner.async_set_lock = lambda lock: published.append(owner._settle_lock(lock))
+    return owner
 
 
 class CommandError(Exception):
@@ -165,7 +177,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         """Full and single updates must never erase an unrelated inventory."""
         namespace = {"GatewayClientError": ValueError}
         callbacks = {name: method("coordinator.py", "EufyGatewayCoordinator", name, namespace)
-                     for name in ("_apply_event", "async_set_camera", "async_set_station", "async_set_lock")}
+                     for name in ("_apply_event", "async_set_camera", "async_set_station", "async_set_lock", "_settle_lock")}
 
         class State:
             """Provide the coordinator's in-memory update boundary."""
@@ -174,7 +186,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
                 """Start with one record in every family."""
                 self.data = {family: {family: {"serial": family}} for family in ("cameras", "stations", "sensors", "locks")}
                 self.client = SimpleNamespace(_lock_state=lambda value: value)
-                self._lock_events, self._lock_inventories = {}, 0
+                self._lock_events, self._lock_inventories, self._lock_doubts = {}, 0, {}
 
             def __getattr__(self, name):
                 """Read dynamic inventories after each production update."""
@@ -215,7 +227,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         published = []
         client = SimpleNamespace(set_lock_state=AsyncMock(return_value=confirmed))
         entity = SimpleNamespace(serial="synthetic", lock_state={"state": "locked"},
-                                 coordinator=SimpleNamespace(client=client, locks={"synthetic": {}}, async_set_lock=published.append))
+                                 coordinator=doubting_coordinator(client, {"serial": "synthetic", "state": "locked"}, published))
         await command(entity, False)
         self.assertEqual(published, [confirmed])
         client.set_lock_state.side_effect = ClientError("Unknown outcome")
@@ -290,7 +302,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         update = method("coordinator.py", "EufyGatewayCoordinator", "_async_update_data", {"asyncio": asyncio, "GatewayClientError": ValueError, "UpdateFailed": RuntimeError})
         client = SimpleNamespace(**{family: AsyncMock(return_value=[{"serial": family}])
                                     for family in ("cameras", "stations", "sensors", "locks")})
-        coordinator = SimpleNamespace(client=client, data=None, _lock_events={}, _lock_inventories=0, _lock_settings_cleared={}, _sync_device_names=lambda value: None)
+        coordinator = SimpleNamespace(client=client, data=None, _lock_events={}, _lock_inventories=0, _lock_doubts={}, _lock_doubt_counts={}, _settle_lock=lambda lock: lock, _sync_device_names=lambda value: None)
         result = await update(coordinator)
         self.assertEqual(set(result), {"cameras", "stations", "sensors", "locks"})
         client.locks.return_value = []
@@ -401,10 +413,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         published = []
         client = SimpleNamespace(set_lock_setting=AsyncMock())
         entity = SimpleNamespace(serial="synthetic", setting="autoLock", lock_state=original,
-                                 coordinator=SimpleNamespace(client=client, locks={"synthetic": original}, async_set_lock=published.append,
-                                                             _lock_settings_cleared={}))
-        clear = method("coordinator.py", "EufyGatewayCoordinator", "async_clear_lock_settings", {})
-        entity.coordinator.async_clear_lock_settings = lambda serial: clear(entity.coordinator, serial)
+                                 coordinator=doubting_coordinator(client, original, published))
         for code in ("busy", "rate_limited", "unavailable", "disabled"):
             client.set_lock_setting.side_effect = ClientError(code)
             with self.assertRaises(RuntimeError):
@@ -418,7 +427,8 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(published[-1]["available"])
             self.assertNotIn("settings", published[-1])
         client.set_lock_setting.side_effect = None
-        confirmed = {**original, "settings": {"autoLock": True}}
+        now = datetime.now(timezone.utc).isoformat()
+        confirmed = {**original, "settings": {"autoLock": True, "observedAt": now, "notificationsObservedAt": now}}
         client.set_lock_setting.return_value = confirmed
         await callback(entity, True)
         self.assertEqual(published[-1], confirmed)
@@ -516,7 +526,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         published = []
         client = SimpleNamespace(set_lock_state=AsyncMock())
         entity = SimpleNamespace(serial="synthetic", lock_state=original,
-                                 coordinator=SimpleNamespace(client=client, locks={"synthetic": {}}, async_set_lock=published.append))
+                                 coordinator=doubting_coordinator(client, original, published))
         for code in ("unavailable", "busy", "rate_limited", "disabled", "refused"):
             client.set_lock_state.side_effect = ClientError(code)
             with self.assertRaises(RuntimeError):
@@ -529,7 +539,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
                 await callback(entity, False)
             self.assertEqual(published[-1]["state"], "unknown")
             self.assertFalse(published[-1]["available"])
-        confirmed = {**original, "state": "unlocked"}
+        confirmed = {**original, "state": "unlocked", "stateObservedAt": "2026-10-14T00:00:01Z"}
         client.set_lock_state.side_effect = None
         client.set_lock_state.return_value = confirmed
         await callback(entity, False)

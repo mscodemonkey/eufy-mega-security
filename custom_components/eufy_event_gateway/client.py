@@ -50,6 +50,19 @@ def lock_setting_is_current(settings: dict[str, Any], setting: str) -> bool:
     return lock_reading_is_current(settings.get(key))
 
 
+LOCK_SETTING_GROUPS = {"observedAt": ("volume", "autoLock", "autoLockDelaySeconds"),
+                       "notificationsObservedAt": ("notifications", "lockedNotifications", "unlockedNotifications")}
+
+
+def lock_fact_time(record: Any, key: str) -> datetime | None:
+    """Read one usable time from an optional record."""
+    try:
+        value = datetime.fromisoformat(record[key].replace("Z", "+00:00"))
+        return value if value.tzinfo else None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
 def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply: dict[str, Any],
                           inventory: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return a confirmed reply without undoing anything newer that arrived while it was on its way.
@@ -69,17 +82,10 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     which is the cached record unless the caller has a later one.
     """
     inventory = cached if inventory is None else inventory
-    def moment(record: Any, key: str) -> datetime | None:
-        """Read one usable time from an optional record."""
-        try:
-            value = datetime.fromisoformat(record[key].replace("Z", "+00:00"))
-            return value if value.tzinfo else None
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return None
 
     def cache_is_newer(old: Any, now: Any, new: Any, key: str) -> bool:
         """Decide between the cache and the reply for facts that share one time."""
-        old, now, new = moment(old, key), moment(now, key), moment(new, key)
+        old, now, new = lock_fact_time(old, key), lock_fact_time(now, key), lock_fact_time(new, key)
         if now and new:
             return now > new
         if now:
@@ -89,11 +95,10 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     described = ("name", "model", "stationSerial", "firmware", "readOnly", "observationSource", "controlSupported")
     merged = {key: value for key, value in reply.items() if key not in described}
     merged.update({key: inventory[key] for key in described if key in inventory})
-    now, new = moment(cached, "stateObservedAt"), moment(reply, "stateObservedAt")
+    now, new = lock_fact_time(cached, "stateObservedAt"), lock_fact_time(reply, "stateObservedAt")
     if now and new and (now > new or now == new and cached.get("available") is not True):
         merged.update({key: cached.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
-    groups = (("observedAt", "volume", "autoLock", "autoLockDelaySeconds"),
-              ("notificationsObservedAt", "notifications", "lockedNotifications", "unlockedNotifications"))
+    groups = [(key, *names) for key, names in LOCK_SETTING_GROUPS.items()]
     for keys in groups:
         if cache_is_newer(before.get("settings"), cached.get("settings"), reply.get("settings"), keys[0]):
             settings = merged.get("settings") or {key: None for group in groups for key in group}
@@ -105,23 +110,41 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     return merged
 
 
-def merge_polled_lock(before: dict[str, Any], replied: dict[str, Any], polled: dict[str, Any],
-                      settings_cleared: bool = False) -> dict[str, Any]:
-    """Combine a polled lock with the outcome of a command that ended while the poll was running.
+def doubt_lock_facts(doubt: dict[str, datetime | None], facts: tuple[str, ...], *records: dict[str, Any]) -> dict[str, datetime | None]:
+    """Remember the latest known time of each group of facts that an uncertain request put in doubt.
 
-    The poll describes the lock and decides whether it may be controlled. Readings are
-    compared by their times. An uncertain outcome left the bolt unknown or removed the
-    settings, and the poll may have read either one before the command acted, so those
-    stay as they are until the next update. ``settings_cleared`` says that a request
-    removed the settings during the poll, which the records cannot show if they were
-    already missing when it started.
+    A group is named by its own time: ``stateObservedAt`` for the bolt, ``observedAt`` or
+    ``notificationsObservedAt`` for settings. The records are everything that may show it
+    as it was before the request acted. An existing doubt never moves back.
     """
-    merged = keep_newer_lock_facts(before, replied, polled, inventory=polled)
-    if replied.get("available") is not True:
-        merged.update({key: replied.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
-    if (settings_cleared or "settings" in before) and "settings" not in replied:
-        merged.pop("settings", None)
-    return merged
+    def latest(fact: str) -> datetime | None:
+        """Find the last time that any record gives for this group."""
+        found = [lock_fact_time(record if fact == "stateObservedAt" else record.get("settings"), fact) for record in records]
+        return max((time for time in (doubt.get(fact), *found) if time), default=None)
+
+    return {**doubt, **{fact: latest(fact) for fact in facts}}
+
+
+def settle_lock_facts(lock: dict[str, Any], doubt: dict[str, datetime | None]) -> tuple[dict[str, Any], dict[str, datetime | None]]:
+    """Withhold doubted facts from a record until it has a strictly newer reading of them.
+
+    Returns the record to publish and the doubts that remain. All times come from the
+    gateway's clock. Everything else in the record, such as whether the lock may be
+    controlled, stays as reported.
+    """
+    lock, left = dict(lock), dict(doubt)
+    for fact, before in doubt.items():
+        settings = lock.get("settings")
+        time = lock_fact_time(lock if fact == "stateObservedAt" else settings, fact)
+        if time and (before is None or time > before) and (fact != "stateObservedAt" or lock.get("available") is True):
+            del left[fact]
+        elif fact == "stateObservedAt":
+            lock.update(state="unknown", available=False)
+        elif settings:
+            lock["settings"] = {**settings, **{key: None for key in LOCK_SETTING_GROUPS[fact]}, fact: None}
+    if lock.get("settings") and doubt.keys() & LOCK_SETTING_GROUPS.keys() and not any(lock["settings"].get(fact) for fact in LOCK_SETTING_GROUPS):
+        del lock["settings"]
+    return lock, left
 
 
 class GatewayClientError(Exception):

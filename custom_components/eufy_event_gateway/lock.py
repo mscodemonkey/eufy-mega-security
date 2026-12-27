@@ -151,11 +151,9 @@ class EufySmartLock(EufyLockEntity, LockEntity):
         except (GatewayClientError, asyncio.CancelledError) as error:
 
             # Unless the gateway says that nothing moved, the bolt may have, also after a cancelled request.
-            # An inventory update may have removed the lock meanwhile, and no reply may bring it back.
-            if (self.serial in self.coordinator.locks and getattr(error, "code", None)
-                    not in ("busy", "rate_limited", "unavailable", "disabled", "refused", "rejected")):
-                self.coordinator.async_set_lock({**self.lock_state, "serial": self.serial,
-                                                 "state": "unknown", "available": False})
+            # The bolt stays unknown until a reading newer than the last one from before.
+            if getattr(error, "code", None) not in ("busy", "rate_limited", "unavailable", "disabled", "refused", "rejected"):
+                self.coordinator.async_doubt_lock(self.serial, before, "stateObservedAt")
             if isinstance(error, asyncio.CancelledError):
                 raise
             raise HomeAssistantError(str(error)) from error
@@ -254,9 +252,8 @@ class EufyLockSettingEntity(EufyLockEntity):
             cancelled = isinstance(error, asyncio.CancelledError)
 
             # The gateway may still apply a cancelled change, so the old settings must not stay.
-            # A lock that was removed meanwhile stays removed.
-            if self.serial in self.coordinator.locks and (cancelled or error.code in (None, "outcome_unknown")):
-                self.coordinator.async_clear_lock_settings(self.serial)
+            if cancelled or error.code in (None, "outcome_unknown"):
+                self.coordinator.async_doubt_lock(self.serial, before, "observedAt", "notificationsObservedAt")
             if cancelled:
                 raise
             raise HomeAssistantError(str(error)) from error

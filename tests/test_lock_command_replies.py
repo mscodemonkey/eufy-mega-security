@@ -56,6 +56,8 @@ def load(file: str, classes: dict[str, set[str] | None], namespace: dict[str, An
     """Compile shipped classes or functions without framework bases, keeping only the named methods where given."""
     kept = []
     for node in ast.parse((ROOT / file).read_text()).body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "LOCK_SETTING_GROUPS":
+            kept.append(node)
         if not isinstance(node, (ast.ClassDef, ast.FunctionDef)) or node.name not in classes:
             continue
         names = classes[node.name]
@@ -123,18 +125,19 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                 raise owner.failure
             return Response()
 
-        client = load("client.py", {"lock_reading_is_current": None, "lock_setting_is_current": None, "keep_newer_lock_facts": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
+        client = load("client.py", {"lock_reading_is_current": None, "lock_setting_is_current": None, "keep_newer_lock_facts": None, "lock_fact_time": None,
+                                    "doubt_lock_facts": None, "settle_lock_facts": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
             "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "set_lock_state",
             "set_lock_setting"}},
             {"ClientError": TransportError, "ClientResponseError": TransportError, "ClientTimeout": lambda total: total,
              "quote": quote, "datetime": FrozenClock, "timezone": timezone})
-        coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock", "async_clear_lock_settings", "_apply_event"}},
-                           {"GatewayClientError": client["GatewayClientError"]})["EufyGatewayCoordinator"]()
+        coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock", "async_doubt_lock", "_settle_lock", "_apply_event"}},
+                           {name: client[name] for name in ("GatewayClientError", "doubt_lock_facts", "settle_lock_facts")})["EufyGatewayCoordinator"]()
         coordinator.client = client["GatewayClient"](SimpleNamespace(request=request), "http://synthetic")
         coordinator.cameras, coordinator.stations, coordinator.sensors = {}, {}, {}
         coordinator.locks = {lock["serial"]: dict(lock) for lock in (E30, CLASSIC, OTHER)}
         coordinator._sync_device_names, coordinator._lock_events, coordinator._lock_inventories = lambda _data: None, {}, 0
-        coordinator._lock_settings_cleared = {}
+        coordinator._lock_doubts, coordinator._lock_doubt_counts = {}, {}
         coordinator.async_set_updated_data = lambda data: setattr(coordinator, "locks", data["locks"])
         self.coordinator = coordinator
         self.error = client["GatewayClientError"]
@@ -198,7 +201,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         before = dict(self.coordinator.locks)
         for serial in ("classic", "e30"):
             for body in ({"error": "synthetic reason", "code": "outcome_unknown"}, {"error": "synthetic reason", "code": "unexpected"}, {}):
-                self.coordinator.locks = dict(before)
+                self.restore(before)
                 with self.subTest(serial=serial, body=body), self.assertRaises(RuntimeError):
                     await self.act(serial, True, 409, body)
                 self.assertEqual(self.coordinator.locks, {**before, serial: {**before[serial], "state": "unknown", "available": False}})
@@ -224,7 +227,8 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             for locked in (True, False):
                 for name, body in self.UNREADABLE.items():
                     with self.subTest(name, serial=serial, locked=locked):
-                        self.coordinator.locks, self.sent, self.reply = dict(before), [], (200, body)
+                        self.restore(before)
+                        self.sent, self.reply = [], (200, body)
                         entity = self.make_entity(serial)
                         with self.assertRaises(RuntimeError) as raised:
                             await (entity.async_lock() if locked else entity.async_unlock())
@@ -249,7 +253,8 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         """The request may have arrived even when no response starts."""
         before = dict(self.coordinator.locks)
         for failure in (TimeoutError(), TransportError(0)):
-            self.failure, self.coordinator.locks = failure, dict(before)
+            self.failure = failure
+            self.restore(before)
             with self.subTest(failure=failure), self.assertRaises(RuntimeError):
                 await self.make_entity("e30").async_lock()
             self.assertEqual(self.coordinator.locks, {**before, "e30": {**E30, "state": "unknown", "available": False}})
@@ -277,12 +282,13 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             for serial in ("e30", "classic"):
                 for locked in (True, False):
                     with self.subTest(name, serial=serial, locked=locked):
-                        self.coordinator.locks, self.sent = dict(before), []
+                        self.restore(before)
+                        self.sent = []
                         with self.assertRaises(RuntimeError) as raised:
                             await self.act(serial, locked, *reply)
                         self.assertEqual((raised.exception.__cause__.code, raised.exception.__cause__.status, len(self.sent)), ("outcome_unknown", reply[0], 1))
                         self.assertEqual(self.coordinator.locks, {**before, serial: {**before[serial], "state": "unknown", "available": False}})
-            self.coordinator.locks = dict(before)
+            self.restore(before)
             with self.subTest(name, setting="autoLock"):
                 await self.setting_fails_as_unknown("autoLock", True, reply)
 
@@ -314,7 +320,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                         await send()
                     self.assertEqual((raised.exception.__cause__.code, raised.exception.__cause__.status, len(self.sent)), ("rejected", reply[0], 1))
                     self.assertEqual(self.coordinator.locks, before)
-                    self.coordinator.locks = {serial: dict(lock) for serial, lock in before.items()}
+                    self.restore(before)
 
     async def test_named_failures_leave_the_settings_cache_alone(self) -> None:
         """Every category except an unknown outcome means that the setting did not change."""
@@ -344,7 +350,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             "missing lock": ("e30", None),
         }
         for name, (serial, lock) in cases.items():
-            self.coordinator.locks = dict(before)
+            self.restore(before)
             with self.subTest(name), self.assertRaises(RuntimeError):
                 await self.act(serial, True, 200, {"lock": lock})
             self.assertEqual(self.coordinator.locks, {**before, serial: {**before[serial], "state": "unknown", "available": False}}, name)
@@ -362,7 +368,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         for change in ({"available": False}, {"confirmation": None}, {"controlSupported": None}):
             with self.subTest(lock=change), self.assertRaises(RuntimeError):
                 await self.act("classic", True, 200, {"lock": {**good, **change}})
-        self.coordinator.locks = dict(before)
+        self.restore(before)
         for state in ("locked", "unlocked"):
             reply = self.confirmed(CLASSIC, state)
             await self.act("classic", state == "locked", 200, {"lock": reply})
@@ -392,7 +398,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                         else:
                             await self.act(serial, locked, 200, {"lock": reply})
                             self.assertEqual(self.coordinator.locks[serial]["state"], state)
-                            self.coordinator.locks = dict(before)
+                            self.restore(before)
 
     async def test_e30_commands_still_succeed_without_standalone_proof(self) -> None:
         """The E30 keeps its own confirmed readback."""
@@ -413,7 +419,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((raised.exception.__cause__.code, len(self.sent)), ("outcome_unknown", 1))
         self.assertEqual(self.coordinator.locks, {**before, serial: {**before[serial], "state": "unknown", "available": False}})
         self.assertEqual(entity.shown, [(locked, not locked), (False, False)])
-        self.coordinator.locks = before
+        self.restore(before)
 
     async def test_e30_lock_reply_marked_unavailable_is_not_success(self) -> None:
         """A matching state does not count when the gateway says that the lock is unavailable."""
@@ -449,7 +455,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                         if current:
                             await self.act(serial, locked, 200, {"lock": reply})
                             self.assertEqual(self.coordinator.locks, {**before, serial: {**lock, "state": state, "stateObservedAt": observed}})
-                            self.coordinator.locks = dict(before)
+                            self.restore(before)
                         else:
                             await self.fails_as_unknown(serial, locked, reply)
 
@@ -465,7 +471,8 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await entity.async_set_setting(True)
         self.assertEqual(self.coordinator.locks, {**before, "e30": E30})
-        self.coordinator.locks, self.reply = dict(before), (200, {"lock": {**E30, "settings": settings}})
+        self.restore(before)
+        self.reply = (200, {"lock": {**E30, "settings": settings}})
         await entity.async_set_setting(True)
         self.assertEqual(self.coordinator.locks, {**before, "e30": {**E30, "settings": settings}})
 
@@ -489,11 +496,17 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         entity.serial, entity.setting, entity.coordinator = "e30", setting, self.coordinator
         await entity.async_set_setting(value)
 
+    def restore(self, records: dict[str, Any]) -> None:
+        """Start the next case from these records, without what an earlier case put in doubt."""
+        self.coordinator.locks = {serial: dict(lock) for serial, lock in records.items()}
+        self.coordinator._lock_doubts.clear()
+
     async def setting_fails_as_unknown(self, setting: str, value: bool | int, reply: dict[str, Any] | tuple[int, Any]) -> None:
         """Check that one unconfirmed change clears only the requested lock's settings."""
         for serial, original in (("e30", E30), ("other", OTHER)):
             self.coordinator.locks[serial] = {**original, "settings": {"autoLock": False, "volume": 3}}
         before = dict(self.coordinator.locks)
+        self.restore(before)
         with self.assertRaises(RuntimeError) as raised:
             await self.change_setting(setting, value, reply)
         self.assertIsInstance(raised.exception.__cause__, self.error)
@@ -572,7 +585,8 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             for first in (True, False):
                 for status in (200, 409):
                     with self.subTest(serial=serial, first=first, status=status):
-                        self.coordinator.locks, self.sent = dict(before), []
+                        self.restore(before)
+                        self.sent = []
                         self.answered.clear()
                         FrozenClock.current = SENT
                         state = "locked" if first else "unlocked"
@@ -663,7 +677,8 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             for result, reply, error in (("success", (200, {"lock": answer}), None), ("uncertain", uncertain, RuntimeError),
                                          ("cancelled", uncertain, asyncio.CancelledError)):
                 with self.subTest(request=name, result=result):
-                    self.coordinator.locks, self.sent = dict(before), []
+                    self.restore(before)
+                    self.sent = []
                     waiting = self.while_waiting(send(reply), lambda: self.coordinator._apply_event({"locks": list(others.values())}),
                                                  cancel=result == "cancelled")
                     if error is None:
@@ -681,7 +696,8 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         for locked in (True, False):
             for age, state in ((0.5, "newer"), (5, "older")):
                 with self.subTest(locked=locked, reading=state):
-                    self.coordinator.locks, self.sent = dict(before), []
+                    self.restore(before)
+                    self.sent = []
                     self.assertTrue(self.shipped_lock_entity(self.coordinator, "classic").available)
                     update = self.reading("classic", not locked, RECEIVED - timedelta(seconds=age), name="Renamed", firmware="2")
                     del update["controlSupported"]
@@ -704,7 +720,8 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             for locked in (True, False):
                 for later in (True, False):
                     with self.subTest(serial=serial, locked=locked, later=later):
-                        self.coordinator.locks, self.sent = dict(before), []
+                        self.restore(before)
+                        self.sent = []
                         reply = self.confirmed(lock, "locked" if locked else "unlocked")
                         update = self.reading(serial, not locked, RECEIVED - timedelta(seconds=0.5 if later else 5))
                         await self.while_waiting(self.act(serial, locked, 200, {"lock": reply}), lambda: self.coordinator.async_set_lock(update))
