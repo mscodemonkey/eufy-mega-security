@@ -69,6 +69,17 @@ for (const variant of ["legacy", "v2"] as const) {
   });
 }
 
+test("legacy camera-header pictures recover with camera-only inventory", async () => {
+  let downloads = 0;
+  const result = await downloadPushSnapshot({ download: async () => {
+    ++downloads;
+    return wrapped(camera, cameraDid, "legacy");
+  } }, { pictureUrl: "https://example.invalid/private-picture", stationSerial: station, cameraSerial: camera },
+  new Map([[camera, { p2pDid: cameraDid }]]));
+  assert.deepEqual(result?.data, picture);
+  assert.equal(downloads, 1);
+});
+
 test("legacy station-header pictures keep their station identity", async () => {
   const result = await downloadPushSnapshot({ download: async () => wrapped(station, stationDid, "legacy") },
     { pictureUrl: "https://example.invalid/private-picture", stationSerial: station, cameraSerial: camera },
