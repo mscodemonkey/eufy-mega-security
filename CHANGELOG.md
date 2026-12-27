@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.328
+
+- Improve event image recovery when the picture header identifies the camera instead of its HomeBase. Reject unrelated identities.
+- Allow Home Assistant automations to select custom guard modes regardless of capitalisation when the name is unambiguous.
+- Add experimental live listening for the E340 doorbell (T8214) through HomeBase Professional S1 (T9000) with the opt-in live trial. Listening awaits hardware confirmation. Picture quality and two-way talk remain unresolved (#1150).
+- Extend experimental directional pan and tilt controls to C210 cameras (T8419) attached to HomeBase 3. Controls are off by default and physical movement remains unconfirmed (#972).
+
 ## 0.1.327
 
 - Document reporter-confirmed E340 live video through HomeBase Professional S1 using the opt-in v0.1.321 trial. Poor picture quality, live listening and two-way talk remain unresolved (#1152, #1150).
