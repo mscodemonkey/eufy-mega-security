@@ -150,6 +150,9 @@ def settle_lock_facts(lock: dict[str, Any], doubt: dict[str, datetime | None]) -
 def keep_latest_lock_facts(lock: dict[str, Any], latest: dict[str, tuple[datetime, dict[str, Any]]]) -> dict[str, Any]:
     """Replace each group of facts in a record that is older than the group published last.
 
+    A withdrawn group also stands against a record with the same time, because that is
+    the very reading that was withdrawn. Only a strictly newer one restores it.
+
     ``latest`` holds, by the name of its time, when each group was last read and what was
     published for it. A record without a time withdraws a group, so it is never older. A
     time far from this computer's clock protects nothing, or a corrected gateway clock
@@ -158,7 +161,8 @@ def keep_latest_lock_facts(lock: dict[str, Any], latest: dict[str, tuple[datetim
     lock, now = dict(lock), datetime.now(timezone.utc)
     for fact, (read, facts) in latest.items():
         time = lock_fact_time(lock if fact == "stateObservedAt" else lock.get("settings"), fact)
-        if time and time < read and abs((now - read).total_seconds()) <= 360:
+        withdrawn = facts["available"] is not True if fact == "stateObservedAt" else facts[fact] is None
+        if time and (time < read or withdrawn and time == read) and abs((now - read).total_seconds()) <= 360:
             if fact == "stateObservedAt":
                 lock.update(facts)
             else:

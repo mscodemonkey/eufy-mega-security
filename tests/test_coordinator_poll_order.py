@@ -521,22 +521,57 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
                     await self.deliver(owner, path, older)
                     self.assertEqual((owner.locks["door"]["state"], owner.locks["door"]["stateObservedAt"]), ("unlocked", self.REPLIED))
 
-    async def test_older_reading_does_not_undo_a_withdrawal(self) -> None:
-        """The gateway withdraws a reading by marking the lock unavailable, and settings by clearing their time."""
-        for path in self.PATHS:
-            with self.subTest(path):
-                newest = self.e30("unlocked", self.REPLIED)
-                owner, gate, _, sibling = self.lock_fixture(newest, [], None)
-                owner.sibling = sibling
-                gate.set()
-                await self.deliver(owner, path, newest)
-                withdrawn = {**newest, "state": "unknown", "available": False, "settings": dict.fromkeys(self.SETTINGS)}
-                await self.deliver(owner, path, withdrawn)
-                self.assertEqual(owner.locks["door"], withdrawn)
-                await self.deliver(owner, path, self.e30("locked", self.POLLED))
-                self.assertEqual(owner.locks["door"], withdrawn)
-                await self.deliver(owner, path, self.e30("locked", self.LATER))
-                self.assertEqual(owner.locks["door"], self.e30("locked", self.LATER))
+    async def test_same_or_older_reading_does_not_undo_a_withdrawal(self) -> None:
+        """The gateway withdraws a reading by marking the lock unavailable, and settings by clearing their time.
+
+        The bolt and each group of settings are withdrawn on their own, so a replay
+        restores none of those and leaves the others alone.
+        """
+        newest, older, later = (self.e30(state, moment) for state, moment in (("unlocked", self.REPLIED), ("locked", self.POLLED), ("locked", self.LATER)))
+        bolt = {"state": "unknown", "available": False, "batteryPercent": None}
+        lock_settings = dict.fromkeys(("volume", "autoLock", "autoLockDelaySeconds", "observedAt"))
+        notifications = dict.fromkeys(("notifications", "lockedNotifications", "unlockedNotifications", "notificationsObservedAt"))
+        cases = {"everything": (bolt, {**lock_settings, **notifications}), "bolt": (bolt, {}),
+                 "lock settings": ({}, lock_settings), "notifications": ({}, notifications)}
+        for name, (facts, settings) in cases.items():
+            for path in self.PATHS:
+                with self.subTest(withdrawn=name, path=path):
+                    owner, gate, _, sibling = self.lock_fixture(newest, [], None)
+                    owner.sibling = sibling
+                    gate.set()
+                    entities = [_LOCK["EufySmartLock"](owner, "door"), *(_LOCK["EufyLockSettingEntity"](owner, "door", setting)
+                                                                         for setting in ("autoLock", "notifications"))]
+                    await self.deliver(owner, path, newest)
+                    withdrawn = {**newest, **facts, "settings": {**newest["settings"], **settings}}
+                    await self.deliver(owner, path, withdrawn)
+                    shown = [entity.available for entity in entities]
+                    self.assertEqual(shown, [not facts, not facts and "autoLock" not in settings, not facts and "notifications" not in settings])
+                    for replay in self.PATHS:
+                        for record in (newest, older, newest):
+                            await self.deliver(owner, replay, record)
+                            self.assertEqual(owner.locks["door"], withdrawn)
+                            self.assertEqual([entity.available for entity in entities], shown)
+                    if path != "single update":
+                        await self.deliver(owner, path, None)
+                        await self.deliver(owner, path, newest)
+                        self.assertEqual(owner.locks["door"], withdrawn, "a removal does not make the lock forget")
+                    await self.deliver(owner, path, later)
+                    self.assertEqual(owner.locks["door"], later)
+                    self.assertEqual([entity.available for entity in entities], [True, True, True])
+
+    async def test_withdrawal_does_not_block_readings_after_a_clock_correction(self) -> None:
+        """Beyond six minutes the same time may be a new reading, so nothing is held back."""
+        for seconds in (-3_600, 3_600):
+            record = self.e30("unlocked", (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat())
+            for path in self.PATHS:
+                with self.subTest(seconds=seconds, path=path):
+                    owner, gate, _, sibling = self.lock_fixture(record, [], None)
+                    owner.sibling = sibling
+                    gate.set()
+                    await self.deliver(owner, path, {**record, "state": "unknown", "available": False, "settings": dict.fromkeys(self.SETTINGS)})
+                    for reading in (record, self.e30("locked", self.BEFORE)):
+                        await self.deliver(owner, path, reading)
+                        self.assertEqual(owner.locks["door"], reading)
 
     async def test_expired_or_impossible_time_does_not_block_readings(self) -> None:
         """A corrected gateway clock must not hide good readings for as long as the correction."""

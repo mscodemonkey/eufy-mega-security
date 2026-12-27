@@ -71,7 +71,8 @@ unique time of the request.
   newer than the last one before the command, by the gateway's clock. The same applies
   after a cancelled command.
 - Home Assistant never replaces a lock reading with an older one, whichever way it
-  arrives. A removed lock stays removed, and one that loses control stays without it.
+  arrives. A reading that the gateway has withdrawn does not come back either. A removed
+  lock stays removed, and one that loses control stays without it.
 - Commands to two locks run one after the other. A second command to the same lock
   waits up to ten seconds before it starts.
 
