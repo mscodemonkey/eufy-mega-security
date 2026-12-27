@@ -30,7 +30,7 @@ def method(file: str, owner: str, name: str, namespace: dict):
 def freshness_rules():
     """Load the shipped freshness rules that entities share with command replies."""
     tree = ast.parse((ROOT / "client.py").read_text())
-    names = ("lock_reading_is_current", "lock_setting_is_current")
+    names = ("lock_reading_is_current", "lock_setting_is_current", "keep_newer_lock_facts")
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     namespace = {"datetime": datetime, "timezone": timezone}
     exec(compile(ast.Module(body=[tree.body[1], *nodes], type_ignores=[]), "client.py", "exec"), namespace)
@@ -208,7 +208,8 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         class ClientError(Exception):
             """Stand in for the production client exception."""
 
-        command = method("lock.py", "EufySmartLock", "_set_locked", {"asyncio": asyncio, "GatewayClientError": ClientError, "HomeAssistantError": RuntimeError})
+        command = method("lock.py", "EufySmartLock", "_set_locked",
+                         {"asyncio": asyncio, "GatewayClientError": ClientError, "HomeAssistantError": RuntimeError, **freshness_rules()})
         confirmed = {"serial": "synthetic", "state": "unlocked", "available": True}
         published = []
         client = SimpleNamespace(set_lock_state=AsyncMock(return_value=confirmed))
@@ -394,7 +395,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
                 self.code = code
 
         callback = method("lock.py", "EufyLockSettingEntity", "async_set_setting",
-                          {"asyncio": asyncio, "GatewayClientError": ClientError, "HomeAssistantError": RuntimeError})
+                          {"asyncio": asyncio, "GatewayClientError": ClientError, "HomeAssistantError": RuntimeError, **freshness_rules()})
         original = {"serial": "synthetic", "state": "locked", "available": True, "settings": {"autoLock": False}}
         published = []
         client = SimpleNamespace(set_lock_setting=AsyncMock())
@@ -504,7 +505,8 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
                 super().__init__("synthetic")
                 self.code = code
 
-        callback = method("lock.py", "EufySmartLock", "_set_locked", {"asyncio": asyncio, "GatewayClientError": ClientError, "HomeAssistantError": RuntimeError})
+        callback = method("lock.py", "EufySmartLock", "_set_locked",
+                         {"asyncio": asyncio, "GatewayClientError": ClientError, "HomeAssistantError": RuntimeError, **freshness_rules()})
         original = {"serial": "synthetic", "state": "locked", "available": True,
                     "stateObservedAt": "2026-10-14T00:00:00Z", "settings": {"autoLock": False}}
         published = []

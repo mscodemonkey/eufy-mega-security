@@ -123,7 +123,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                 raise owner.failure
             return Response()
 
-        client = load("client.py", {"lock_reading_is_current": None, "lock_setting_is_current": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
+        client = load("client.py", {"lock_reading_is_current": None, "lock_setting_is_current": None, "keep_newer_lock_facts": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
             "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "set_lock_state",
             "set_lock_setting"}},
             {"ClientError": TransportError, "ClientResponseError": TransportError, "ClientTimeout": lambda total: total,
@@ -136,10 +136,14 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         coordinator.async_set_updated_data = lambda data: setattr(coordinator, "locks", data["locks"])
         self.coordinator = coordinator
         self.error = client["GatewayClientError"]
-        entities = load("lock.py", {"EufySmartLock": {"async_lock", "async_unlock", "_operate", "_set_locked"},
+        entities = load("lock.py", {"EufyLockEntity": {"lock_state"}, "EufySmartLock": {"async_lock", "async_unlock", "_operate", "_set_locked"},
                                     "EufyLockSettingEntity": {"async_set_setting"}},
-                        {"asyncio": asyncio, "GatewayClientError": self.error, "HomeAssistantError": RuntimeError})
+                        {"asyncio": asyncio, "GatewayClientError": self.error, "HomeAssistantError": RuntimeError,
+                         "keep_newer_lock_facts": client["keep_newer_lock_facts"]})
         self.entity, self.setting_entity = entities["EufySmartLock"], entities["EufyLockSettingEntity"]
+
+        # Both entities read the coordinator's current record, as they do in Home Assistant.
+        self.entity.lock_state = self.setting_entity.lock_state = entities["EufyLockEntity"].lock_state
 
     async def act(self, serial: str, locked: bool, status: int, body: Any) -> None:
         """Send one command through the entity and give it the chosen reply."""
@@ -152,7 +156,6 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         """Create one idle entity that records the indicators it shows as (locking, unlocking)."""
         entity = self.entity()
         entity.serial, entity.coordinator, entity.shown = serial, self.coordinator, []
-        entity.lock_state = self.coordinator.locks.get(serial, {})
         entity._attr_is_locking = entity._attr_is_unlocking = None
         entity.async_write_ha_state = lambda: entity.shown.append((bool(entity._attr_is_locking), bool(entity._attr_is_unlocking)))
         return entity
@@ -413,6 +416,10 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_reading_age_decides_success_as_it_does_for_the_entity(self) -> None:
         """A matching reading counts only from now back to six minutes ago, for either kind of lock."""
+
+        # The cached readings are older than every reply, so only the reply's own age decides.
+        for lock in self.coordinator.locks.values():
+            lock["stateObservedAt"] = stamp(RECEIVED - timedelta(seconds=400))
         before = dict(self.coordinator.locks)
         for serial, lock in (("e30", E30), ("classic", CLASSIC)):
             for locked in (True, False):
@@ -435,7 +442,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         self.coordinator.locks["e30"] = {**E30, "settings": {**settings, "autoLock": False}}
         before = dict(self.coordinator.locks)
         entity = self.setting_entity()
-        entity.serial, entity.setting, entity.coordinator, entity.lock_state = "e30", "autoLock", self.coordinator, before["e30"]
+        entity.serial, entity.setting, entity.coordinator = "e30", "autoLock", self.coordinator
         self.reply = (200, {"lock": {**E30, "serial": "other", "settings": settings}})
         with self.assertRaises(RuntimeError):
             await entity.async_set_setting(True)
@@ -461,7 +468,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         FrozenClock.current = SENT
         self.sent, self.reply = [], reply if isinstance(reply, tuple) else (200, {"lock": reply})
         entity = self.setting_entity()
-        entity.serial, entity.setting, entity.coordinator, entity.lock_state = "e30", setting, self.coordinator, self.coordinator.locks["e30"]
+        entity.serial, entity.setting, entity.coordinator = "e30", setting, self.coordinator
         await entity.async_set_setting(value)
 
     async def setting_fails_as_unknown(self, setting: str, value: bool | int, reply: dict[str, Any] | tuple[int, Any]) -> None:
@@ -598,7 +605,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         before = dict(self.coordinator.locks)
         self.answered.clear()
         entity = self.setting_entity()
-        entity.serial, entity.setting, entity.coordinator, entity.lock_state = "e30", "autoLock", self.coordinator, before["e30"]
+        entity.serial, entity.setting, entity.coordinator = "e30", "autoLock", self.coordinator
         running = asyncio.create_task(entity.async_set_setting(True))
         await asyncio.sleep(0)
         self.assertEqual(self.sent, [("POST", "http://synthetic/api/locks/e30/settings", {"setting": "autoLock", "value": True})])
@@ -608,6 +615,87 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             await running
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.coordinator.locks, {**before, "e30": E30})
+
+    async def while_waiting(self, request: Any, arrive: Any) -> None:
+        """Hold a reply open until something else has reached the coordinator."""
+        self.answered.clear()
+        running = asyncio.create_task(request)
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.sent), 1)
+        arrive()
+        self.answered.set()
+        await asyncio.wait_for(running, 1)
+
+    def reading(self, serial: str, locked: bool, moment: datetime, **changes: Any) -> dict[str, Any]:
+        """Author the gateway's update for a bolt reading taken at one moment."""
+        return {**self.coordinator.locks[serial], "state": "locked" if locked else "unlocked", "batteryPercent": 40,
+                "stateObservedAt": stamp(moment), **changes}
+
+    async def test_newer_opposite_reading_survives_a_late_command_reply(self) -> None:
+        """Someone moved the bolt back after the reading in the reply, so the command must not hide that."""
+        before = dict(self.coordinator.locks)
+        for serial, lock in (("e30", E30), ("classic", CLASSIC)):
+            for locked in (True, False):
+                for later in (True, False):
+                    with self.subTest(serial=serial, locked=locked, later=later):
+                        self.coordinator.locks, self.sent = dict(before), []
+                        reply = self.confirmed(lock, "locked" if locked else "unlocked")
+                        update = self.reading(serial, not locked, RECEIVED - timedelta(seconds=0.5 if later else 5))
+                        await self.while_waiting(self.act(serial, locked, 200, {"lock": reply}), lambda: self.coordinator.async_set_lock(update))
+                        expected = update if later else {key: value for key, value in reply.items() if key != "confirmation"}
+                        self.assertEqual(self.coordinator.locks, {**before, serial: expected})
+
+    async def test_newer_opposite_reading_survives_a_late_setting_reply(self) -> None:
+        """The change took effect, but the reply's bolt reading is already out of date."""
+        old = {**self.with_settings()["settings"], "autoLock": False, "observedAt": STAMP, "notificationsObservedAt": STAMP}
+        for locked in (True, False):
+            with self.subTest(locked=locked):
+                self.coordinator.locks["e30"] = {**E30, "settings": old}
+                before = dict(self.coordinator.locks)
+                reply = {**self.with_settings(autoLock=True), "state": "unlocked" if locked else "locked"}
+                update = self.reading("e30", locked, RECEIVED - timedelta(milliseconds=500))
+                self.answered.clear()
+                await self.while_waiting(self.change_setting("autoLock", True, reply), lambda: self.coordinator.async_set_lock(update))
+                self.assertEqual(self.coordinator.locks, {**before, "e30": {**update, "settings": reply["settings"]}})
+
+    async def test_each_fact_in_a_late_reply_is_compared_by_its_own_time(self) -> None:
+        """A newer group of settings or a newer event does not depend on the bolt reading's age."""
+        reply, newer = self.with_settings(autoLock=True), stamp(RECEIVED - timedelta(milliseconds=500))
+        event = {"action": "unlocked", "method": "manual", "userName": None, "receivedAt": newer}
+        settings = {**reply["settings"], "notifications": False, "notificationsObservedAt": newer, "observedAt": STAMP, "autoLock": False}
+        self.coordinator.locks["e30"] = {**E30, "settings": settings, "lastEvent": event}
+        await self.change_setting("autoLock", True, {**reply, "lastEvent": {**event, "receivedAt": STAMP}})
+        self.assertEqual(self.coordinator.locks["e30"], {**reply, "lastEvent": event, "settings": {
+            **reply["settings"], "notifications": False, "notificationsObservedAt": newer}})
+
+    async def test_reply_with_the_cached_reading_time(self) -> None:
+        """The same reading may arrive twice, but one that the gateway has withdrawn does not come back."""
+        reply = {**E30, "state": "locked", "stateObservedAt": stamp(RECEIVED - timedelta(seconds=1))}
+        for withdrawn in (False, True):
+            with self.subTest(withdrawn=withdrawn):
+                cached = {**reply, **({"state": "unknown", "available": False, "batteryPercent": None} if withdrawn else {})}
+                self.coordinator.locks["e30"] = cached
+                await self.act("e30", True, 200, {"lock": reply})
+                self.assertEqual(self.coordinator.locks["e30"], cached)
+
+    async def test_uncertain_reply_after_a_newer_reading_still_makes_the_lock_unknown(self) -> None:
+        """The command may act after that reading, so only a later one can say where the bolt is."""
+        before = dict(self.coordinator.locks)
+        update = self.reading("e30", False, RECEIVED - timedelta(milliseconds=500))
+        with self.assertRaises(RuntimeError):
+            await self.while_waiting(self.act("e30", True, 409, {"error": "synthetic", "code": "outcome_unknown"}),
+                                     lambda: self.coordinator.async_set_lock(update))
+        self.assertEqual(self.coordinator.locks, {**before, "e30": {**update, "state": "unknown", "available": False}})
+
+    async def test_uncertain_setting_reply_keeps_a_newer_bolt_reading(self) -> None:
+        """Only the settings are in doubt."""
+        self.coordinator.locks["e30"] = {**E30, "settings": {"autoLock": False}}
+        before = dict(self.coordinator.locks)
+        update = self.reading("e30", True, RECEIVED - timedelta(milliseconds=500))
+        with self.assertRaises(RuntimeError):
+            await self.while_waiting(self.change_setting("autoLock", True, (409, {"error": "synthetic", "code": "outcome_unknown"})),
+                                     lambda: self.coordinator.async_set_lock(update))
+        self.assertEqual(self.coordinator.locks, {**before, "e30": {key: value for key, value in update.items() if key != "settings"}})
 
     async def test_two_locks_can_be_asked_at_the_same_time(self) -> None:
         """Each entity guards only its own lock. The gateway decides how to order them."""

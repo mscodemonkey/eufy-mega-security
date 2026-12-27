@@ -19,7 +19,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .client import GatewayClientError, lock_reading_is_current, lock_setting_is_current
+from .client import GatewayClientError, keep_newer_lock_facts, lock_reading_is_current, lock_setting_is_current
 from .const import DOMAIN
 from .coordinator import EufyGatewayCoordinator
 
@@ -156,7 +156,7 @@ class EufySmartLock(EufyLockEntity, LockEntity):
             if isinstance(error, asyncio.CancelledError):
                 raise
             raise HomeAssistantError(str(error)) from error
-        self.coordinator.async_set_lock(state)
+        self.coordinator.async_set_lock(keep_newer_lock_facts(self.lock_state, state))
 
 
 class EufyLockBattery(EufyLockEntity, SensorEntity):
@@ -256,4 +256,4 @@ class EufyLockSettingEntity(EufyLockEntity):
             if cancelled:
                 raise
             raise HomeAssistantError(str(error)) from error
-        self.coordinator.async_set_lock(state)
+        self.coordinator.async_set_lock(keep_newer_lock_facts(self.lock_state, state))

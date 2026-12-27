@@ -50,6 +50,38 @@ def lock_setting_is_current(settings: dict[str, Any], setting: str) -> bool:
     return lock_reading_is_current(settings.get(key))
 
 
+def keep_newer_lock_facts(cached: dict[str, Any], reply: dict[str, Any]) -> dict[str, Any]:
+    """Return a confirmed reply without undoing anything newer that arrived while it was on its way.
+
+    Bolt facts, each group of settings and the last event carry their own time. All
+    of them come from the gateway's clock, so they can be compared with each other.
+    A reply wins a tie, unless the cache already says that this same bolt reading no
+    longer stands: the gateway withdraws a reading without changing its time.
+    """
+    def newer(old: Any, new: Any, *, tie: bool = False) -> bool:
+        """Compare two times, letting the reply win when either is missing or invalid."""
+        try:
+            old, new = (datetime.fromisoformat(value.replace("Z", "+00:00")) for value in (old, new))
+            return old > new or tie and old == new
+        except (TypeError, ValueError, AttributeError):
+            return False
+
+    merged = dict(reply)
+    if newer(cached.get("stateObservedAt"), reply.get("stateObservedAt"), tie=cached.get("available") is not True):
+        merged.update({key: cached.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
+    old, new = cached.get("settings"), reply.get("settings")
+    if isinstance(old, dict) and isinstance(new, dict):
+        merged["settings"] = dict(new)
+        for stamp, keys in (("observedAt", ("volume", "autoLock", "autoLockDelaySeconds")),
+                            ("notificationsObservedAt", ("notifications", "lockedNotifications", "unlockedNotifications"))):
+            if newer(old.get(stamp), new.get(stamp)):
+                merged["settings"].update({key: old.get(key) for key in (stamp, *keys)})
+    old, new = cached.get("lastEvent"), reply.get("lastEvent")
+    if isinstance(old, dict) and (not isinstance(new, dict) or newer(old.get("receivedAt"), new.get("receivedAt"))):
+        merged["lastEvent"] = old
+    return merged
+
+
 class GatewayClientError(Exception):
     """Report a gateway failure with optional HTTP status and fixed command code."""
 
