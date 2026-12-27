@@ -123,7 +123,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                 raise owner.failure
             return Response()
 
-        client = load("client.py", {"lock_reading_is_current": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
+        client = load("client.py", {"lock_reading_is_current": None, "lock_setting_is_current": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
             "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "set_lock_state",
             "set_lock_setting"}},
             {"ClientError": TransportError, "ClientResponseError": TransportError, "ClientTimeout": lambda total: total,
@@ -381,6 +381,95 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         self.coordinator.locks, self.reply = dict(before), (200, {"lock": {**E30, "settings": settings}})
         await entity.async_set_setting(True)
         self.assertEqual(self.coordinator.locks, {**before, "e30": {**E30, "settings": settings}})
+
+    # Each setting with every value that an entity can request.
+    SETTINGS = {"volume": (1, 2, 3), "autoLock": (True, False), "autoLockDelaySeconds": (30, 60, 90, 120, 150, 180, 300),
+                "notifications": (True, False), "lockedNotifications": (True, False), "unlockedNotifications": (True, False)}
+
+    @staticmethod
+    def with_settings(**changes: Any) -> dict[str, Any]:
+        """Author a complete E30 reply whose readings are current when it arrives."""
+        observed = stamp(RECEIVED - timedelta(seconds=1))
+        settings = {"volume": 2, "autoLock": True, "autoLockDelaySeconds": 60, "notifications": True, "lockedNotifications": True,
+                    "unlockedNotifications": True, "observedAt": observed, "notificationsObservedAt": observed}
+        return {**E30, "stateObservedAt": observed, "settings": {**settings, **changes}}
+
+    async def change_setting(self, setting: str, value: bool | int, lock: dict[str, Any]) -> None:
+        """Change one E30 setting through its entity and give it the chosen HTTP 200 reply."""
+        FrozenClock.current = SENT
+        self.sent, self.reply = [], (200, {"lock": lock})
+        entity = self.setting_entity()
+        entity.serial, entity.setting, entity.coordinator, entity.lock_state = "e30", setting, self.coordinator, self.coordinator.locks["e30"]
+        await entity.async_set_setting(value)
+
+    async def setting_fails_as_unknown(self, setting: str, value: bool | int, lock: dict[str, Any]) -> None:
+        """Check that one unconfirmed change clears only the requested lock's settings."""
+        for serial, original in (("e30", E30), ("other", OTHER)):
+            self.coordinator.locks[serial] = {**original, "settings": {"autoLock": False, "volume": 3}}
+        before = dict(self.coordinator.locks)
+        with self.assertRaises(RuntimeError) as raised:
+            await self.change_setting(setting, value, lock)
+        self.assertIsInstance(raised.exception.__cause__, self.error)
+        self.assertEqual(raised.exception.__cause__.code, "outcome_unknown")
+        self.assertEqual(self.sent, [("POST", "http://synthetic/api/locks/e30/settings", {"setting": setting, "value": value})])
+        self.assertEqual(self.coordinator.locks, {**before, "e30": E30})
+
+    async def test_every_setting_value_is_confirmed_by_an_exact_reply(self) -> None:
+        """The exact check must not refuse any change that the entities offer."""
+        for setting, values in self.SETTINGS.items():
+            for value in values:
+                with self.subTest(setting=setting, value=value):
+                    reply = self.with_settings(**{setting: value})
+                    before = dict(self.coordinator.locks)
+                    await self.change_setting(setting, value, reply)
+                    self.assertEqual(self.coordinator.locks, {**before, "e30": reply})
+
+    async def test_setting_reply_with_another_value_is_not_success(self) -> None:
+        """The lock answered, but kept or chose something else."""
+        for setting, values in self.SETTINGS.items():
+            for value in values:
+                for other in values:
+                    if other != value:
+                        with self.subTest(setting=setting, value=value, reported=other):
+                            await self.setting_fails_as_unknown(setting, value, self.with_settings(**{setting: other}))
+
+    async def test_setting_reply_of_another_type_is_not_success(self) -> None:
+        """An equal number, switch or text is still not the requested value."""
+        for setting, values in self.SETTINGS.items():
+            for value in values:
+                for reported in (int(value), str(value)) if type(value) is bool else (float(value), str(value), True):
+                    with self.subTest(setting=setting, value=value, reported=reported):
+                        await self.setting_fails_as_unknown(setting, value, self.with_settings(**{setting: reported}))
+
+    async def test_setting_reply_without_a_value_is_not_success(self) -> None:
+        """Neither null nor a missing field says what the lock did."""
+        for setting, values in self.SETTINGS.items():
+            for value in values:
+                with self.subTest(setting=setting, value=value):
+                    reply = self.with_settings(**{setting: None})
+                    await self.setting_fails_as_unknown(setting, value, reply)
+                    del reply["settings"][setting]
+                    await self.setting_fails_as_unknown(setting, value, reply)
+
+    async def test_setting_reply_needs_a_current_reading_of_the_same_lock(self) -> None:
+        """A matching value does not count when the setting's own entity would show as unavailable."""
+        old, future = stamp(RECEIVED - timedelta(seconds=361)), stamp(RECEIVED + timedelta(seconds=1))
+        for setting, values in self.SETTINGS.items():
+            value, reply = values[0], self.with_settings(**{setting: values[0]})
+            own, unrelated = "observedAt", "notificationsObservedAt"
+            if "otifications" in setting:
+                own, unrelated = unrelated, own
+            cases = {"unavailable": {**reply, "available": False}, "no settings": E30,
+                     "another model": {**CLASSIC, "serial": "e30", "stateObservedAt": reply["stateObservedAt"], "settings": reply["settings"]}}
+            for name, moment in (("old", old), ("future", future), ("undated", None)):
+                cases[f"{name} lock reading"] = {**reply, "stateObservedAt": moment}
+                cases[f"{name} setting reading"] = {**reply, "settings": {**reply["settings"], own: moment}}
+            for name, lock in cases.items():
+                with self.subTest(name, setting=setting):
+                    await self.setting_fails_as_unknown(setting, value, lock)
+
+            # The other group has its own age, so it does not decide.
+            await self.change_setting(setting, value, {**reply, "settings": {**reply["settings"], unrelated: None}})
 
     async def test_unknown_model_sends_nothing(self) -> None:
         """Without a model there is no way to choose the checks, so the bolt must not move."""

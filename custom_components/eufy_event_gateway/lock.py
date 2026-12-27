@@ -19,7 +19,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .client import GatewayClientError, lock_reading_is_current
+from .client import GatewayClientError, lock_reading_is_current, lock_setting_is_current
 from .const import DOMAIN
 from .coordinator import EufyGatewayCoordinator
 
@@ -237,10 +237,9 @@ class EufyLockSettingEntity(EufyLockEntity):
     @property
     def available(self) -> bool:
         """Expire device settings independently from cloud notification settings."""
-        key = "observedAt" if self.setting in ("volume", "autoLock", "autoLockDelaySeconds") else "notificationsObservedAt"
         settings = self.lock_state.get("settings")
         return (super().available and isinstance(settings, dict) and self.setting_value is not None
-                and lock_reading_is_current(settings.get(key)))
+                and lock_setting_is_current(settings, self.setting))
 
     async def async_set_setting(self, value: bool | int) -> None:
         """Publish confirmed facts; ambiguous failures and cancellation clear settings alone."""

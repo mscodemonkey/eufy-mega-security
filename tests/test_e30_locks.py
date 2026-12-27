@@ -27,13 +27,23 @@ def method(file: str, owner: str, name: str, namespace: dict):
     return namespace[name]
 
 
-def lock_reading_is_current():
-    """Load the shipped freshness rule that entities share with command replies."""
+def freshness_rules():
+    """Load the shipped freshness rules that entities share with command replies."""
     tree = ast.parse((ROOT / "client.py").read_text())
-    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "lock_reading_is_current")
+    names = ("lock_reading_is_current", "lock_setting_is_current")
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     namespace = {"datetime": datetime, "timezone": timezone}
-    exec(compile(ast.Module(body=[tree.body[1], node], type_ignores=[]), "client.py", "exec"), namespace)
-    return namespace[node.name]
+    exec(compile(ast.Module(body=[tree.body[1], *nodes], type_ignores=[]), "client.py", "exec"), namespace)
+    return {name: namespace[name] for name in names}
+
+
+class CommandError(Exception):
+    """Stand in for the client's error with its fixed category."""
+
+    def __init__(self, message, *, code=None):
+        """Keep the category that callers check."""
+        super().__init__(message)
+        self.code = code
 
 
 class E30LockTest(unittest.IsolatedAsyncioTestCase):
@@ -258,7 +268,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
             available = True
 
         namespace = {"CoordinatorEntity": Base, "EufyGatewayCoordinator": object,
-                     "Any": Any, "datetime": datetime, "lock_reading_is_current": lock_reading_is_current()}
+                     "Any": Any, "datetime": datetime, **freshness_rules()}
         exec(compile(ast.Module(body=[tree.body[1], cls], type_ignores=[]), "lock.py", "exec"), namespace)
         state = {"available": True, "stateObservedAt": datetime.now(timezone.utc).isoformat()}
         coordinator = SimpleNamespace(locks={"synthetic": state})
@@ -318,13 +328,24 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
             result = projection({**state, "settings": bad})
             self.assertEqual(result["state"], "locked")
             self.assertNotIn("settings", result)
-        command = method("client.py", "GatewayClient", "set_lock_setting", {"GatewayClientError": ValueError, "quote": quote})
-        client = SimpleNamespace(_json=AsyncMock(return_value={"lock": {**state, "settings": settings}}), _lock_state=projection)
+        command = method("client.py", "GatewayClient", "set_lock_setting",
+                         {"GatewayClientError": CommandError, "quote": quote, **freshness_rules()})
+        now = datetime.now(timezone.utc).isoformat()
+        state["stateObservedAt"] = now
+        current = {**settings, "autoLock": True, "observedAt": now}
+        client = SimpleNamespace(_json=AsyncMock(return_value={"lock": {**state, "settings": current}}), _lock_state=projection)
         await command(client, "synthetic", "autoLock", True)
         self.assertEqual(client._json.call_args.kwargs["timeout"], 100)
         client._json.return_value = {"lock": {**state, "settings": {}}}
-        with self.assertRaises(ValueError):
+        with self.assertRaises(CommandError):
             await command(client, "synthetic", "autoLock", True)
+
+        # The projection drops wrong types, but the command must not depend on that: Python treats 1 and True as equal.
+        for setting, value, reported in (("volume", 1, True), ("autoLock", True, 1), ("autoLockDelaySeconds", 60, 60.0)):
+            client._lock_state = Mock(return_value={**state, "settings": {**current, setting: reported}})
+            with self.subTest(setting=setting), self.assertRaises(CommandError) as raised:
+                await command(client, "synthetic", setting, value)
+            self.assertEqual(raised.exception.code, "outcome_unknown")
 
     async def test_delay_projection_is_optional_and_confirmations_must_match(self):
         """Version skew and malformed timers leave existing controls intact."""
@@ -338,10 +359,13 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
             result = projection({**state, "settings": {**settings, "autoLockDelaySeconds": value}})
             self.assertEqual(result["settings"]["autoLockDelaySeconds"], value if type(value) is int and 1 <= value <= 3600 else None)
             self.assertEqual(result["settings"]["volume"], 2)
-        command = method("client.py", "GatewayClient", "set_lock_setting", {"GatewayClientError": ValueError, "quote": quote})
-        client = SimpleNamespace(_json=AsyncMock(return_value={"lock": {**state, "settings": {**settings, "autoLockDelaySeconds": 60}}}), _lock_state=projection)
+        command = method("client.py", "GatewayClient", "set_lock_setting",
+                         {"GatewayClientError": CommandError, "quote": quote, **freshness_rules()})
+        now = datetime.now(timezone.utc).isoformat()
+        reply = {**state, "stateObservedAt": now, "settings": {**settings, "observedAt": now, "autoLockDelaySeconds": 60}}
+        client = SimpleNamespace(_json=AsyncMock(return_value={"lock": reply}), _lock_state=projection)
         await command(client, "synthetic", "autoLockDelaySeconds", 60)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(CommandError):
             await command(client, "synthetic", "autoLockDelaySeconds", 90)
 
     async def test_delay_select_maps_exact_choices_without_rounding(self):
@@ -416,7 +440,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
                 return self.coordinator.locks[self.serial]
 
         namespace = {"EufyLockEntity": Base, "EufyGatewayCoordinator": object, "EntityCategory": SimpleNamespace(CONFIG="config"),
-                     "datetime": datetime, "lock_reading_is_current": lock_reading_is_current()}
+                     "datetime": datetime, **freshness_rules()}
         exec(compile(ast.Module(body=[tree.body[1], cls], type_ignores=[]), "lock.py", "exec"), namespace)
         now = datetime.now(timezone.utc).isoformat()
         settings = {"autoLock": False, "notifications": True, "observedAt": now, "notificationsObservedAt": now}

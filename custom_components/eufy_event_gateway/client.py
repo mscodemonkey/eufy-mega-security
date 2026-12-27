@@ -44,6 +44,12 @@ def lock_reading_is_current(value: Any) -> bool:
     return 0 <= age <= 360
 
 
+def lock_setting_is_current(settings: dict[str, Any], setting: str) -> bool:
+    """Date a setting by its own source: the lock itself, or Eufy's cloud for notifications."""
+    key = "observedAt" if setting in ("volume", "autoLock", "autoLockDelaySeconds") else "notificationsObservedAt"
+    return lock_reading_is_current(settings.get(key))
+
+
 class GatewayClientError(Exception):
     """Report a gateway failure with optional HTTP status and fixed command code."""
 
@@ -297,19 +303,27 @@ class GatewayClient:
                 and int(sent.timestamp()) <= requested < reported <= received.timestamp())
 
     async def set_lock_setting(self, serial: str, setting: str, value: bool | int) -> dict[str, Any]:
-        """Wait for the gateway's independent setting readback, without optimistic state."""
+        """Wait for the gateway's independent setting readback, without optimistic state.
+
+        Only a current reading with exactly the requested value confirms the change.
+        The type must match too, because Python treats 1 and True as equal.
+        """
         payload = await self._json(
             f"/api/locks/{quote(serial, safe='')}/settings", method="POST",
             payload={"setting": setting, "value": value}, timeout=100, lock=True,
         )
         state = self._lock_state(payload.get("lock"))
-        raw = payload.get("lock")
-        if state["serial"] != serial:
+        if state["serial"] != serial or state["model"] != "T85F1":
             raise GatewayClientError("Gateway answered for another lock", code="outcome_unknown")
-        if not isinstance(raw, dict) or not isinstance(raw.get("settings"), dict) or "settings" not in state:
-            raise GatewayClientError("Gateway returned invalid lock settings")
-        if setting == "autoLockDelaySeconds" and state["settings"].get(setting) != value:
-            raise GatewayClientError("Gateway did not confirm the auto-lock delay")
+        settings = state.get("settings")
+        if settings is None:
+            raise GatewayClientError("Gateway returned invalid lock settings", code="outcome_unknown")
+        reported = settings.get(setting)
+        if type(reported) is not type(value) or reported != value:
+            raise GatewayClientError("Gateway did not confirm the requested lock setting", code="outcome_unknown")
+        if (state["available"] is not True or not lock_reading_is_current(state["stateObservedAt"])
+                or not lock_setting_is_current(settings, setting)):
+            raise GatewayClientError("Gateway answered without a current reading of the lock setting", code="outcome_unknown")
         return state
 
     async def refresh_lock(self, serial: str) -> dict[str, Any]:
