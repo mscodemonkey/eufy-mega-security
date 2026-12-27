@@ -876,8 +876,79 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
                         await self.deliver(owner, "poll", later)
                         self.assertEqual((owner.locks["door"]["state"], entity.available), ("locked", True))
 
+    async def test_repeated_reading_survives_a_poll_that_misdates_it(self) -> None:
+        """A poll whose time cannot be right is no withdrawal, so the reading that was just repeated stays."""
+        nothing = {"state": "unknown", "available": False, "batteryPercent": None}
+        groups = _CLIENT["LOCK_SETTING_GROUPS"]
+        reading = self.e30("unlocked", self.POLLED)
+        lever = {**{key: value for key, value in reading.items() if key != "settings"}, "model": "T85L0", "readOnly": True,
+                 "observationSource": "device_query", "keypadLockoutAt": None}
+        ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+        def misdate(record: dict[str, Any], fact: str, moment: str) -> dict[str, Any]:
+            """Return other values for one group, with a wrong time."""
+            if fact == "stateObservedAt":
+                return {**record, "state": "locked", "batteryPercent": 5, fact: moment}
+            return {**record, "settings": {**record["settings"], **dict.fromkeys(groups[fact], True), fact: moment}}
+
+        def withdraw(record: dict[str, Any], fact: str) -> dict[str, Any]:
+            """Return the record with one group withdrawn."""
+            return {**record, **nothing} if fact == "stateObservedAt" else {**record, "settings": {**record["settings"], **dict.fromkeys((*groups[fact], fact))}}
+
+        cases = [(original, facts, wrong) for original, choices in (
+            (reading, (("stateObservedAt",), *((fact,) for fact in groups), ("stateObservedAt", *groups))), (lever, (("stateObservedAt",),)))
+            for facts in choices for wrong in (ahead, "soon")]
+        for original, facts, wrong in cases:
+            for single in (True, False):
+                with self.subTest(model=original["model"], facts=facts, wrong=wrong, single=single):
+                    polled = original
+                    for fact in facts:
+                        polled = misdate(polled, fact, wrong)
+                    owner, gate, entered, sibling = self.lock_fixture(original, [polled], None)
+                    owner.sibling = sibling
+                    entity = _LOCK["EufyLockEntity"](owner, "door")
+                    switches = [_LOCK["EufyLockSettingEntity"](owner, "door", setting) for setting in ("autoLock", "notifications") if "settings" in original]
+                    task = asyncio.create_task(_NAMESPACE["_async_update_data"](owner))
+                    await asyncio.wait_for(entered.wait(), 1)
+                    _NAMESPACE["_apply_event"](owner, {"lock": dict(original)} if single else {"locks": [dict(original), sibling]})
+                    gate.set()
+                    owner.async_set_updated_data(await asyncio.wait_for(task, 1))
+                    self.assertEqual(owner.locks["door"], original)
+                    for path in self.PATHS:
+                        await self.deliver(owner, path, original)
+                        self.assertEqual(owner.locks["door"], original)
+                        self.assertTrue(all(item.available for item in (entity, *switches)))
+
+        # A genuine withdrawal in the poll still counts, also for a lock whose withdrawn time was wrong.
+        for original in (reading, lever):
+            for fact in ("stateObservedAt", *(groups if "settings" in original else ())):
+                for polled in (withdraw(original, fact), *((withdraw(misdate(original, fact, ahead), fact),) if fact == "stateObservedAt" else ())):
+                    with self.subTest("withdrawn", model=original["model"], fact=fact, time=polled["stateObservedAt"]):
+                        owner, gate, entered, sibling = self.lock_fixture(original, [polled], None)
+                        owner.sibling = sibling
+                        entity = _LOCK["EufyLockEntity"](owner, "door") if fact == "stateObservedAt" else _LOCK["EufyLockSettingEntity"](
+                            owner, "door", "autoLock" if fact == "observedAt" else "notifications")
+                        task = asyncio.create_task(_NAMESPACE["_async_update_data"](owner))
+                        await asyncio.wait_for(entered.wait(), 1)
+                        _NAMESPACE["_apply_event"](owner, {"lock": dict(original)})
+                        self.assertTrue(entity.available)
+                        gate.set()
+                        owner.async_set_updated_data(await asyncio.wait_for(task, 1))
+                        for path in self.PATHS:
+                            self.assertFalse(entity.available)
+                            await self.deliver(owner, path, original)
+                        self.assertFalse(entity.available)
+                        newer = {**original, "stateObservedAt": self.REPLIED}
+                        if fact != "stateObservedAt":
+                            newer["settings"] = {**original["settings"], fact: self.REPLIED}
+                        await self.deliver(owner, "poll", newer)
+                        self.assertTrue(entity.available)
+
     async def test_each_group_survives_a_poll_with_an_impossible_time_on_its_own(self) -> None:
-        """Only the groups that the poll misdates keep the reading that arrived meanwhile. A withdrawal still counts."""
+        """Only the group that the poll misdates keeps the reading that arrived or was repeated meanwhile.
+
+        The others accept the newer reading from the poll, and a withdrawal still counts.
+        """
         ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
         fresh, newer = self.e30("unlocked", self.POLLED), self.e30("locked", self.REPLIED)
         newer["settings"] = {**newer["settings"], "autoLock": True, "notifications": False}
@@ -892,15 +963,15 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
             """Return the record with one group replaced."""
             return {**record, **facts} if fact == "stateObservedAt" else {**record, "settings": {**record["settings"], **facts}}
 
-        for wrong in groups:
+        for wrong, start in ((wrong, start) for wrong in groups for start in (self.e30("locked", self.BEFORE), fresh)):
             for single in (True, False):
-                with self.subTest(wrong=wrong, single=single):
+                with self.subTest(wrong=wrong, single=single, repeated=start is fresh):
                     polled = change(newer, wrong, {wrong: ahead})
-                    owner, gate, entered, sibling = self.lock_fixture(self.e30("locked", self.BEFORE), [polled], None)
+                    owner, gate, entered, sibling = self.lock_fixture(start, [polled], None)
                     owner.sibling = sibling
                     task = asyncio.create_task(_NAMESPACE["_async_update_data"](owner))
                     await asyncio.wait_for(entered.wait(), 1)
-                    _NAMESPACE["_apply_event"](owner, {"lock": fresh} if single else {"locks": [fresh, sibling]})
+                    _NAMESPACE["_apply_event"](owner, {"lock": dict(fresh)} if single else {"locks": [dict(fresh), sibling]})
                     gate.set()
                     owner.async_set_updated_data(await asyncio.wait_for(task, 1))
                     expected = change(newer, wrong, part(fresh, wrong))

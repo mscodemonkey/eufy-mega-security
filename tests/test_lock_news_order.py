@@ -6,13 +6,14 @@ with one chosen order cannot cover that, so these run the shipped coordinator an
 entities through many seeded sequences and check the rules after every step:
 
 1. A shown reading is never older than one shown before, nor the one that was withdrawn.
+   A withdrawal takes effect at once, unless it is older than the reading.
 2. After a cancelled or uncertain request, what it may have changed stays withheld until
    a reading newer than any from before. An answer that was already on its way does not
    count, whether to a poll or to another request.
 3. A current reading that is newer than all of that is shown at once, and older ones do
    not take a shown reading away. A failed poll changes nothing, and an answer
    without a reading, or with an impossible time, does not take away one that arrived
-   while it was on its way.
+   while it was on its way. Only a withdrawal takes away one that was merely repeated.
 4. Only inventory decides whether the lock exists, may be controlled and what it is
    called. An update that arrives during a poll is newer than the poll.
 5. The bolt, the lock settings and the notifications each follow these rules alone, and
@@ -348,7 +349,8 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
     def arrive(self, world: World, news: dict[str, Any], single: str | None) -> None:
         """Apply one live update and check the result."""
         records = {single: news[single]} if single else news
-        expected = {serial: self.expect(world.locks[serial], record) for serial, record in records.items()}
+        expected = {serial: {**self.expect(world.locks[serial], record), **self.gone(world.locks[serial].cached, world.locks[serial].cached, record)}
+                    for serial, record in records.items()}
         shipped._NAMESPACE["_apply_event"](world.owner, {"lock": news[single]} if single else {"locks": [record for record in news.values() if record]})
         world.log.append("single update" if single else "full inventory")
         for serial, record in records.items():
@@ -389,7 +391,8 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         expected = {serial: self.expect(world.locks[serial], record if described[serial] else None) for serial, record in news.items()}
         for serial, lock in world.locks.items():
             if described[serial] and news[serial]:
-                expected[serial].update(self.meanwhile(world.before.get(serial), lock.cached, news[serial]))
+                expected[serial].update(self.gone(world.before.get(serial), lock.cached, news[serial]))
+                expected[serial].update(self.meanwhile(world.before.get(serial), lock.cached, news[serial], repeated=bool(world.during.get(serial))))
         events = [(lock, key, self.newest(world, lock, key, news[serial])) for serial, lock in world.locks.items() if described[serial] for key in lock.events]
         world.gate.set_result(news)
         world.owner.async_set_updated_data(await world.poll)
@@ -410,10 +413,30 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         return cached, answer
 
     @staticmethod
-    def meanwhile(before: dict[str, Any] | None, cached: dict[str, Any] | None, answer: dict[str, Any]) -> dict[str, datetime]:
-        """Find the shown readings that arrived while an answer was on its way that has no possible time for them."""
+    def gone(before: dict[str, Any] | None, cached: dict[str, Any] | None, answer: dict[str, Any] | None) -> dict[str, bool]:
+        """Find the shown readings that this news withdraws, marked False. It must not be older than what it withdraws."""
+        if not answer:
+            return {}
         old, new = ({fact: moment if moment and age(moment) >= -FAR else None for fact, moment in times(record).items()} for record in (before, answer))
-        return {fact: moment for fact, moment in current(cached).items() if moment and not new[fact] and (old[fact] is None or moment > old[fact])}
+        settings, result = answer.get("settings") or {}, {}
+        for fact, moment in current(cached).items():
+            withdrawn = answer["available"] is not True if fact == "stateObservedAt" else settings.get(fact) is None
+            if moment and withdrawn and (new[fact] >= moment if new[fact] else old[fact] is not None and moment <= old[fact]):
+                result[fact] = False
+        return result
+
+    @staticmethod
+    def meanwhile(before: dict[str, Any] | None, cached: dict[str, Any] | None, answer: dict[str, Any], repeated: bool) -> dict[str, datetime]:
+        """Find the shown readings that arrived while an answer was on its way that has no possible time for them.
+
+        The same reading may also be repeated meanwhile. That one gives way to a withdrawal,
+        but not to an answer that claims a reading and only has its time wrong.
+        """
+        settings = answer.get("settings") or {}
+        claimed = {fact: answer["available"] is True if fact == "stateObservedAt" else settings.get(fact) is not None for fact in FACTS}
+        old, new = ({fact: moment if moment and age(moment) >= -FAR else None for fact, moment in times(record).items()} for record in (before, answer))
+        return {fact: moment for fact, moment in current(cached).items() if moment and not new[fact]
+                and (old[fact] is None or moment > old[fact] or moment == old[fact] and repeated and claimed[fact])}
 
     async def request(self, world: World) -> None:
         """Send one lock command or settings change, one of each kind at a time."""
@@ -464,7 +487,7 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
             self.outdate_lock(request["since"], lock, request["reply"])
             if cached:
                 records = {serial: request["reply"]}
-                expected = {serial: {**self.expect(lock, request["reply"]), **self.meanwhile(request["before"], cached, request["reply"])}}
+                expected = {serial: {**self.expect(lock, request["reply"]), **self.gone(request["before"], cached, request["reply"]), **self.meanwhile(request["before"], cached, request["reply"], repeated=True)}}
             request["future"].set_result(request["reply"])
         elif outcome == "refused":
             expected = {serial: current(cached)}
@@ -535,6 +558,8 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
                 lock.shown[fact] = moment
             if expected.get(fact):
                 self.assertEqual(moment, expected[fact], f"rule 3: {fact} is missing")
+            elif expected.get(fact) is False:
+                self.assertIsNone(moment, f"rule 1: {fact} was withdrawn just now")
             usable = present[fact] if present[fact] and age(present[fact]) >= -FAR else None
             if usable:
                 lock.published[fact] = usable

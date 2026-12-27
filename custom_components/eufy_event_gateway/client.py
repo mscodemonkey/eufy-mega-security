@@ -87,7 +87,8 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     not come back with the reading that it had before. A withdrawn bolt reading keeps
     its time but is unavailable. A bolt that was never read has no time, so the rule for
     settings holds for it too. A cached reading with an impossible time gives way, and
-    one in the reply counts as no time at all.
+    one in the reply counts as no time at all. A reply that claims a reading but has no
+    usable time for it is no withdrawal, so the cached reading stays even if it is not new.
 
     A reply confirms none of the facts that describe the lock itself, such as its name
     or whether it may be controlled. Those always come from the current inventory,
@@ -97,6 +98,7 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
 
     def cache_is_newer(old: Any, now: Any, new: Any, key: str) -> bool:
         """Decide between the cache and the reply for facts that share one time."""
+        claimed = new and (new.get("available") is True if key == "stateObservedAt" else new.get(key) is not None)
         old, now, new = lock_fact_time(old, key), lock_fact_time(now, key), lock_fact_time(new, key)
         if key in ("stateObservedAt", *LOCK_SETTING_GROUPS):
             if lock_time_is_impossible(now):
@@ -105,7 +107,8 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
         if now and new:
             return now > new
         if now:
-            return old is None or now > old
+            misdated = claimed and key in ("stateObservedAt", *LOCK_SETTING_GROUPS)
+            return old is None or now > old or misdated and now == old
         return old is not None and new is not None and new <= old
 
     described = ("name", "model", "stationSerial", "firmware", "readOnly", "observationSource", "controlSupported")
