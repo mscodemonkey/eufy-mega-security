@@ -47,9 +47,17 @@ unique time of the request.
 - Proof names the same lock and the requested state, is available and authenticated,
   and carries a time strictly later than the command. Times are whole seconds, so the
   same second is not later. A missing time is never replaced by the time EMS received
-  the reading.
+  the reading, and a time later than that receipt is refused.
+- Each request of a command waits until the gateway's clock reaches the time that the
+  request carries. This can add up to a second before each one.
 - The gateway sends the proof with its answer. Home Assistant checks it again and
-  shows an error if any part is missing or wrong.
+  shows an error if any part is missing or wrong. Both of its times must also fall
+  between sending this request and receiving its reply.
+- That last check compares the gateway's clock with Home Assistant's. On one computer
+  they are the same. On separate computers, keep both set by a time server. If the
+  gateway's clock is ahead, even by a second, or behind by more than the wait before
+  its proof starts, a command that worked is reported as uncertain. There is no
+  allowance for a difference, because it would also admit earlier or future proof.
 - If the lock refuses the command, the action fails, even if auto-lock or a person
   then brings the lock to the requested state.
 - If the lock refuses and the readings before and after match, Home Assistant keeps the

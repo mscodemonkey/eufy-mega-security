@@ -19,6 +19,10 @@ from urllib.parse import quote
 ROOT = Path(__file__).parents[1] / "custom_components/eufy_event_gateway"
 NOW = datetime(2026, 12, 27, tzinfo=timezone.utc)
 STAMP = "2026-12-27T00:00:00.000Z"
+
+# A command leaves part way through a second and its reply arrives ten seconds later.
+SENT = NOW + timedelta(milliseconds=400)
+RECEIVED = SENT + timedelta(seconds=10)
 E30 = {"serial": "e30", "name": "Side door", "model": "T85F1", "state": "unlocked", "available": True,
        "batteryPercent": 75, "stateObservedAt": STAMP}
 CLASSIC = {"serial": "classic", "name": "Front door", "model": "T8520", "state": "unlocked", "available": True,
@@ -28,12 +32,24 @@ OTHER = {**CLASSIC, "serial": "other", "name": "Back door", "model": "T8502"}
 
 
 class FrozenClock(datetime):
-    """Keep every reading's age exact."""
+    """Move only when a test request is sent or answered, so every age is exact."""
+
+    current = SENT
 
     @classmethod
     def now(cls, tz: Any = None) -> datetime:
-        """Return the test's fixed time."""
-        return NOW.astimezone(tz)
+        """Return the test's current time."""
+        return cls.current.astimezone(tz)
+
+
+def seconds(moment: datetime, offset: int = 0) -> int:
+    """Return the whole Unix second of a moment, moved by some seconds, as the gateway writes it."""
+    return int(moment.timestamp()) + offset
+
+
+def stamp(moment: datetime) -> str:
+    """Write a moment as the gateway writes observation times."""
+    return moment.isoformat().replace("+00:00", "Z")
 
 
 def load(file: str, classes: dict[str, set[str] | None], namespace: dict[str, Any]) -> dict[str, Any]:
@@ -71,6 +87,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         self.failure: Exception | None = None
         self.answered = asyncio.Event()
         self.answered.set()
+        FrozenClock.current = SENT
         owner = self
 
         class Response:
@@ -82,6 +99,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
 
             async def __aenter__(self) -> Response:
                 await owner.answered.wait()
+                FrozenClock.current = RECEIVED
                 return self
 
             async def __aexit__(self, *_args: object) -> bool:
@@ -100,6 +118,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
 
         def request(verb: str, url: str, **kwargs: Any) -> Response:
             self.sent.append((verb, url, kwargs.get("json")))
+            FrozenClock.current = SENT + timedelta(milliseconds=100)
             if isinstance(owner.failure, Exception):
                 raise owner.failure
             return Response()
@@ -124,6 +143,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
 
     async def act(self, serial: str, locked: bool, status: int, body: Any) -> None:
         """Send one command through the entity and give it the chosen reply."""
+        FrozenClock.current = SENT
         self.reply = (status, body)
         entity = self.make_entity(serial)
         await (entity.async_lock() if locked else entity.async_unlock())
@@ -139,9 +159,9 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def confirmed(lock: dict[str, Any], state: str, /, **proof: Any) -> dict[str, Any]:
-        """Author a complete gateway reply for one standalone lock."""
-        return {**lock, "state": state, "confirmation": {"serial": lock["serial"], "state": state, "authenticated": True,
-                                                         "reportedAt": 1_800_000_001, "requestedAt": 1_800_000_000, **proof}}
+        """Author a complete gateway reply for one standalone lock, read just before the reply arrives."""
+        return {**lock, "state": state, "stateObservedAt": stamp(RECEIVED - timedelta(seconds=1)), "confirmation": {"serial": lock["serial"], "state": state, "authenticated": True,
+                                                         "reportedAt": seconds(SENT, 5), "requestedAt": seconds(SENT, 3), **proof}}
 
     async def test_refusal_and_unsent_commands_raise_and_keep_the_cached_state(self) -> None:
         """The gateway says that the bolt did not move, so the last reading still stands."""
@@ -250,8 +270,9 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         """Home Assistant repeats every gateway check before it reports success."""
         good = self.confirmed(CLASSIC, "locked")
         before = dict(self.coordinator.locks)
-        for change in ({"reportedAt": 1_799_999_000}, {"reportedAt": 1_800_000_000}, {"reportedAt": None}, {"reportedAt": "1800000001"},
-                       {"reportedAt": True}, {"requestedAt": None}, {"requestedAt": 0}, {"serial": "other"}, {"state": "unlocked"},
+        for change in ({"reportedAt": seconds(SENT, 2)}, {"reportedAt": seconds(SENT, 3)}, {"reportedAt": None},
+                       {"reportedAt": str(seconds(SENT, 5))}, {"reportedAt": float(seconds(SENT, 5))}, {"reportedAt": True},
+                       {"requestedAt": None}, {"requestedAt": 0}, {"serial": "other"}, {"state": "unlocked"},
                        {"authenticated": False}, {"authenticated": None}):
             with self.subTest(proof=change), self.assertRaises(RuntimeError):
                 await self.act("classic", True, 200, {"lock": self.confirmed(CLASSIC, "locked", **change)})
@@ -260,8 +281,35 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                 await self.act("classic", True, 200, {"lock": {**good, **change}})
         self.coordinator.locks = dict(before)
         for state in ("locked", "unlocked"):
-            await self.act("classic", state == "locked", 200, {"lock": self.confirmed(CLASSIC, state)})
-            self.assertEqual(self.coordinator.locks, {**before, "classic": {**CLASSIC, "state": state}})
+            reply = self.confirmed(CLASSIC, state)
+            await self.act("classic", state == "locked", 200, {"lock": reply})
+            self.assertEqual(self.coordinator.locks, {**before, "classic": {**CLASSIC, "state": state, "stateObservedAt": reply["stateObservedAt"]}})
+
+    async def test_proof_must_be_dated_between_the_request_and_its_reply(self) -> None:
+        """The reading itself is current in every case, so only the proof's own times decide."""
+        before = dict(self.coordinator.locks)
+        refused = {
+            "stale, from an earlier command": (seconds(SENT, -60), seconds(SENT, -58)),
+            "requested just before this command, read during it": (seconds(SENT, -1), seconds(SENT, 5)),
+            "future, both times": (seconds(RECEIVED, 60), seconds(RECEIVED, 62)),
+            "read just after the reply": (seconds(SENT, 3), seconds(RECEIVED, 1)),
+        }
+        accepted = {
+            "whole window": (seconds(SENT), seconds(RECEIVED)),
+            "shortest wait": (seconds(SENT), seconds(SENT, 1)),
+        }
+        for serial, lock in (("classic", CLASSIC), ("other", OTHER)):
+            for locked in (True, False):
+                state = "locked" if locked else "unlocked"
+                for name, (requested, reported) in {**refused, **accepted}.items():
+                    with self.subTest(name, serial=serial, locked=locked):
+                        reply = self.confirmed(lock, state, requestedAt=requested, reportedAt=reported)
+                        if name in refused:
+                            await self.fails_as_unknown(serial, locked, reply)
+                        else:
+                            await self.act(serial, locked, 200, {"lock": reply})
+                            self.assertEqual(self.coordinator.locks[serial]["state"], state)
+                            self.coordinator.locks = dict(before)
 
     async def test_e30_commands_still_succeed_without_standalone_proof(self) -> None:
         """The E30 keeps its own confirmed readback."""
@@ -274,6 +322,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
     async def fails_as_unknown(self, serial: str, locked: bool, lock: dict[str, Any]) -> None:
         """Send one command and check that its contradictory HTTP 200 reply clears only the requested lock."""
         before = dict(self.coordinator.locks)
+        FrozenClock.current = SENT
         self.sent, self.reply = [], (200, {"lock": lock})
         entity = self.make_entity(serial)
         with self.assertRaises(RuntimeError) as raised:
@@ -294,9 +343,9 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
     async def test_reply_without_a_dated_reading_is_not_success(self) -> None:
         """A state that was never observed cannot show what the bolt did."""
         undated = {key: value for key, value in E30.items() if key != "stateObservedAt"}
-        for stamp in (None, "", "bad", "2026-12-27T00:00:00", 1_800_000_000):
-            with self.subTest(stamp=stamp):
-                await self.fails_as_unknown("e30", True, {**E30, "state": "locked", "stateObservedAt": stamp})
+        for observed in (None, "", "bad", "2026-12-27T00:00:00", seconds(SENT, 5)):
+            with self.subTest(observed=observed):
+                await self.fails_as_unknown("e30", True, {**E30, "state": "locked", "stateObservedAt": observed})
         await self.fails_as_unknown("e30", True, {**undated, "state": "locked"})
         await self.fails_as_unknown("classic", True, {**self.confirmed(CLASSIC, "locked"), "stateObservedAt": None})
 
@@ -307,7 +356,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             for locked in (True, False):
                 for age, current in ((0, True), (360, True), (-1, False), (361, False)):
                     with self.subTest(serial=serial, locked=locked, age=age):
-                        observed = (NOW - timedelta(seconds=age)).isoformat().replace("+00:00", "Z")
+                        observed = stamp(RECEIVED - timedelta(seconds=age))
                         state = "locked" if locked else "unlocked"
                         reply = {**self.confirmed(lock, state), "stateObservedAt": observed}
                         if current:
@@ -349,6 +398,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(serial=serial, first=first, status=status):
                         self.coordinator.locks, self.sent = dict(before), []
                         self.answered.clear()
+                        FrozenClock.current = SENT
                         state = "locked" if first else "unlocked"
                         self.reply = (200, {"lock": self.confirmed(lock, state)}) if status == 200 else (409, {"error": "synthetic", "code": "refused"})
                         entity = self.make_entity(serial)
@@ -371,6 +421,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(self.coordinator.locks[serial]["state"], state if status == 200 else "unlocked")
 
                         # The entity accepts a new command once the first one has ended.
+                        FrozenClock.current = SENT
                         self.reply = (200, {"lock": self.confirmed(lock, "locked")})
                         await entity.async_lock()
                         self.assertEqual((len(self.sent), entity.shown[-1]), (2, (False, False)))

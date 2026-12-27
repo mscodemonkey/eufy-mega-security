@@ -155,6 +155,9 @@ test("a second command to the same lock waits for the rest period and reuses the
   abandoned.abort(); await assert.rejects(dropped, failure("unavailable")); assert.equal(order.length, 3, "an abandoned request sends nothing");
   const second = provider.setLockState(FRONT, false); await new Promise(resolve => setImmediate(resolve)); assert.equal(order.length, 3);
   context.mock.timers.tick(200);
+
+  // Each request then waits for the clock to reach its own time, so the clock has to run.
+  const clock = setInterval(() => context.mock.timers.tick(50), 50); context.after(() => clearInterval(clock));
   assert.equal((await second).state, "unlocked"); assert.equal(lockKeys.mock.callCount(), 1);
 });
 

@@ -260,10 +260,12 @@ class GatewayClient:
         if not isinstance(model, str):
             raise GatewayClientError("Lock model is unknown, so no command was sent", code="unavailable")
         expected = "locked" if locked else "unlocked"
+        sent = datetime.now(timezone.utc)
         payload = await self._json(
             f"/api/locks/{quote(serial, safe='')}/state", method="POST",
             payload={"locked": locked}, timeout=110, lock=True,
         )
+        received = datetime.now(timezone.utc)
         state = self._lock_state(payload.get("lock"))
         if state["serial"] != serial or state["model"] != model or state["state"] != expected:
             raise GatewayClientError("Gateway answered for another lock or state", code="outcome_unknown")
@@ -272,15 +274,18 @@ class GatewayClient:
         if model != "T85F1":
             if state.get("controlSupported") is not True:
                 raise GatewayClientError("Read-only lock observations cannot confirm a motor command", code="outcome_unknown")
-            if not self._lock_confirmed(payload["lock"], serial, expected):
+            if not self._lock_confirmed(payload["lock"], serial, expected, sent, received):
                 raise GatewayClientError("Gateway did not prove that the lock reached the requested state", code="outcome_unknown")
         return state
 
     @staticmethod
-    def _lock_confirmed(lock: dict[str, Any], serial: str, state: str) -> bool:
-        """Check the gateway's proof again: this lock, this state, authenticated and dated after the request.
+    def _lock_confirmed(lock: dict[str, Any], serial: str, state: str, sent: datetime, received: datetime) -> bool:
+        """Check the gateway's proof again: this lock, this state, authenticated and dated during this request.
 
-        Both times are whole seconds, so an equal second cannot show which came first.
+        Both proof times are whole seconds from the gateway's clock, so ``sent`` is rounded
+        down to match. The reading must still be a full second later than ``requestedAt``,
+        which puts it after this request left. The clocks must agree. There is no
+        allowance, because one would let in proof from before the request or the future.
         """
         proof = lock.get("confirmation")
         if (lock.get("serial") != serial or lock.get("state") != state or lock.get("available") is not True
@@ -288,7 +293,8 @@ class GatewayClient:
                 or proof.get("authenticated") is not True):
             return False
         reported, requested = proof.get("reportedAt"), proof.get("requestedAt")
-        return type(reported) is int and type(requested) is int and 0 < requested < reported
+        return (type(reported) is int and type(requested) is int
+                and int(sent.timestamp()) <= requested < reported <= received.timestamp())
 
     async def set_lock_setting(self, serial: str, setting: str, value: bool | int) -> dict[str, Any]:
         """Wait for the gateway's independent setting readback, without optimistic state."""

@@ -24,7 +24,7 @@ const T8502 = { device_sn: "T8502N1000000001", device_model: "T8502", device_typ
 type State = "locked" | "unlocked" | "unknown";
 
 const cases: { name: string; row?: Record<string, unknown>; later?: Record<string, unknown>; keyFails?: boolean; states?: (State | Error)[];
-  options?: Record<string, unknown>; authenticated?: boolean[]; proof?: Record<string, unknown>[]; answer?: number | null; outcome?: string; after?: State; reason?: string; userName?: string; sent: boolean }[] = [
+  options?: Record<string, unknown>; authenticated?: boolean[]; proof?: Record<string, unknown>[]; answer?: number | null; outcome?: string; after?: State; reason?: string; userName?: string; target?: "locked" | "unlocked"; sent: boolean }[] = [
   { name: "confirmed by a new reading", states: ["unlocked", "locked"], answer: 0, outcome: "confirmed", after: "locked", sent: true },
   { name: "already there", states: ["locked"], outcome: "already", after: "locked", sent: false },
   { name: "refused", states: ["unlocked", "unlocked"], answer: -110, outcome: "refused", after: "unlocked", sent: true },
@@ -40,6 +40,11 @@ const cases: { name: string; row?: Record<string, unknown>; later?: Record<strin
   { name: "matching reading without a time", states: ["unlocked", "locked"], proof: [{}, { reportedAt: undefined }], answer: 0, outcome: "unconfirmed", after: "unknown", sent: true },
   { name: "matching reading from long before the command", states: ["unlocked", "locked"], proof: [{}, { reportedAt: 1_700_000_000 }], answer: 0, outcome: "unconfirmed", after: "unknown", sent: true },
   { name: "T8502 matching reading without a time", row: T8502, states: ["unlocked", "locked"], proof: [{}, { reportedAt: undefined }], answer: 0, outcome: "unconfirmed", after: "unknown", sent: true },
+  ...[{}, T8502].flatMap(row => (["locked", "unlocked"] as const).map(target => (
+    { name: `${row === T8502 ? "T8502" : "T8520"} matching ${target} reading from the future`, row, target, states: [target === "locked" ? "unlocked" as const : "locked" as const, target],
+      proof: [{}, { reportedAt: 0xffffffff }], answer: 0, outcome: "unconfirmed", after: "unknown" as const, sent: true }))),
+  { name: "first reading from the future", states: ["unlocked"], proof: [{ reportedAt: 0xffffffff }], reason: "authenticated_reading_unavailable", sent: false },
+  { name: "already there according to a future reading", states: ["locked"], proof: [{ reportedAt: 0xffffffff }], reason: "authenticated_reading_unavailable", sent: false },
   { name: "first reading without a time", states: ["unlocked"], proof: [{ reportedAt: undefined }], reason: "authenticated_reading_unavailable", sent: false },
   { name: "already there according to another lock", states: ["locked"], proof: [{ serial: "T8520N2000000002" }], reason: "authenticated_reading_unavailable", sent: false },
   { name: "unauthenticated first reading", states: ["unlocked"], authenticated: [false], reason: "authenticated_reading_unavailable", sent: false },
@@ -81,14 +86,14 @@ for (const item of cases) test(`lock command: ${item.name}`, async context => {
   context.mock.method(FirstPartyPpcsSession.prototype, "waitUntilClosed", async () => undefined);
   context.mock.method(FirstPartyPpcsSession.prototype, "close", function(this: FirstPartyPpcsSession) { this.output.end(); });
   context.mock.method(FirstPartyPpcsSession.prototype, "readStandaloneLockStatus", async (query: { keyTime: number; serial: string }) => {
-    keyTimes.push(query.keyTime);
+    keyTimes.push(query.keyTime); assert.ok(query.keyTime <= Date.now() / 1_000, "no request is dated in the future");
     const authenticated = item.authenticated?.[reads] ?? true, proof = item.proof?.[reads] ?? {}, state = item.states![reads++]!;
     if (state instanceof Error) throw state;
     return { reportedState: state, batteryPercent: 60, physicalConfirmationRequired: true as const, protection: authenticated ? "level2" as const : "clear" as const, ...(authenticated ? { authenticated: true as const, serial: query.serial, reportedAt: query.keyTime, ...proof } : {}) };
   });
   const command = context.mock.method(FirstPartyPpcsSession.prototype, "commandStandaloneLock",
     async (identity: { userName: string; format: string; keyTime: number; publicKey: string }, _command: unknown, _sequence: number, current: () => void, sent: () => void) => {
-      keyTimes.push(identity.keyTime); commandTime = identity.keyTime; const framed = serial.startsWith("T8502");
+      keyTimes.push(identity.keyTime); commandTime = identity.keyTime; assert.ok(commandTime <= Date.now() / 1_000, "the command is not dated in the future"); const framed = serial.startsWith("T8502");
       assert.equal(identity.format, framed ? "framed" : "classic"); assert.equal(identity.publicKey === "", framed);
       assert.equal(identity.userName, item.userName ?? "Someone"); current(); sent(); return { resultCode: item.answer!, reported: false };
     });
@@ -97,14 +102,16 @@ for (const item of cases) test(`lock command: ${item.name}`, async context => {
     authenticatedLockFormats: new Set(["classic", "framed"] as const), ...item.options });
   try {
     await provider.start(new Proxy({}, { get: () => () => undefined }) as unknown as ProviderEvents);
-    const operation = provider.runLockCommandTrial(serial, "lock", new AbortController().signal);
+    const requested = item.target === "unlocked" ? "unlock" : "lock", asked = Date.now();
+    const operation = provider.runLockCommandTrial(serial, requested, new AbortController().signal);
     if (item.outcome) {
       const { confirmation, ...result } = await operation;
       if (item.outcome === "confirmed" || item.outcome === "already") {
         assert.ok(confirmation); assert.equal(confirmation.serial, serial); assert.equal(confirmation.state, "locked"); assert.equal(confirmation.authenticated, true);
         assert.ok(confirmation.reportedAt > confirmation.requestedAt && confirmation.requestedAt >= commandTime, "dated strictly after the command");
+        assert.ok(confirmation.requestedAt >= Math.floor(asked / 1_000) && confirmation.reportedAt <= Date.now() / 1_000, "dated between the request and the reply");
       } else assert.equal(confirmation, undefined);
-      assert.deepEqual(result, { command: "lock", outcome: item.outcome, before: item.states![0], after: item.after, batteryPercent: 60,
+      assert.deepEqual(result, { command: requested, outcome: item.outcome, before: item.states![0], after: item.after, batteryPercent: 60,
         resultCode: item.answer ?? null, accountRole: "owner" });
     } else await assert.rejects(operation, error => {
       assert.ok(error instanceof T85V0StatusError); if (item.reason) assert.equal(error.reason, item.reason);

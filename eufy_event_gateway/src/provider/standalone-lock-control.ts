@@ -105,16 +105,19 @@ export function lockReadingEvidence(reading: T85V0StatusSummary | null): LockSta
 
 /**
  * Accept evidence only from this lock, authenticated and dated strictly after the
- * request. Times are whole seconds, so the same second cannot show which came first.
+ * request, but not after its receipt. Times are whole seconds, so the same second
+ * as the request cannot show which came first.
  */
-export function lockEvidenceIsFresh(evidence: LockStateEvidence, serial: string, requestedAt: number): boolean {
+export function lockEvidenceIsFresh(evidence: LockStateEvidence, serial: string, requestedAt: number, receivedAt: number): boolean {
   return evidence.serial === serial && evidence.available === true && evidence.authenticated === true
-    && uint32(requestedAt) && evidence.reportedAt !== null && uint32(evidence.reportedAt) && evidence.reportedAt > requestedAt;
+    && uint32(requestedAt) && evidence.reportedAt !== null && uint32(evidence.reportedAt) && evidence.reportedAt > requestedAt
+    && uint32(receivedAt) && evidence.reportedAt <= receivedAt;
 }
 
 /** Return proof that this lock reached the state after the request, or null for anything less. */
-export function confirmLockState(evidence: LockStateEvidence, serial: string, state: "locked" | "unlocked", requestedAt: number): LockConfirmation | null {
-  return lockEvidenceIsFresh(evidence, serial, requestedAt) && evidence.state === state
+export function confirmLockState(evidence: LockStateEvidence, serial: string, state: "locked" | "unlocked", requestedAt: number,
+  receivedAt: number): LockConfirmation | null {
+  return lockEvidenceIsFresh(evidence, serial, requestedAt, receivedAt) && evidence.state === state
     ? { serial, state, authenticated: true, reportedAt: evidence.reportedAt!, requestedAt } : null;
 }
 

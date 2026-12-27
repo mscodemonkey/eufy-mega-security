@@ -1776,24 +1776,37 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         if (next > 0xffffffff || this.#lockStatusSequence >= 0xffffffff) throw new T85V0StatusError("admission", "query_counter_exhausted");
         return this.#lockStatusTime = next;
       };
+
+      // A command's requests date its proof, so each waits until the clock reaches its time and none lies in the future.
+      const reachedKeyTime = async (): Promise<number> => {
+        const next = nextKeyTime();
+        for (let wait = next * 1_000 - Date.now(); wait > 0; wait = next * 1_000 - Date.now()) {
+          await owned(() => cancellableDelay(Math.min(wait, 1_000), undefined, { signal: controller.signal }));
+        }
+        return next;
+      };
+      const seconds = (): number => Math.floor(Date.now() / 1_000);
       const sequence = ++this.#lockStatusSequence;
       if (command) {
-        const read = () => owned(() => session!.readStandaloneLockStatus({ format: standalone!, serial, accountId: device!.adminUserId!, timezone, keyTime: nextKeyTime() },
-          current, phase => { boundary = phase; if (phase === "reply" && !commandSent) mark("asked"); }));
-        const target = lockCommandTarget(command), first = await read(); mark("read");
+        const read = async (): Promise<T85V0StatusSummary> => {
+          const keyTime = await reachedKeyTime();
+          return owned(() => session!.readStandaloneLockStatus({ format: standalone!, serial, accountId: device!.adminUserId!, timezone, keyTime },
+            current, phase => { boundary = phase; if (phase === "reply" && !commandSent) mark("asked"); }));
+        };
+        const target = lockCommandTarget(command), first = await read(), firstReceivedAt = seconds(); mark("read");
         const before = first.reportedState;
         const role = accountRole ? { accountRole } : {};
 
         // If this reading would not count as proof, no later one could confirm the command, so do not move the bolt.
         const now = lockReadingEvidence(first);
-        if (!lockEvidenceIsFresh(now, serial, requestedAt)) throw new T85V0StatusError("admission", "authenticated_reading_unavailable");
+        if (!lockEvidenceIsFresh(now, serial, requestedAt, firstReceivedAt)) throw new T85V0StatusError("admission", "authenticated_reading_unavailable");
         if (before === "unknown") throw new T85V0StatusError("admission", "current_state_unknown");
-        const already = confirmLockState(now, serial, target, requestedAt);
+        const already = confirmLockState(now, serial, target, requestedAt, firstReceivedAt);
         if (already) return { command, outcome: "already", before, after: before, batteryPercent: first.batteryPercent, resultCode: null, ...role, confirmation: already };
 
         // The next step is the only one that can move the bolt.
         boundary = "command";
-        const commandTime = nextKeyTime();
+        const commandTime = await reachedKeyTime();
         const answer = await owned(() => session!.commandStandaloneLock({ format: standalone!, serial, accountId: device!.adminUserId!, shortUserId, userName,
           publicKey, keyTime: commandTime }, command, standalone === "framed" ? commandTime : 1 + Math.floor(Math.random() * 999), current, () => { commandSent = true; requestedAt = markRequest(); onDispatch?.(); }));
         mark("answered");
@@ -1811,8 +1824,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         } catch { last = null; }
 
         // Any other reading states nothing that may be published or acted on.
-        const evidence = lockReadingEvidence(last), proven = lockEvidenceIsFresh(evidence, serial, requestedAt) ? last : null;
-        const confirmation = confirmLockState(evidence, serial, target, requestedAt);
+        const evidence = lockReadingEvidence(last), receivedAt = seconds();
+        const proven = lockEvidenceIsFresh(evidence, serial, requestedAt, receivedAt) ? last : null;
+        const confirmation = confirmLockState(evidence, serial, target, requestedAt, receivedAt);
         const after = proven?.reportedState ?? "unknown", batteryPercent = proven?.batteryPercent ?? first.batteryPercent;
         const outcome = lockCommandOutcome(answer, confirmation);
 
