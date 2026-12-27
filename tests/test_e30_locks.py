@@ -214,7 +214,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         published = []
         client = SimpleNamespace(set_lock_state=AsyncMock(return_value=confirmed))
         entity = SimpleNamespace(serial="synthetic", lock_state={"state": "locked"},
-                                 coordinator=SimpleNamespace(client=client, async_set_lock=published.append))
+                                 coordinator=SimpleNamespace(client=client, locks={"synthetic": {}}, async_set_lock=published.append))
         await command(entity, False)
         self.assertEqual(published, [confirmed])
         client.set_lock_state.side_effect = ClientError("Unknown outcome")
@@ -400,7 +400,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         published = []
         client = SimpleNamespace(set_lock_setting=AsyncMock())
         entity = SimpleNamespace(serial="synthetic", setting="autoLock", lock_state=original,
-                                 coordinator=SimpleNamespace(client=client, async_set_lock=published.append))
+                                 coordinator=SimpleNamespace(client=client, locks={"synthetic": {}}, async_set_lock=published.append))
         for code in ("busy", "rate_limited", "unavailable", "disabled"):
             client.set_lock_setting.side_effect = ClientError(code)
             with self.assertRaises(RuntimeError):
@@ -512,7 +512,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
         published = []
         client = SimpleNamespace(set_lock_state=AsyncMock())
         entity = SimpleNamespace(serial="synthetic", lock_state=original,
-                                 coordinator=SimpleNamespace(client=client, async_set_lock=published.append))
+                                 coordinator=SimpleNamespace(client=client, locks={"synthetic": {}}, async_set_lock=published.append))
         for code in ("unavailable", "busy", "rate_limited", "disabled", "refused"):
             client.set_lock_state.side_effect = ClientError(code)
             with self.assertRaises(RuntimeError):

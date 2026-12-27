@@ -128,7 +128,8 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             "set_lock_setting"}},
             {"ClientError": TransportError, "ClientResponseError": TransportError, "ClientTimeout": lambda total: total,
              "quote": quote, "datetime": FrozenClock, "timezone": timezone})
-        coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock"}}, {})["EufyGatewayCoordinator"]()
+        coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock", "_apply_event"}},
+                           {"GatewayClientError": client["GatewayClientError"]})["EufyGatewayCoordinator"]()
         coordinator.client = client["GatewayClient"](SimpleNamespace(request=request), "http://synthetic")
         coordinator.cameras, coordinator.stations, coordinator.sensors = {}, {}, {}
         coordinator.locks = {lock["serial"]: dict(lock) for lock in (E30, CLASSIC, OTHER)}
@@ -631,15 +632,46 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.coordinator.locks, {**before, "e30": E30})
 
-    async def while_waiting(self, request: Any, arrive: Any) -> None:
-        """Hold a reply open until something else has reached the coordinator."""
+    async def while_waiting(self, request: Any, arrive: Any, *, cancel: bool = False) -> None:
+        """Hold a reply open until something else has reached the coordinator, then release it or cancel the request."""
         self.answered.clear()
         running = asyncio.create_task(request)
         await asyncio.sleep(0)
         self.assertEqual(len(self.sent), 1)
         arrive()
-        self.answered.set()
+        if cancel:
+            running.cancel()
+        else:
+            self.answered.set()
         await asyncio.wait_for(running, 1)
+
+    async def test_no_reply_brings_back_a_lock_that_was_removed(self) -> None:
+        """An inventory update without the lock stands, whatever becomes of the pending request."""
+        self.coordinator.locks["e30"] = {**E30, "settings": self.with_settings()["settings"]}
+        before = dict(self.coordinator.locks)
+        uncertain = (409, {"error": "synthetic", "code": "outcome_unknown"})
+        requests = {
+            (serial, name): (serial, lambda reply, serial=serial, locked=locked: self.act(serial, locked, *reply),
+                             self.confirmed(lock, "locked" if locked else "unlocked"))
+            for serial, lock in (("e30", E30), ("classic", CLASSIC)) for name, locked in (("lock", True), ("unlock", False))
+        }
+        requests["e30", "setting"] = ("e30", lambda reply: self.change_setting("autoLock", True, reply), self.with_settings(autoLock=True))
+        for name, (serial, send, answer) in requests.items():
+            others = {key: lock for key, lock in before.items() if key != serial}
+            for result, reply, error in (("success", (200, {"lock": answer}), None), ("uncertain", uncertain, RuntimeError),
+                                         ("cancelled", uncertain, asyncio.CancelledError)):
+                with self.subTest(request=name, result=result):
+                    self.coordinator.locks, self.sent = dict(before), []
+                    waiting = self.while_waiting(send(reply), lambda: self.coordinator._apply_event({"locks": list(others.values())}),
+                                                 cancel=result == "cancelled")
+                    if error is None:
+                        await waiting
+                    else:
+                        with self.assertRaises(error) as raised:
+                            await waiting
+                        if result == "uncertain":
+                            self.assertEqual(raised.exception.__cause__.code, "outcome_unknown")
+                    self.assertEqual((len(self.sent), self.coordinator.locks), (1, others))
 
     def reading(self, serial: str, locked: bool, moment: datetime, **changes: Any) -> dict[str, Any]:
         """Author the gateway's update for a bolt reading taken at one moment."""

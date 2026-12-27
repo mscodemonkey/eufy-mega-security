@@ -151,13 +151,16 @@ class EufySmartLock(EufyLockEntity, LockEntity):
         except (GatewayClientError, asyncio.CancelledError) as error:
 
             # Unless the gateway says that nothing moved, the bolt may have, also after a cancelled request.
-            if getattr(error, "code", None) not in ("busy", "rate_limited", "unavailable", "disabled", "refused", "rejected"):
+            # An inventory update may have removed the lock meanwhile, and no reply may bring it back.
+            if (self.serial in self.coordinator.locks and getattr(error, "code", None)
+                    not in ("busy", "rate_limited", "unavailable", "disabled", "refused", "rejected")):
                 self.coordinator.async_set_lock({**self.lock_state, "serial": self.serial,
                                                  "state": "unknown", "available": False})
             if isinstance(error, asyncio.CancelledError):
                 raise
             raise HomeAssistantError(str(error)) from error
-        self.coordinator.async_set_lock(keep_newer_lock_facts(before, self.lock_state, state))
+        if self.serial in self.coordinator.locks:
+            self.coordinator.async_set_lock(keep_newer_lock_facts(before, self.lock_state, state))
 
 
 class EufyLockBattery(EufyLockEntity, SensorEntity):
@@ -251,11 +254,13 @@ class EufyLockSettingEntity(EufyLockEntity):
             cancelled = isinstance(error, asyncio.CancelledError)
 
             # The gateway may still apply a cancelled change, so the old settings must not stay.
-            if cancelled or error.code in (None, "outcome_unknown"):
+            # A lock that was removed meanwhile stays removed.
+            if self.serial in self.coordinator.locks and (cancelled or error.code in (None, "outcome_unknown")):
                 state = {**self.lock_state, "serial": self.serial}
                 state.pop("settings", None)
                 self.coordinator.async_set_lock(state)
             if cancelled:
                 raise
             raise HomeAssistantError(str(error)) from error
-        self.coordinator.async_set_lock(keep_newer_lock_facts(before, self.lock_state, state))
+        if self.serial in self.coordinator.locks:
+            self.coordinator.async_set_lock(keep_newer_lock_facts(before, self.lock_state, state))
