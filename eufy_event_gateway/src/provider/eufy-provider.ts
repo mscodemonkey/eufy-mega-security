@@ -1588,6 +1588,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    * afterwards, and only that reading can confirm the command.
    */
   async runLockCommandTrial(serial: string, command: LockCommand, signal: AbortSignal, onDispatch?: () => void): Promise<LockCommandResult> {
+    this.#assertRtcPreparationIdle();
     if (!this.config.experimentalLockControl || command !== "lock" && command !== "unlock") throw new T85V0StatusError("admission", "feature_disabled");
     return await this.#lockTrial(serial, signal, command, onDispatch) as LockCommandResult;
   }
