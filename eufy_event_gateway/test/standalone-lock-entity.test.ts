@@ -100,6 +100,23 @@ test("control needs the option, and reported state does not", async context => {
   await assert.rejects(provider.setLockState(FRONT, true), failure("unavailable")); assert.deepEqual(order, []);
 });
 
+test("a guest or another member gets no control and sends nothing", async context => {
+  const rows = [row(FRONT, { member: { ...member, member_type: 0 } }), row(BACK, { member: { ...member, member_user_id: "other" } })];
+  const { provider, order, latest } = await house(context, {}, { rows });
+  for (const serial of [FRONT, BACK]) {
+    assert.equal(latest(serial)?.state, "unlocked"); assert.equal(latest(serial)?.controlSupported, undefined);
+    for (const locked of [true, false]) await assert.rejects(provider.setLockState(serial, locked), failure("unavailable"));
+  }
+  assert.deepEqual(order, []);
+});
+
+test("a membership reduced to guest after startup sends nothing", async context => {
+  const rows = [row(FRONT)], { provider, order, latest } = await house(context, {}, { rows });
+  assert.equal(latest(FRONT)?.controlSupported, true);
+  rows[0] = row(FRONT, { member: { ...member, member_type: 0 } });
+  await assert.rejects(provider.setLockState(FRONT, true), failure("unavailable")); assert.deepEqual(order, []);
+});
+
 test("a confirmed command publishes the lock's own reading after one short cloud check", async context => {
   const { provider, inventory, lockKeys, latest } = await house(context, { [FRONT]: ["unlocked", "locked"] });
   assert.equal(latest(FRONT)?.controlSupported, true); assert.equal(latest(FRONT)?.readOnly, true);

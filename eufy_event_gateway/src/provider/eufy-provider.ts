@@ -41,7 +41,7 @@ import { eventPictureUrl } from "./event-picture-url.js";
 import { ppcsQueryEvidenceSummary } from "../stream/ppcs-query-trace.js";
 import { T85V0StatusError, t85v0StatusFailureSummary, validT85V0StatusIdentity, type T85V0AdmissionReason, type LockAccountRole, type T85V0StatusBoundary, type T85V0StatusSummary } from "./t85v0-status.js";
 import { lockCommandTarget, validLockCommandIdentity, type LockCommand, type LockCommandResult } from "./standalone-lock-control.js";
-import { framedLockFirmwareSupported, lockAccountRole, lockTimezone, STANDALONE_LOCK_CHANNEL, standaloneLockFormat } from "./standalone-lock-status.js";
+import { framedLockFirmwareSupported, lockAccountRole, lockRoleMayOperate, lockTimezone, STANDALONE_LOCK_CHANNEL, standaloneLockFormat } from "./standalone-lock-status.js";
 import { LocalMotionCollector, LocalMotionError, type LocalMotionSummary } from "../stream/local-motion-trial.js";
 import { C31IndexError, validateC31IndexWindow, type C31IndexSummary, type C31IndexWindow } from "../stream/c31-recording-index.js";
 import type { E30LockSettingChange, SmartLockState } from "../domain/types.js";
@@ -1705,7 +1705,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
           : this.config.username.split("@")[0] || "Home Assistant";
       }
       if (reason) throw new T85V0StatusError("admission", reason);
-      if (command && accountRole !== "admin" && accountRole !== "owner") throw new T85V0StatusError("admission", "administrator_required");
+      if (command && !lockRoleMayOperate(accountRole)) throw new T85V0StatusError("admission", "administrator_required");
       if (command && !/^[a-f0-9]{4}$/i.test(shortUserId)) {
         throw new T85V0StatusError("admission", shortUserId ? "member_number_unusable" : "member_number_missing");
       }

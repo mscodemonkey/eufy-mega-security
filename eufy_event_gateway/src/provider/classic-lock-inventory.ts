@@ -5,7 +5,7 @@
  */
 import type { MegaDevice } from "../mega/types.js";
 import type { SmartLockState } from "../domain/types.js";
-import { framedLockFirmwareSupported, lockAccountRole, standaloneLockFormat } from "./standalone-lock-status.js";
+import { framedLockFirmwareSupported, lockAccountRole, lockRoleMayOperate, standaloneLockFormat } from "./standalone-lock-status.js";
 
 /** Eufy's cloud can take about two minutes to repeat a change that EMS has already read from the lock. */
 const DIRECT_READING_HOLD_MILLISECONDS = 180_000;
@@ -63,7 +63,7 @@ export function standaloneLockControllable(row: MegaDevice, authenticated: (user
   const format = standaloneLockFormat({ serial: row.device_sn, model: row.device_model ?? "", deviceType: row.device_type ?? null });
   if (!format || format === "framed" && !framedLockFirmwareSupported(row.main_sw_version ?? null)) return false;
   const role = lockAccountRole({ memberType: row.member?.member_type ?? null, memberUserId: row.member?.member_user_id ?? null }, authenticated);
-  return role === "admin" || role === "owner";
+  return lockRoleMayOperate(role);
 }
 
 /** A state that EMS read from the lock itself, with the local time of that reading. */

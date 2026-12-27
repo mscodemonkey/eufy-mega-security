@@ -28,7 +28,7 @@ const consent = { method: "POST", headers: { "content-type": "application/json" 
 /** Run one gateway while presenting the chosen peer address to its real access check. */
 async function serve(context: TestContext, address: string, run: (url: string, calls: string[], failNext: () => void) => Promise<void>, control = false): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "lock-check-")), calls: string[] = [], state = new GatewayState();
-  let fail: false | "detail" | "unknown" = false;
+  let fail = false;
   context.mock.method(process.stderr, "write", () => true);
   const emit = Server.prototype.emit;
   context.mock.method(Server.prototype, "emit", function (this: Server, event: string, ...values: unknown[]) {
@@ -41,14 +41,10 @@ async function serve(context: TestContext, address: string, run: (url: string, c
     calls.push(serial);
     if (fail) throw new T85V0StatusError("rejected", undefined, "reply", undefined, { accountRole: "guest", deviceCode: -110 });
     return { reportedState: "locked", batteryPercent: 80, physicalConfirmationRequired: true, accountRole: "admin", protection: "clear" };
-  }, runLockCommandTrial: async (serial: string, command: string) => {
-    calls.push(`${command}:${serial}`);
-    if (fail) throw fail === "detail" ? new T85V0StatusError("cancelled", undefined, "command", undefined, { commandSent: true }) : Error("private");
-    return { command, outcome: "confirmed", before: "unlocked", after: "locked", resultCode: 0, accountRole: "admin" };
-  } } as unknown as CameraProvider;
+  }, setLockState: async (serial: string) => { calls.push(`command:${serial}`); throw Error("The page must never operate a lock"); } } as unknown as CameraProvider;
   const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: token, experimentalModelControls: true, experimentalLockControl: control }, state,
     new SnapshotStore(directory), { hasActiveSession: () => false } as unknown as LiveStreamManager, provider, null);
-  try { await server.listen(); await run(`http://127.0.0.1:${server.port}`, calls, () => { fail = fail ? "unknown" : "detail"; }); }
+  try { await server.listen(); await run(`http://127.0.0.1:${server.port}`, calls, () => { fail = true; }); }
   finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
 }
 
@@ -94,36 +90,15 @@ test("an empty inventory explains what to do and offers no button", () => {
   assert.match(page, /experimental_model_controls/); assert.doesNotMatch(page, /<script>|id="run"/);
 });
 
-const command = (value: unknown) => ({ ...consent, body: JSON.stringify(value) });
-
-test("commands need their own option, a supported lock, the open door confirmation and Home Assistant", async context => {
-  const lockNow = command({ command: "lock", atOpenDoorWithKey: true });
+test("the page stays read-only when lock control is on", async context => {
+  const attempt = { ...consent, body: JSON.stringify({ command: "lock", atOpenDoorWithKey: true }) };
   await serve(context, "172.30.32.2", async (url, calls) => {
-    assert.doesNotMatch(await (await fetch(`${url}/lock-check`)).text(), /data-command/);
-    assert.equal((await fetch(`${url}/lock-check/command/front`, lockNow)).status, 404); assert.deepEqual(calls, []);
-  });
-  context.mock.restoreAll();
-  await serve(context, "192.168.1.20", async (url, calls) => {
-    assert.equal((await fetch(`${url}/lock-check/command/front`, lockNow)).status, 403); assert.deepEqual(calls, []);
-  }, true);
-  context.mock.restoreAll();
-  await serve(context, "172.30.32.2", async (url, calls, failNext) => {
     const page = await (await fetch(`${url}/lock-check`)).text();
-    assert.match(page, /data-command="unlock"/); assert.doesNotMatch(page, /id="ready"[^>]*checked/);
-    for (const [path, init, status] of [["e30", lockNow, 404], ["other", lockNow, 404], ["front", {}, 404], ["front", command({ command: "lock" }), 400],
-      ["front", command({ command: "open", atOpenDoorWithKey: true }), 400], ["front", command({ command: "lock", atOpenDoorWithKey: true, extra: 1 }), 400]] as const) {
-      assert.equal((await fetch(`${url}/lock-check/command/${path}`, init)).status, status);
-    }
+    assert.match(page, /id="run"/); assert.doesNotMatch(page, /Lock now|Unlock now|data-command|lock-check\/command/);
+    for (const path of ["command/front", "command/back", "state/front"]) assert.equal((await fetch(`${url}/lock-check/${path}`, attempt)).status, 404);
+    assert.equal((await fetch(`${url}/lock-check/run/front`, attempt)).status, 400);
+    assert.equal((await fetch(`${url}/api/locks/front/state`, { ...consent, body: JSON.stringify({ locked: true }) })).status, 401);
     assert.deepEqual(calls, []);
-    assert.deepEqual(await (await fetch(`${url}/lock-check/command/front`, lockNow)).json(),
-      { command: "lock", outcome: "confirmed", before: "unlocked", after: "locked", resultCode: 0 });
-    for (const summary of ["stage=cancelled boundary=command command_sent=true", "stage=session"]) {
-      failNext();
-      const failed = await (await fetch(`${url}/lock-check/command/front`, lockNow)).json() as Record<string, unknown>;
-      assert.deepEqual([failed.summary, failed.commandSent], [summary, true]);
-    }
-    assert.equal((await fetch(`${url}/lock-check/command/back`, command({ command: "unlock", atOpenDoorWithKey: true }))).status, 409);
-    assert.deepEqual(calls, ["lock:front", "lock:front", "lock:front", "unlock:back"]);
   }, true);
 });
 

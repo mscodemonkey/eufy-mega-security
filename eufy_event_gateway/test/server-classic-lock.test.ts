@@ -64,13 +64,14 @@ for (const read of [false, true]) for (const motor of [false, true]) {
 test("a controllable reported lock accepts only state commands, and only with its own option", async () => {
   const lock: SmartLockState = { serial: "ours", name: "Fixture", model: "T8520", state: "unlocked", available: true, batteryPercent: 70,
     stateObservedAt: new Date().toISOString(), readOnly: true, observationSource: "cloud_inventory", controlSupported: true };
-  for (const control of [true, false]) {
+  for (const [models, option] of [[true, true], [true, false], [false, true], [false, false]] as const) {
+    const control = models && option;
     const directory = await mkdtemp(join(tmpdir(), "classic-http-")), state = new GatewayState(), calls: unknown[] = [];
     state.replaceLocks([lock]);
     const provider = { setLockState: async (serial: string, locked: boolean) => {
       calls.push([serial, locked]); if (!locked) throw new E30LockError("refused"); return { ...lock, state: "locked" };
     } } as unknown as CameraProvider;
-    const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture", experimentalModelControls: true, experimentalLockControl: control },
+    const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture", experimentalModelControls: models, experimentalLockControl: option },
       state, new SnapshotStore(directory), {} as LiveStreamManager, provider, null);
     try {
       await server.listen();

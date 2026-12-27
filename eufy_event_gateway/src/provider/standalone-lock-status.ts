@@ -87,6 +87,14 @@ export function lockAccountRole(device: { readonly memberType?: number | null; r
   return device.memberType === 2 ? "owner" : device.memberType === 1 ? "admin" : device.memberType === 0 ? "guest" : "unknown";
 }
 
+/**
+ * Decide which memberships may operate a lock. This is the only place that
+ * holds the rule. Guests, other members and unknown roles are always refused.
+ */
+export function lockRoleMayOperate(role: LockAccountRole | undefined): boolean {
+  return role === "owner" || role === "admin";
+}
+
 /** Build the single read this query describes. The framed sequence may be corrected once by the lock. */
 export function buildStandaloneLockStatusQuery(query: StandaloneLockQuery, sequence: number, unixTime: number): Buffer {
   if (!validT85V0StatusIdentity(identity(query))) throw new T85V0StatusError("admission");

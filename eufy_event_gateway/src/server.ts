@@ -374,43 +374,12 @@ export class GatewayServer {
   }
 
   /**
-   * Run one lock or unlock command after its own confirmation. Closing the page
-   * cancels steps not yet taken, but cannot recall a command already sent.
-   */
-  async #lockCommandTrial(request: IncomingMessage, response: ServerResponse, url: URL, serial: string): Promise<void> {
-    if (url.search) return json(response, 400, { stage: "admission" });
-    if ((request.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase() !== "application/json") return json(response, 415, { stage: "admission" });
-    let body: Record<string, unknown>;
-    try { body = await readJson(request); } catch { return json(response, 400, { stage: "admission" }); }
-    if (Object.keys(body).length !== 2 || body.atOpenDoorWithKey !== true || body.command !== "lock" && body.command !== "unlock") {
-      return json(response, 400, { stage: "admission" });
-    }
-    if (this.#recordingIndexJobs.size || this.#nvrTrialJobs.size) return json(response, 409, { stage: "busy" });
-    const controller = new AbortController(); this.#recordingIndexJobs.add(controller);
-    const deadline = setTimeout(() => controller.abort(), 105_000);
-    const abort = (): void => { if (!response.writableEnded) controller.abort(); };
-    response.once("close", abort);
-    try {
-      const result = await this.provider.runLockCommandTrial!(serial, body.command, controller.signal);
-      json(response, 200, { command: result.command, outcome: result.outcome, before: result.before, after: result.after, resultCode: result.resultCode });
-    } catch (error) {
-      const failure = error instanceof T85V0StatusError ? error : new T85V0StatusError(controller.signal.aborted ? "cancelled" : "session");
-      const summary = t85v0StatusFailureSummary(failure);
-      logger.warn("lock_command_trial_failed", summary);
-
-      // An unexpected failure carries no detail, so the page must assume the bolt may have moved.
-      if (!response.destroyed) json(response, 409, { stage: failure.stage, summary, commandSent: failure.detail?.commandSent ?? failure.stage !== "admission" });
-    } finally {
-      controller.abort(); clearTimeout(deadline); response.removeListener("close", abort); this.#recordingIndexJobs.delete(controller);
-    }
-  }
-
-  /**
    * Serve the lock check to people who opened the app through Home Assistant.
    *
    * Home Assistant signs the person in and forwards the request from the
    * Supervisor's fixed address, so no gateway token has to be revealed. Any other
-   * source is refused, because this port also listens on the local network.
+   * source is refused, because this port also listens on the local network. It
+   * offers only the read, because that sign-in does not establish who may operate a lock.
    */
   async #lockCheck(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
     response.setHeader("cache-control", "no-store");
@@ -419,16 +388,7 @@ export class GatewayServer {
       return html(response, 403, "<!doctype html><title>Lock check</title><p>Open this page from the app's Open Web UI button in Home Assistant.</p>");
     }
     const locks = this.state.listLocks().filter(lock => lock.readOnly && ["T8520", "T8520J11", "T8520S", "T8502"].includes(lock.model));
-    const controls = this.config.apiToken !== null && this.config.experimentalModelControls && this.config.experimentalLockControl
-      && this.provider.runLockCommandTrial !== undefined;
-    if (url.pathname === "/lock-check" && request.method === "GET") return html(response, 200, lockCheckPage(locks, controls));
-    if (url.pathname.startsWith("/lock-check/command/")) {
-      const target = decodeURIComponent(url.pathname.slice("/lock-check/command/".length));
-      if (request.method !== "POST" || !controls || !locks.some(lock => lock.serial === target)) {
-        return json(response, 404, { stage: "admission" });
-      }
-      return await this.#lockCommandTrial(request, response, url, target);
-    }
+    if (url.pathname === "/lock-check" && request.method === "GET") return html(response, 200, lockCheckPage(locks));
     const serial = url.pathname.startsWith("/lock-check/run/") ? decodeURIComponent(url.pathname.slice("/lock-check/run/".length)) : "";
     if (request.method !== "POST" || !locks.some(lock => lock.serial === serial)) return json(response, 404, { stage: "admission" });
     return await this.#lockStatusTrial(request, response, url, serial, true);
