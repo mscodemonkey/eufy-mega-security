@@ -303,6 +303,33 @@ def _streaming_quality_modes(camera: dict[str, Any]) -> dict[int, str]:
     return modes
 
 
+class _GuardModeOptions(list[str]):
+    """Expose canonical labels for one station snapshot to Home Assistant.
+
+    Membership also accepts case variants of validated custom titles so the
+    select service can dispatch them without changing published options.
+    """
+
+    def __init__(self, labels: dict[int, str]) -> None:
+        """Index account-defined titles after shared collision validation."""
+        super().__init__(labels.values())
+        self._custom = {
+            label.casefold(): mode
+            for mode, label in labels.items()
+            if mode in (3, 4, 5) and label != GUARD_MODES[mode]
+        }
+
+    def __contains__(self, option: object) -> bool:
+        """Accept canonical tokens and unambiguous custom title variants."""
+        return super().__contains__(option) or (
+            isinstance(option, str) and self.custom_mode(option) is not None
+        )
+
+    def custom_mode(self, option: str) -> int | None:
+        """Resolve a custom title without changing whitespace or state spelling."""
+        return self._custom.get(option.casefold())
+
+
 class EufyGuardModeSelect(EufyStationEntity, SelectEntity):
     """Expose the configured Eufy policy for one HomeBase.
 
@@ -321,7 +348,7 @@ class EufyGuardModeSelect(EufyStationEntity, SelectEntity):
     @property
     def options(self) -> list[str]:
         """Return built-in tokens plus confirmed account-defined custom names."""
-        return list(guard_mode_options(self.station).values())
+        return _GuardModeOptions(guard_mode_options(self.station))
 
     @property
     def current_option(self) -> str | None:
@@ -333,6 +360,8 @@ class EufyGuardModeSelect(EufyStationEntity, SelectEntity):
         """Set a guard policy and publish it only after gateway confirmation."""
         labels = guard_mode_options(self.station)
         mode = next((value for value, label in labels.items() if label == option), None)
+        if mode is None:
+            mode = _GuardModeOptions(labels).custom_mode(option)
         if mode is None:
             mode = next(
                 (value for value, label in GUARD_MODES.items() if label == option), None

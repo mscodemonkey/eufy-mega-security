@@ -1,17 +1,21 @@
-"""Exercise guard-mode select mapping without importing Home Assistant.
+"""Exercise guard-mode mapping and Home Assistant select service dispatch.
 
-Synthetic coordinator state drives the production select class and shared
-label helper. The test owns no account, registry, transport or hardware state.
+Mapping tests own inert entity boundaries. The service test owns a temporary
+Home Assistant instance and a synthetic coordinator consumed by the production
+select platform. No test contacts an account, gateway or physical station.
 """
 
 from __future__ import annotations
 
 import ast
+from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, ClassVar
 import unicodedata
 import unittest
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 
 ROOT = Path(__file__).parents[1] / "custom_components/eufy_event_gateway"
@@ -79,11 +83,12 @@ class GuardModeSelectTest(unittest.IsolatedAsyncioTestCase):
             node for node in helper_tree.body if isinstance(node, ast.FunctionDef)
         ]
         select_tree = ast.parse((ROOT / "select.py").read_text())
-        select_class = next(
+        select_classes = [
             node
             for node in select_tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "EufyGuardModeSelect"
-        )
+            if isinstance(node, ast.ClassDef)
+            and node.name in {"_GuardModeOptions", "EufyGuardModeSelect"}
+        ]
         namespace = {
             "Any": Any,
             "ClassVar": ClassVar,
@@ -105,7 +110,7 @@ class GuardModeSelectTest(unittest.IsolatedAsyncioTestCase):
         )
         exec(
             compile(
-                ast.Module(body=[select_class], type_ignores=[]),
+                ast.Module(body=select_classes, type_ignores=[]),
                 str(ROOT / "select.py"),
                 "exec",
             ),
@@ -139,6 +144,30 @@ class GuardModeSelectTest(unittest.IsolatedAsyncioTestCase):
         await self.select.async_select_option("geofencing")
         self.assertEqual(self.sent_modes, [3, 47])
 
+    async def test_only_custom_titles_accept_case_variants(self) -> None:
+        """Keep built-in and unnamed custom tokens exact at the entity boundary."""
+        self.assertIn("garden", self.select.options)
+        self.assertNotIn("garden", list(self.select.options))
+        for option in ("HOME", "CUSTOM_2", "Garden "):
+            self.assertNotIn(option, self.select.options)
+            with self.assertRaises(HomeAssistantError):
+                await self.select.async_select_option(option)
+        self.assertEqual(self.sent_modes, [])
+        await self.select.async_select_option("garden")
+        self.assertEqual(self.sent_modes, [3])
+
+    async def test_colliding_custom_titles_have_no_alias(self) -> None:
+        """Reject ambiguous titles before issuing a gateway command."""
+        self.select.coordinator.stations["station"]["guardModeNames"] = {
+            "3": "Lighting",
+            "4": "lighting",
+        }
+        for option in ("Lighting", "lighting"):
+            self.assertNotIn(option, self.select.options)
+            with self.assertRaises(HomeAssistantError):
+                await self.select.async_select_option(option)
+        self.assertEqual(self.sent_modes, [])
+
     async def test_unknown_option_and_gateway_failure_remain_visible(self) -> None:
         """Reject unknown labels and wrap validated client failures."""
         with self.assertRaises(HomeAssistantError):
@@ -161,6 +190,160 @@ class GuardModeSelectTest(unittest.IsolatedAsyncioTestCase):
         source = (ROOT / "guard_mode_options.py").read_text()
         self.assertNotIn("logger", source.casefold())
         self.assertNotIn("logging", source.casefold())
+
+
+@unittest.skipUnless(find_spec("homeassistant") is not None, "Requires Home Assistant")
+class GuardModeServiceTest(unittest.IsolatedAsyncioTestCase):
+    """Exercise production registration and real Home Assistant select services.
+
+    Each test owns a temporary service registry and synthetic station inventory.
+    Only the mocked gateway can confirm a command.
+    """
+
+    async def test_guard_mode_service(self) -> None:
+        """Check capability filtering, service validation and confirmed spelling."""
+        from homeassistant import bootstrap
+        from homeassistant.exceptions import HomeAssistantError as ServiceError
+        from homeassistant.helpers.entity_component import EntityComponent
+        from homeassistant.setup import async_setup_component
+
+        from custom_components.eufy_event_gateway.select import (
+            EufyGuardModeSelect,
+            async_setup_entry,
+        )
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        Path(directory.name, "configuration.yaml").write_text("homeassistant: {}\n")
+        components = []
+        original_setup = EntityComponent.async_setup
+
+        async def capture_setup(component, config):
+            if component.domain == "select":
+                components.append(component)
+            return await original_setup(component, config)
+
+        runtime_config = getattr(bootstrap, "RuntimeConfig", None)
+        if runtime_config is None:
+            from homeassistant.runner import RuntimeConfig
+
+            runtime_config = RuntimeConfig
+
+        # Bootstrap may load the select component before explicit setup.
+        with patch.object(EntityComponent, "async_setup", capture_setup):
+            hass = await bootstrap.async_setup_hass(
+                runtime_config(config_dir=directory.name, skip_pip=True)
+            )
+            self.assertIsNotNone(hass)
+            self.addAsyncCleanup(hass.async_stop)
+            if not hass.is_running:
+                await hass.async_start()
+            self.assertTrue(await async_setup_component(hass, "select", {}))
+        self.assertEqual(len(components), 1)
+
+        station = {
+            "serial": "dev1",
+            "guardMode": 1,
+            "guardModeNames": {"3": "Lighting"},
+            "guardModeControlSupported": True,
+        }
+        unsupported = {
+            **station,
+            "serial": "dev2",
+            "guardModeControlSupported": False,
+        }
+        write = AsyncMock(return_value={**station, "guardMode": 3})
+        coordinator = SimpleNamespace(
+            hass=hass,
+            client=SimpleNamespace(set_station_guard_mode=write),
+            stations={"dev1": station, "dev2": unsupported},
+            cameras={},
+            locks={},
+            config_entry=None,
+            last_update_success=True,
+            async_add_listener=Mock(return_value=Mock()),
+            async_request_refresh=AsyncMock(),
+        )
+        entry = SimpleNamespace(
+            entry_id="test1",
+            runtime_data=SimpleNamespace(coordinator=coordinator),
+            async_on_unload=Mock(),
+        )
+        registered = []
+        await async_setup_entry(hass, entry, registered.extend)
+        self.assertEqual(len(registered), 1)
+        entity = registered[0]
+        self.assertIsInstance(entity, EufyGuardModeSelect)
+        self.assertEqual(entity.serial, "dev1")
+        entity.entity_id = "select.dev1_guard_mode"
+
+        def confirm(response: dict[str, Any]) -> None:
+            coordinator.stations[response["serial"]] = response
+            entity.async_write_ha_state()
+
+        coordinator.async_set_station = confirm
+        await components[0].async_add_entities(registered)
+        await hass.async_block_till_done()
+        self.assertIsNotNone(hass.states.get(entity.entity_id))
+        self.assertEqual(hass.states.get(entity.entity_id).state, "home")
+        write.assert_not_called()
+
+        async def select(option: str) -> None:
+            await hass.services.async_call(
+                "select",
+                "select_option",
+                {"entity_id": entity.entity_id, "option": option},
+                blocking=True,
+            )
+            await hass.async_block_till_done()
+
+        async def assert_rejected(option: str) -> None:
+            with self.assertRaises(ServiceError, msg=option):
+                await select(option)
+            write.assert_not_called()
+            self.assertEqual(hass.states.get(entity.entity_id).state, "home")
+
+        canonical = list(entity.options)
+        self.assertEqual(canonical.count("Lighting"), 1)
+        self.assertNotIn("lighting", canonical)
+        dispatch = AsyncMock(wraps=entity.async_select_option)
+
+        # Restore ordinary membership to isolate validation before dispatch.
+        with (
+            patch.object(entity, "async_select_option", dispatch),
+            patch.object(
+                type(entity), "options", new_callable=PropertyMock, return_value=canonical
+            ),
+        ):
+            await assert_rejected("lighting")
+            dispatch.assert_not_called()
+            await select("Lighting")
+            dispatch.assert_awaited_once()
+            write.assert_called_once_with("dev1", 3)
+            write.assert_awaited_once_with("dev1", 3)
+            self.assertEqual(hass.states.get(entity.entity_id).state, "Lighting")
+
+        for option in ("Lighting", "lighting"):
+            with self.subTest(option=option):
+                confirm(station)
+                write.reset_mock()
+                self.assertEqual(hass.states.get(entity.entity_id).state, "home")
+                await select(option)
+                write.assert_called_once_with("dev1", 3)
+                write.assert_awaited_once_with("dev1", 3)
+                state = hass.states.get(entity.entity_id)
+                self.assertEqual(state.state, "Lighting")
+                self.assertEqual(list(state.attributes["options"]), canonical)
+                self.assertEqual(coordinator.stations["dev2"], unsupported)
+
+        confirm(station)
+        write.reset_mock()
+        for option in ("HOME", "Away", "CUSTOM_2", "Lighting ", "Unknown title"):
+            await assert_rejected(option)
+
+        confirm({**station, "guardModeNames": {"3": "Lighting", "4": "lighting"}})
+        for option in ("Lighting", "lighting"):
+            await assert_rejected(option)
 
 
 if __name__ == "__main__":
