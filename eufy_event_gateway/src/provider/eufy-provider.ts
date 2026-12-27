@@ -1053,11 +1053,17 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     }
     let result: LockCommandResult, state: SmartLockState | null = null;
 
+    // From here the bolt may move, so a cloud value that arrives before the result must not show the old state as current.
+    const dispatched = (): void => {
+      this.#directLockReadings.set(serial, { state: "unknown", batteryPercent: null, readAt: Date.now() });
+      onDispatch?.();
+    };
+
     // Publish as soon as the lock has answered. Closing the connection takes time, and a change meanwhile must count as later.
     const onResult = ({ after, batteryPercent }: LockCommandResult): void => {
       state = this.#publishStandaloneLock(serial, { state: after, batteryPercent, readAt: Date.now() });
     };
-    try { result = await this.runLockCommandTrial(serial, locked ? "lock" : "unlock", signal ?? new AbortController().signal, onDispatch, onResult); }
+    try { result = await this.runLockCommandTrial(serial, locked ? "lock" : "unlock", signal ?? new AbortController().signal, dispatched, onResult); }
     catch (error) {
       const failure = error instanceof T85V0StatusError ? error : new T85V0StatusError("session");
       logger.warn("lock_command_failed", t85v0StatusFailureSummary(failure));

@@ -270,3 +270,18 @@ for (const [locked, first, old, moved] of [[true, "unlocked", "3", "4"], [false,
     assert.equal(latest(FRONT)?.state, first);
   });
 }
+
+test("a cloud value that arrives while a command runs does not show the old state as current", async context => {
+  const rows = [reported("4", Date.now() - 600_000)], answer = Promise.withResolvers<void>(), sending = Promise.withResolvers<void>();
+  const { provider, inventory, latest, push } = await house(context, { [FRONT]: ["locked", "unlocked"] }, { rows });
+  context.mock.method(FirstPartyPpcsSession.prototype, "commandStandaloneLock",
+    async (_identity: unknown, _command: string, _sequence: number, _current: () => void, sent: () => void) => {
+      sent(); sending.resolve(); await answer.promise; return { resultCode: 0, reported: true };
+    });
+  const pending = provider.setLockState(FRONT, false); await sending.promise;
+  assert.equal(latest(FRONT)?.state, "locked", "sending a command alone publishes nothing");
+  await readCloudAgain(push, inventory);
+  assert.equal(latest(FRONT)?.state, "unknown"); assert.equal(latest(FRONT)?.available, false); assert.equal(latest(FRONT)?.controlSupported, true);
+  answer.resolve();
+  assert.equal((await pending).state, "unlocked"); assert.equal(latest(FRONT)?.state, "unlocked"); assert.equal(latest(FRONT)?.available, true);
+});

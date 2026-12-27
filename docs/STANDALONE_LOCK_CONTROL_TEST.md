@@ -67,7 +67,9 @@ unique time of the request.
 - If the result is uncertain, Home Assistant shows an error, and the lock is
   unavailable. The gateway keeps it unknown until the lock is read again, Eufy's cloud
   has a value stamped later, or three minutes have passed. An older cloud value does
-  not end this sooner.
+  not end this sooner. Home Assistant also ignores any reading that is not strictly
+  newer than the last one before the command, by the gateway's clock. The same applies
+  after a cancelled command.
 - Commands to two locks run one after the other. A second command to the same lock
   waits up to ten seconds before it starts.
 
