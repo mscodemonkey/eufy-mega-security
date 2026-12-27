@@ -1,4 +1,7 @@
-/** Synthetic pan/tilt route fixtures never contact or move a real camera. */
+/**
+ * Exercises provider admission and directional controllers with synthetic inventory.
+ * Each test owns its mocked sessions and transport, preventing live camera access.
+ */
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { MegaClient } from "../src/mega/client.js";
@@ -9,7 +12,9 @@ import { HomeBasePpcsSession } from "../src/stream/homebase-ppcs.js";
 import type { ProviderEvents } from "../src/provider/provider.js";
 import type { CameraIdentity } from "../src/domain/types.js";
 import type { PpcsControlTransport } from "../src/stream/pan-tilt-controller.js";
-import { T8410 } from "../src/stream/t8410-pan-tilt.js";
+import { T8410, T8419HomeBase } from "../src/stream/t8410-pan-tilt.js";
+import { parseMegaInventory } from "../src/provider/inventory-normalization.js";
+import { panTiltDevice } from "../src/provider/pan-tilt-registry.js";
 
 function receipt(channel = 2, result = 0) {
   const header = Buffer.alloc(16); header.writeUInt16LE(1700, 4); header[12] = channel; header[14] = 1;
@@ -83,8 +88,10 @@ test("lost movement receipts time out without replay", async context => {
   context.mock.timers.tick(10_000); await pending; assert.equal(sends, 1); controller.close();
 });
 
-async function fixture(context: TestContext, mode = "ready", c210 = false) {
+async function fixture(context: TestContext, mode = "ready", c210: boolean | "homebase" = false) {
   const owner = "synthetic-owner";
+  const attachedC210 = c210 === "homebase";
+  const standalone = mode === "standalone" || c210 === true;
   let authenticatedSession = 0;
   const cameras = new Map<string, CameraIdentity>(), sessions: FirstPartyPpcsSession[] = [];
   const network = context.mock.method(globalThis, "fetch", async () => { throw Error("Network forbidden"); });
@@ -94,15 +101,15 @@ async function fixture(context: TestContext, mode = "ready", c210 = false) {
     const captured = authenticatedSession;
     return () => captured === authenticatedSession;
   });
-  context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (id: string) => mode !== "guest" && id === "synthetic-owner");
+  context.mock.method(MegaClient.prototype, "isAuthenticatedUser", (id: string) => !attachedC210 && mode !== "guest" && id === owner);
   context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [
     { device_sn: "base", device_model: mode === "hb2" ? "T8001" : "T8030", device_type: mode === "peer-type" ? 17 : 18, category: "eufy_security",
       p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic", member: { admin_user_id: owner } },
     ...["camera", "other"].map((serial, index) => ({ device_sn: serial, device_model: c210 ? "T8419" : mode === "model" ? "T8413" : "T8410",
       device_type: c210 ? mode === "type" ? 10008 : 10009 : mode === "type" ? 30 : 31,
-      category: "eufy_security", parent_sn: mode === "standalone" || c210 && mode !== "attached" ? serial : "base",
-      device_channel: mode === "channel" ? 255 : c210 ? 0 : mode === "duplicate-channel" ? 2 : index + 2, p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic",
-      member: { admin_user_id: owner }, params: [] })),
+      category: "eufy_security", parent_sn: standalone ? serial : mode === "missing-parent" ? "base2" : "base",
+      device_channel: mode === "channel" ? 255 : standalone && c210 ? 0 : mode === "duplicate-channel" ? 2 : index + (attachedC210 ? 4 : 2), p2p_did: "TEST-12345678-TEST", p2p_conn: "synthetic",
+      member: { admin_user_id: mode === "mismatched-admin" ? "owner2" : owner }, params: [] })),
   ] }));
   context.mock.method(MegaClient.prototype, "dskKeys", async () => mode === "no-dsk" ? {} : ({
     base: { key: "synthetic", expiresAt: null }, camera: { key: "synthetic", expiresAt: null }, other: { key: "synthetic", expiresAt: null },
@@ -340,7 +347,70 @@ for (const borrowed of [false, true]) test(`authenticated-session replacement pr
 });
 
 
-for (const mode of ["attached", "type", "channel", "guest", "disabled", "no-auth", "no-dsk"]) {
+test("HomeBase T8419 rejects an otherwise qualified peer with a different serial", () => {
+  const member = { admin_user_id: "owner1" };
+  const [device, peer] = parseMegaInventory({ devices: [
+    { device_sn: "dev1", device_model: "T8419", device_type: 10009, category: "eufy_security",
+      parent_sn: "base1", device_channel: 4, member, params: [] },
+    { device_sn: "base1", device_model: "T8030", device_type: 18, category: "eufy_security",
+      member, params: [] },
+  ] });
+  assert.ok(device && peer);
+  const route = { homeBaseAttached: true, peer };
+  assert.equal(panTiltDevice(device, route), T8419HomeBase);
+  assert.equal(panTiltDevice(device, { ...route, peer: { ...peer, serial: "base2" } }), null);
+});
+
+for (const mode of ["type", "channel", "duplicate-channel", "missing-parent", "mismatched-admin", "peer-type", "hb2", "signed-out", "disabled", "no-auth", "no-dsk"]) {
+  test(`Shared HomeBase T8419 excludes ${mode}`, async context => {
+    const f = await fixture(context, mode, "homebase");
+    assert.notEqual(f.cameras.get("camera")?.directionalPanControlSupported, true);
+    await assert.rejects(f.provider.panCamera("camera", "left"), /unavailable|unknown|not found/i);
+    assert.equal(f.sessions.length, 0);
+  });
+}
+
+for (const [serial, expected, sibling] of [["camera", 4, 5], ["other", 5, 4]] as const) {
+  test(`Shared HomeBase T8419 targets only ${serial} and checks its receipt`, async context => {
+    const f = await fixture(context, "guest", "homebase");
+    let sends = 0;
+    context.mock.method(FirstPartyPpcsSession.prototype, "movePanTilt", async (
+      ...[direction, current, create, channel]: Parameters<FirstPartyPpcsSession["movePanTilt"]>
+    ) => {
+      assert.equal(channel, expected);
+      const controller = create({
+        isConnected: () => true,
+        decodeResult: () => { throw Error("Unexpected standalone receipt decoder"); },
+        sendJson: async (command, value, target, check) => {
+          check();
+          sends++;
+          assert.equal(command, 1700);
+          assert.equal(target, expected);
+          const body = JSON.parse(value);
+          assert.deepEqual(body, { commandType: 6030, data: {
+            cmd_type: 1, rotate_type: 2, transaction: body.data.transaction,
+          } });
+          assert.match(body.data.transaction, /^\d{13}$/);
+          const unrelated = receipt(sibling);
+          assert.equal(controller.handleFrame(unrelated.header, unrelated.payload, 0), false);
+          const result = receipt(expected);
+          assert.equal(controller.handleFrame(result.header, result.payload, 2), false);
+          assert.equal(controller.handleFrame(result.header, result.payload, 0), true);
+        },
+      });
+      try { await controller.movePanTilt(direction, current); }
+      finally { controller.close(); }
+    });
+    assert.equal(f.cameras.get(serial)?.directionalPanControlSupported, true);
+    assert.equal(f.cameras.get(serial)?.presetPositionControlSupported, false);
+    await f.provider.panCamera(serial, "right");
+    assert.equal(sends, 1);
+    assert.equal(f.sessions.length, 1);
+    assert.equal(f.closes.mock.callCount(), 1);
+  });
+}
+
+for (const mode of ["type", "channel", "guest", "disabled", "no-auth", "no-dsk"]) {
   test(`Standalone T8419 excludes ${mode}`, async context => {
     const f = await fixture(context, mode, true);
     assert.notEqual(f.cameras.get("camera")?.directionalPanControlSupported, true);
