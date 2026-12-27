@@ -43,7 +43,7 @@ const aac = (() => {
   return result.stdout.subarray(0, size);
 })();
 
-async function fixture(audio: boolean, slowKeyframe = false) {
+async function fixture(audio: boolean, slowKeyframe = false, cameraType = 301) {
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(server, 'listening');
   const port = (server.address() as { port: number }).port;
@@ -63,7 +63,7 @@ async function fixture(audio: boolean, slowKeyframe = false) {
       const assembled = receiver.push(event.data, Math.floor(performance.now()));
       if (assembled.status !== 'complete') return;
       const request = nvrApplication(assembled.frame), body = JSON.parse(request.payload.toString());
-      const rows = [{ sn: 'synthetic-camera', ch: 3, dev_type: 301 }, { sn: 'synthetic-next', ch: 8, dev_type: 303 }];
+      const rows = [{ sn: 'synthetic-camera', ch: 3, dev_type: cameraType }, { sn: 'synthetic-next', ch: 8, dev_type: 303 }];
       const response = body.cmd === 9100
         ? application(1351, request.segment, Buffer.from(JSON.stringify({ cmd: 9100, payload: { dev_list: rows } })))
         : application(1350, request.segment, Buffer.alloc(4));
@@ -125,7 +125,7 @@ async function fixture(audio: boolean, slowKeyframe = false) {
   const audioOutputs: (PassThrough | undefined)[] = [];
   const audioBytes: Buffer[] = [];
   const firstPictures: (number | undefined)[] = [];
-  const session = new NvrRtcSession({ station: 'synthetic-station', camera: 'synthetic-camera', channel: 3, cameraType: 301, sensor: 1, audio,
+  const session = new NvrRtcSession({ station: 'synthetic-station', camera: 'synthetic-camera', channel: 3, cameraType, sensor: cameraType === 94 ? 0 : 1, audio,
     administrator: 'synthetic-administrator', context: { host: 'security-smart-ie.eufylife.com', region: 'IE', authToken: 'synthetic-token', gtoken: 'synthetic-gtoken', sign: 'synthetic-sign' },
     signal: new AbortController().signal, current: () => true, maximumLifetimeMilliseconds: null,
     ready: (output, _codec, sound) => {
@@ -191,14 +191,34 @@ test('audio completing while a keyframe is still arriving neither fills the reor
   } finally { await value.close(); }
 });
 
-test('a camera without admitted audio asks for none and ignores audio frames', { timeout: 30000 }, async () => {
-  const value = await fixture(false);
+test('E340 listening ignores early audio and rejects the damaged third AAC frame', { timeout: 30000 }, async () => {
+  const value = await fixture(true, false, 94);
+  try {
+    await value.started();
+    assert.deepEqual(value.starts, [{ channel: 3, audio: 3 }]);
+    assert.deepEqual(value.firstPictures, [0]);
+    assert.ok(value.session.stats.ignoredAudio >= 1);
+    assert.equal(value.session.stats.rejectedAudio, 1);
+    assert.ok(value.audioBytes.length > 0);
+    for (const chunk of value.audioBytes) {
+      assert.ok(chunk.equals(aac));
+      const timestamp = sourceTime(chunk);
+      assert.ok(timestamp !== undefined && timestamp > 1_790_000_000_064);
+      assert.notEqual(timestamp, 1_790_000_000_192);
+    }
+  } finally { await value.close(); }
+});
+
+for (const cameraType of [301, 94]) test(`camera type ${cameraType} without admitted audio ignores audio frames`, { timeout: 30000 }, async () => {
+  const value = await fixture(false, false, cameraType);
   try {
     await value.session.start();
     for (let attempt = 0; attempt < 500 && value.session.stats.ignoredAudio < 3; attempt++) await new Promise(resolve => setTimeout(resolve, 20));
     assert.deepEqual(value.starts, [{ channel: 3, audio: -1 }]);
     assert.deepEqual(value.audioOutputs, [undefined]);
+    assert.ok(value.session.stats.ignoredAudio >= 3);
     assert.equal(value.session.stats.audio, 0);
+    assert.equal(value.audioBytes.length, 0);
   } finally { await value.close(); }
 });
 

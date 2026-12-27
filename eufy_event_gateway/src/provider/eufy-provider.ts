@@ -632,11 +632,24 @@ export function supportsCameraLiveAudio(
  */
 const NVR_LIVE_AUDIO_MODELS: readonly (readonly [string, number])[] = [["T8E00", 301], ["T8416", 104], ["T8214", 94], ["T8P10", 303]];
 
-/** Admit NVR live audio only for an exact model and type proven on hardware, behind a T8N00. */
-export function nvrLiveAudioAdmitted(device: Pick<MegaInventoryDevice, "model" | "deviceType">,
+/** Identify the receive-only S1 trial whose playback still needs hardware confirmation. */
+function experimentalS1Audio(device: Pick<MegaInventoryDevice, "model" | "deviceType">,
   station: Pick<MegaInventoryDevice, "model" | "deviceType"> | undefined): boolean {
-  return station?.model === "T8N00" && station.deviceType === 300
-    && NVR_LIVE_AUDIO_MODELS.some(([model, type]) => model === device.model && type === device.deviceType);
+  return device.model === "T8214" && device.deviceType === 94
+    && station?.model === "T9000" && station.deviceType === 27;
+}
+
+/**
+ * Preserve established NVR listening and require normal live admission for S1.
+ * Diagnostic, state and history requests must never request an audio channel.
+ */
+export function nvrLiveAudioAdmitted(device: Pick<MegaInventoryDevice, "model" | "deviceType">,
+  station: Pick<MegaInventoryDevice, "model" | "deviceType"> | undefined, normalLiveAdmitted = false,
+  session?: { diagnostic: boolean; stateOnly: boolean; historyOnly?: boolean }): boolean {
+  if (session?.diagnostic || session?.stateOnly || session?.historyOnly) return false;
+  return (normalLiveAdmitted && experimentalS1Audio(device, station))
+    || (station?.model === "T8N00" && station.deviceType === 300
+      && NVR_LIVE_AUDIO_MODELS.some(([model, type]) => model === device.model && type === device.deviceType));
 }
 
 /** Admit preset movement only on the exact SoloCam direct or HomeBase route proven by saved target scenes. */
@@ -2230,8 +2243,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       careMonitor: false, preferenceRanges: {}, carePreferences: {},
       supportedDetections: ["motion", "person", "stranger", "pet", "vehicle", "dog", "crying", "sound", "packageDelivered", "packageTaken", "packageStranded"],
       streamingQualityControlSupported: !!profile && values.quality !== null, storedRecordingsSupported: false,
-      liveAudioSupported: this.#normalNvrLiveBinding(device, station) && nvrLiveAudioAdmitted(device, station),
-      liveAudioExperimental: false,
+      liveAudioSupported: this.#normalNvrLiveBinding(device, station) && nvrLiveAudioAdmitted(device, station, true),
+      liveAudioExperimental: this.#normalNvrLiveBinding(device, station) && experimentalS1Audio(device, station),
       talkbackSupported: false, liveTalkbackSupported: false, liveTalkbackEnabled: false, enableControlSupported: false, motionDetectionControlSupported: false,
       guardModeControlSupported: false, guardModeRefreshSupported: false, nightVisionControlSupported: !!profile && values.night !== null,
       autoNightVisionControlSupported: false, cameraLightControlSupported: false, experimentalLightControlSupported: false, experimentalQuickResponseSupported: false,
@@ -3067,7 +3080,8 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       cameraType: entry.device.deviceType!, sensor: this.#nvrSource(entry),
       liveControls: !entry.diagnostic && this.#nvrLiveAdmitted(entry.device, entry.station),
       panReceiptOnly: this.#nvrProfile(entry.device)?.panReceiptOnly === true,
-      audio: !entry.diagnostic && !entry.stateOnly && nvrLiveAudioAdmitted(entry.device, entry.station),
+      audio: nvrLiveAudioAdmitted(entry.device, entry.station,
+        this.#normalNvrLiveBinding(entry.device, entry.station), entry),
       signal: entry.controller.signal, current,
       ...(!entry.diagnostic && !entry.stateOnly && entry.station.model === "T8N00" && entry.station.deviceType === 300 ? {
         onEffectiveMode: (observation: NvrEffectiveModeObservation | null): void => {
@@ -7300,8 +7314,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       nvrLayoutLenses: this.#nvrLayoutLenses(device),
       ...(device.model === "T85V0" && device.deviceType === 203 || nvrLive || this.config.experimentalT8420Live && device.model === "T8420" && device.deviceType === 3
         && route?.homeBaseAttached === false ? { startupSnapshotSupported: false } : {}),
-      liveAudioExperimental: supportsExperimentalHb2LiveAudio(device, route, isPpcsStreamSupported(device, this.#devices, dskPeerSerials)),
-      liveAudioSupported: nvrLive ? nvrLiveAudioAdmitted(device, this.#devices.get(device.parentSerial))
+      liveAudioExperimental: nvrLive ? experimentalS1Audio(device, this.#devices.get(device.parentSerial))
+        : supportsExperimentalHb2LiveAudio(device, route, isPpcsStreamSupported(device, this.#devices, dskPeerSerials)),
+      liveAudioSupported: nvrLive ? nvrLiveAudioAdmitted(device, this.#devices.get(device.parentSerial), nvrLive)
         : supportsCameraLiveAudio(device, route, isPpcsStreamSupported(device, this.#devices, dskPeerSerials)),
       enabled: device.reads.enabled ?? null,
       enableControlSupported: device.model === "T8417" && device.deviceType === 105 && route?.homeBaseAttached === false

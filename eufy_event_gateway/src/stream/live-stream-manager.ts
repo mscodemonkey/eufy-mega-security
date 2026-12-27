@@ -9,7 +9,8 @@
  * packet construction.
  * Pending startup belongs to the session and is shared by all its consumers.
  */
-import { spawn, type ChildProcessWithoutNullStreams, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams, type ChildProcess } from "node:child_process";
+import { createLogger } from "../logging.js";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { setPriority } from "node:os";
@@ -230,6 +231,32 @@ export interface ViewerStartupSummary extends ViewerStartupMilestones {
   readonly outcome: "random_access_queued" | "closed_before_random_access";
   readonly firstWriteMilliseconds: number | null;
   readonly readyWriteMilliseconds: number | null;
+}
+
+/**
+ * Read dimensions from an in-memory decoder start without retaining media on disk.
+ * Missing tools, invalid media and timeouts leave the measurement unknown.
+ */
+export async function videoDimensions(codec: VideoCodec, startup: Buffer | null): Promise<string> {
+  if (!startup?.length) return "unknown";
+  return new Promise<string>(resolve => {
+    const child = execFile("ffprobe", ["-v", "error", "-protocol_whitelist", "pipe", "-f",
+      codec === "h265" ? "hevc" : "h264", "-select_streams", "v:0", "-show_entries",
+      "stream=width,height", "-of", "json", "pipe:0"],
+    { timeout: 3000, maxBuffer: 4096, encoding: "utf8" }, (error, stdout) => {
+      if (error) return resolve("unknown");
+      try {
+        const stream = JSON.parse(stdout)?.streams?.[0];
+        const valid = (value: unknown): value is number => typeof value === "number"
+          && Number.isInteger(value) && value > 0 && value <= 65535;
+        resolve(valid(stream?.width) && valid(stream?.height) ? `${stream.width}x${stream.height}` : "unknown");
+      } catch {
+        resolve("unknown");
+      }
+    });
+    child.stdin?.on("error", () => resolve("unknown"));
+    child.stdin?.end(startup);
+  }).catch(() => "unknown");
 }
 
 interface ViewerClientDelivery {
@@ -693,6 +720,8 @@ export class LiveStreamManager extends EventEmitter {
     private readonly nowMilliseconds: () => number = () => performance.now(),
     private readonly experimentalS340SmoothLive = false,
     private readonly createLensConverter: SharedLensConverterFactory = spawnSharedLensConverter,
+    private readonly reportQuality: (summary: string) => void = summary => createLogger("stream").info("viewer_quality", summary),
+    private readonly probeDimensions: typeof videoDimensions = videoDimensions,
   ) {
     super();
   }
@@ -1380,6 +1409,14 @@ export class LiveStreamManager extends EventEmitter {
     const camera = this.state.getCamera(serial);
     session.model = camera.model;
     const snapshotStation = guardedSnapshotStation(camera);
+    const measureQuality = camera.model === "T8214" && camera.liveAudioExperimental === true
+      && camera.liveAudioSupported === true && camera.hlsIdleHandoverSupported === true
+      && !session.privateTrial && !session.suppressSnapshots;
+    const measured = new Set<ViewerProfile>();
+    const baselines = new Map<ViewerProfile, {
+      delivery: ViewerClientDelivery; codec: VideoCodec; viewerCodec: VideoCodec;
+      at: number; input: number; viewer: number;
+    }>();
 
     source.on("data", (chunk: Buffer) => {
       if (session.generation !== generation) return;
@@ -1473,6 +1510,41 @@ export class LiveStreamManager extends EventEmitter {
         }
       }
       for (const recording of session.recordings) this.#appendRecordingChunk(session, recording, chunk);
+      if (!measureQuality || measured.size === 2) return;
+      if (!codec || session.privateTrial || session.suppressSnapshots) {
+        baselines.clear();
+        return;
+      }
+      const now = this.nowMilliseconds();
+      const active = new Set<ViewerProfile>();
+      for (const delivery of session.clientDeliveries.values()) {
+        const { profile, startedCodec } = delivery;
+        if (!startedCodec || delivery.closeReason || measured.has(profile) || active.has(profile)) continue;
+        active.add(profile);
+        const baseline = baselines.get(profile);
+        if (!baseline || baseline.delivery !== delivery || baseline.codec !== codec || baseline.viewerCodec !== startedCodec) {
+
+          // Exclude startup bytes and sample both counters over the same viewer interval.
+          baselines.set(profile, { delivery, codec, viewerCodec: startedCodec, at: now,
+            input: session.sourceBytes, viewer: delivery.deliveredBytes });
+          continue;
+        }
+        const elapsed = now - baseline.at;
+        if (elapsed < 5000) continue;
+        measured.add(profile);
+        baselines.delete(profile);
+        const inputRate = Math.round((session.sourceBytes - baseline.input) * 8000 / elapsed);
+        const viewerRate = Math.round((delivery.deliveredBytes - baseline.viewer) * 8000 / elapsed);
+        const inputSize = this.probeDimensions(codec, session.parameterSets.startup);
+        const viewerSize = startedCodec === codec ? inputSize
+          : this.probeDimensions(startedCodec, session.viewerParameterSets.startup);
+        void Promise.all([inputSize, viewerSize]).then(([input, viewer]) => {
+          if (session.generation !== generation || session.privateTrial || session.suppressSnapshots) return;
+          this.reportQuality(`profile=${profile} input_codec=${codec} input_size=${input} input_bps=${inputRate} `
+            + `viewer_codec=${startedCodec} viewer_size=${viewer} viewer_bps=${viewerRate}`);
+        }).catch(() => {});
+      }
+      for (const profile of baselines.keys()) if (!active.has(profile)) baselines.delete(profile);
     });
     source.once("error", (error) => this.#sourceEnded(serial, generation, error));
     source.once("end", () => this.#sourceEnded(serial, generation));

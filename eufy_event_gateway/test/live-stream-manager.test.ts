@@ -6,7 +6,7 @@
  * opening a real PPCS socket.
  */
 import assert from "node:assert/strict";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import type { ServerResponse } from "node:http";
 import { getPriority } from "node:os";
@@ -23,6 +23,7 @@ import {
   StreamCadenceTracker,
   terminateMediaProcess,
   VideoParameterSetCache,
+  videoDimensions,
   type ViewerClientSummary,
   type ViewerDeliverySummary,
   type ViewerTranscoderSummary,
@@ -257,6 +258,95 @@ test("complete H.264 wire headers override a repeated wrong H.265 hint", () => {
   assert.deepEqual(cache.bootstrap, Buffer.concat([sps, pps]));
   assert.deepEqual(cache.startup, Buffer.concat([sps, pps, idr]));
 });
+
+for (const [codec, encoder, format, size] of [
+  ["h264", "libx264", "h264", "320x180"],
+  ["h265", "libx265", "hevc", "256x144"],
+] as const) {
+  test(`real ${codec} decoder start reports its encoded dimensions`, async () => {
+    const encoded = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=size=${size}:rate=1`,
+      "-frames:v", "1", "-c:v", encoder, "-preset", "ultrafast", "-threads", "1",
+      ...(codec === "h265" ? ["-x265-params", "pools=none:frame-threads=1:log-level=error"] : []),
+      "-f", format, "pipe:1"], { timeout: 10000 });
+    assert.ifError(encoded.error);
+    assert.equal(encoded.status, 0, `Unable to generate synthetic ${codec} decoder start`);
+    assert.ok(encoded.stdout.length > 0);
+    assert.equal(await videoDimensions(codec, encoded.stdout), size);
+  });
+}
+
+test("dimension probes fail closed on missing or malformed decoder starts", async () => {
+  for (const codec of ["h264", "h265"] as const) {
+    assert.equal(await videoDimensions(codec, null), "unknown");
+    assert.equal(await videoDimensions(codec, Buffer.alloc(0)), "unknown");
+    assert.equal(await videoDimensions(codec, Buffer.from([1, 2, 3, 4])), "unknown");
+  }
+});
+
+for (const mode of ["native", "compatible", "disabled", "unrelated", "unknown"] as const) {
+  test(`E340 same-view quality comparison for ${mode}`, async () => {
+    const state = new GatewayState();
+    const serial = "dev1";
+    state.registerCamera({ ...camera, serial, model: mode === "unrelated" ? "T8210" : "T8214",
+      liveAudioExperimental: mode !== "disabled", liveAudioSupported: true, hlsIdleHandoverSupported: true });
+    const source = new PassThrough();
+    const child = (): ChildProcessWithoutNullStreams => Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => true,
+    }) as unknown as ChildProcessWithoutNullStreams;
+    const converter = child();
+    const reports: string[] = [];
+    const probes: string[] = [];
+    const converted = mode === "compatible";
+    const profile = converted ? "compatible" : "native";
+    const input = Buffer.concat([annexBNal(0x40, 1), annexBNal(0x42, 1), annexBNal(0x44, 1), annexBNal(0x26, 1, 0x80)]);
+    const output = Buffer.concat([annexBNal(0x67, 0x42), annexBNal(0x68, 0xce), annexBNal(0x65, 0x80)]);
+    let now = 0;
+    let manager: LiveStreamManager;
+    manager = new LiveStreamManager(state, {} as never, {
+      async startStream() { manager.attachSource(serial, source, () => "h265"); },
+      async stopStream() {},
+    }, 5, undefined, () => converter, child, 30000, () => now, false, undefined,
+    summary => { reports.push(summary); }, async (codec, startup) => {
+      probes.push(startup?.length ? codec : "missing");
+      return mode === "unknown" ? "unknown" : codec === "h265" ? "320x180" : "160x90";
+    });
+    const response = new PassThrough();
+    Object.assign(response, { writeHead: () => response });
+    response.resume();
+    try {
+      await manager.addClient(serial, response as unknown as ServerResponse, profile);
+      source.write(input);
+      if (converted) converter.stdout.emit("data", output);
+      source.write(input);
+      now = 4999;
+      if (converted) converter.stdout.emit("data", output);
+      source.write(input);
+      assert.equal(probes.length, 0);
+      now = 5000;
+      if (converted) converter.stdout.emit("data", output);
+      source.write(input);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (mode === "disabled" || mode === "unrelated") {
+        assert.deepEqual(probes, []);
+        assert.deepEqual(reports, []);
+        return;
+      }
+      assert.deepEqual(probes, converted ? ["h265", "h264"] : ["h265"]);
+      const inputSize = mode === "unknown" ? "unknown" : "320x180";
+      const viewerSize = converted ? "160x90" : inputSize;
+      const inputBytes = input.length * (converted ? 2 : 3);
+      const viewerBytes = converted ? output.length * 2 : inputBytes;
+      assert.deepEqual(reports, [
+        `profile=${profile} input_codec=h265 input_size=${inputSize} input_bps=${Math.round(inputBytes * 8 / 5)} `
+        + `viewer_codec=${converted ? "h264" : "h265"} viewer_size=${viewerSize} viewer_bps=${Math.round(viewerBytes * 8 / 5)}`,
+      ]);
+      now = 10000;
+      source.write(input);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(reports.length, 1);
+    } finally { await manager.close(); }
+  });
+}
 
 test("a changing provider hint reaches the shared HEVC viewer converter", async () => {
   const state = new GatewayState();
