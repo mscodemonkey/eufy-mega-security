@@ -307,28 +307,45 @@ export function parseMegaInventory(response: unknown): MegaInventoryDevice[] {
     : { ...device, adminUserId: adminUserIds.get(device.parentSerial) ?? null });
 }
 
+/** Identify an established standalone C30 inventory binding. */
+export function isStandaloneT8224InventoryDevice(device: MegaInventoryDevice): boolean {
+  return device.model === "T8224" && device.deviceType === 96 && device.category === "eufy_security"
+    && (!device.parentSerial || device.parentSerial === device.serial);
+}
+
+
 /**
- * Keep the established standalone T8224 binding while accepting battery readings
- * from an authenticated inventory row whose supplied identity still agrees.
+ * Keep battery capability markers across sparse C30 rows. Accept fresh
+ * readings and new markers only if the supplied identity still agrees.
  */
-function partialT8224BatteryReads(existing: MegaInventoryDevice, fresh: MegaInventoryDevice): MegaInventoryDevice["reads"] {
-  if (existing.model !== "T8224" || existing.deviceType !== 96 || existing.category !== "eufy_security"
-    || (existing.parentSerial && existing.parentSerial !== existing.serial)
-    || (fresh.parentSerial && fresh.parentSerial !== existing.serial)
-    || (fresh.model !== "Unknown Eufy device" && fresh.model !== existing.model)
-    || (fresh.deviceType !== null && fresh.deviceType !== existing.deviceType)
-    || (fresh.category !== null && fresh.category !== existing.category)
-    || (fresh.channel !== null && fresh.channel !== existing.channel)
-    || (fresh.adminUserId !== null && fresh.adminUserId !== existing.adminUserId)
-    || (fresh.memberUserId !== undefined && fresh.memberUserId !== existing.memberUserId)
-    || (fresh.memberType !== undefined && fresh.memberType !== existing.memberType)) return existing.reads;
+function partialT8224BatteryMetadata(
+  existing: MegaInventoryDevice, fresh: MegaInventoryDevice,
+): Pick<MegaInventoryDevice, "reads" | "paramTypes"> {
+  const matches = (!fresh.parentSerial || fresh.parentSerial === existing.serial)
+    && (fresh.model === "Unknown Eufy device" || fresh.model === existing.model)
+    && (fresh.deviceType === null || fresh.deviceType === existing.deviceType)
+    && (fresh.category === null || fresh.category === existing.category)
+    && (fresh.channel === null || fresh.channel === existing.channel)
+    && (fresh.adminUserId === null || fresh.adminUserId === existing.adminUserId)
+    && (fresh.memberUserId === undefined || fresh.memberUserId === existing.memberUserId)
+    && (fresh.memberType === undefined || fresh.memberType === existing.memberType);
+  const batteryTypes = new Set([1101, 1138, 1198, 2111]);
+  const paramTypes = [...new Set([
+    ...existing.paramTypes.filter(type => batteryTypes.has(type)),
+    ...fresh.paramTypes.filter(type => matches || !batteryTypes.has(type)),
+  ])].sort((left, right) => left - right);
+  if (!matches) return { paramTypes, reads: existing.reads };
+
   const { batteryLevel, batteryCharging, batteryHealth, batteryTemperature } = fresh.reads;
   return {
-    ...existing.reads,
-    ...(batteryLevel !== undefined ? { batteryLevel } : {}),
-    ...(batteryCharging !== undefined ? { batteryCharging } : {}),
-    ...(batteryHealth !== undefined ? { batteryHealth } : {}),
-    ...(batteryTemperature !== undefined ? { batteryTemperature } : {}),
+    paramTypes,
+    reads: {
+      ...existing.reads,
+      ...(batteryLevel !== undefined ? { batteryLevel } : {}),
+      ...(batteryCharging !== undefined ? { batteryCharging } : {}),
+      ...(batteryHealth !== undefined ? { batteryHealth } : {}),
+      ...(batteryTemperature !== undefined ? { batteryTemperature } : {}),
+    },
   };
 }
 
@@ -344,8 +361,10 @@ function partialT8224BatteryReads(existing: MegaInventoryDevice, fresh: MegaInve
 export function mergeInventoryMetadata(existing: MegaInventoryDevice, fresh: MegaInventoryDevice, preserveChargingDays = false): MegaInventoryDevice {
   if (existing.serial !== fresh.serial) throw new Error("Inventory metadata ownership changed");
   const complete = fresh.model !== "Unknown Eufy device" && fresh.deviceType !== null && fresh.category !== null;
+  const partialBattery = !complete && isStandaloneT8224InventoryDevice(existing)
+    ? partialT8224BatteryMetadata(existing, fresh) : undefined;
   const merged = {
-    ...(complete ? fresh : { ...existing, reads: partialT8224BatteryReads(existing, fresh) }),
+    ...(complete ? fresh : { ...existing, ...partialBattery }),
     firmware: fresh.firmware,
     hardwareVersion: fresh.hardwareVersion ?? null,
     firmwareSubVersion: fresh.firmwareSubVersion ?? null,
