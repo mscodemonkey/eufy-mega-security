@@ -626,6 +626,57 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(owner, "poll", self.lock("locked", self.REPLIED))
         self.assertEqual(owner.locks["door"]["state"], "locked")
 
+    async def test_poll_settles_only_doubts_from_before_it_started(self) -> None:
+        """A request that ends in doubt during a poll says nothing about facts that it could not change."""
+        unknown = _CLIENT["GatewayClientError"]("synthetic", code="outcome_unknown")
+        original, polled = self.e30("locked", self.BEFORE), self.e30("unlocked", self.REPLIED)
+        polled["settings"] = {**polled["settings"], "autoLock": True, "notifications": False}
+        bare = {key: value for key, value in polled.items() if key != "settings"}
+        withheld = {"state": "unknown", "available": False}
+        settings, bolt = (lambda owner: _LOCK["EufyLockSettingEntity"](owner, "door", "autoLock").async_set_setting(True),
+                          lambda owner: _LOCK["EufySmartLock"](owner, "door").async_unlock())
+        cases = (("setting, then unlock", settings, bolt, {**polled, **withheld}), ("unlock, then setting", bolt, settings, bare),
+                 ("setting twice", settings, settings, bare), ("unlock twice", bolt, bolt, {**polled, **withheld}))
+        for name, first, second, expected in cases:
+            for ending in ("cancelled", "uncertain"):
+                with self.subTest(name, ending=ending):
+                    owner = await self.start(original, "uncertain", first)
+                    entered, gate, answer = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+                    async def locks() -> list[dict[str, Any]]:
+                        """Hold the poll open."""
+                        entered.set()
+                        await gate.wait()
+                        return [polled, owner.sibling]
+
+                    async def wait(*_args: Any) -> None:
+                        """Hold the second request open."""
+                        await answer.wait()
+                        raise unknown
+
+                    owner.client.locks = locks
+                    owner.client.set_lock_state = owner.client.set_lock_setting = wait
+                    poll = asyncio.create_task(_NAMESPACE["_async_update_data"](owner))
+                    await asyncio.wait_for(entered.wait(), 1)
+                    request = asyncio.create_task(second(owner))
+                    await asyncio.sleep(0)
+                    if ending == "cancelled":
+                        request.cancel()
+                    answer.set()
+                    with self.assertRaises(asyncio.CancelledError if ending == "cancelled" else RuntimeError):
+                        await request
+                    gate.set()
+                    result = await asyncio.wait_for(poll, 1)
+                    owner.async_set_updated_data(result)
+                    self.assertEqual(owner.locks["door"], expected)
+
+                    # What the poll could not settle still needs a newer reading.
+                    await self.deliver(owner, "poll", polled)
+                    self.assertEqual(owner.locks["door"], expected)
+                    later = self.e30("unlocked", self.LATER)
+                    await self.deliver(owner, "poll", later)
+                    self.assertEqual(owner.locks["door"], later)
+
     async def test_confirmed_command_settles_the_doubt(self) -> None:
         """A second attempt that succeeds is a newer reading too."""
         owner = await self.start(self.e30("locked", self.BEFORE), "cancelled", lambda owner: _LOCK["EufySmartLock"](owner, "door").async_unlock())

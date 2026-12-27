@@ -79,9 +79,10 @@ class EufyGatewayCoordinator(
 
         # Facts that a cancelled or uncertain request put in doubt, by lock, with the
         # last time known before it acted. They stay withheld until a strictly newer
-        # reading, whichever way it arrives. The count tells a running poll of new doubts.
+        # reading, whichever way it arrives. The counts, kept for each
+        # fact on its own, tell a running poll which doubts are new.
         self._lock_doubts: dict[str, dict[str, datetime | None]] = {}
-        self._lock_doubt_counts: dict[str, int] = {}
+        self._lock_doubt_counts: dict[str, dict[str, int]] = {}
 
         # When each lock's bolt and settings were last read, and what was published for
         # them. This outlasts the cached record, so a lock that is removed and comes back
@@ -197,6 +198,7 @@ class EufyGatewayCoordinator(
 
         If a request ends in doubt during the poll, the poll may have read the lock
         before the request acted, so even a newer polled reading does not settle it.
+        That goes only for what this request put in doubt. The poll may settle the rest.
         """
         before = {family: dict((self.data or {}).get(family, {}))
                   for family in ("cameras", "stations", "sensors", "locks")}
@@ -218,9 +220,10 @@ class EufyGatewayCoordinator(
             "locks": {lock["serial"]: lock for lock in locks},
         }
         for serial, polled in updated["locks"].items():
-            if serial in self._lock_doubts and self._lock_doubt_counts.get(serial) != lock_doubts.get(serial):
-                doubt = self._lock_doubts[serial]
-                self._lock_doubts[serial] = doubt_lock_facts(doubt, tuple(doubt), polled)
+            if serial in self._lock_doubts:
+                doubt, earlier = self._lock_doubts[serial], lock_doubts.get(serial, {})
+                fresh = tuple(fact for fact in doubt if self._lock_doubt_counts[serial][fact] != earlier.get(fact))
+                self._lock_doubts[serial] = doubt_lock_facts(doubt, fresh, polled)
         for family, previous in before.items():
             current = (self.data or {}).get(family, {})
             for serial in previous.keys() | current.keys():
@@ -293,7 +296,8 @@ class EufyGatewayCoordinator(
         meanwhile stays removed, but its old reading must not come back with it later.
         """
         self._lock_doubts[serial] = doubt_lock_facts(self._lock_doubts.get(serial, {}), facts, before, self.locks.get(serial, {}))
-        self._lock_doubt_counts[serial] = self._lock_doubt_counts.get(serial, 0) + 1
+        counts = self._lock_doubt_counts.get(serial, {})
+        self._lock_doubt_counts[serial] = {**counts, **{fact: counts.get(fact, 0) + 1 for fact in facts}}
         if serial in self.locks:
             self.async_set_lock({**self.locks[serial], "serial": serial})
 
