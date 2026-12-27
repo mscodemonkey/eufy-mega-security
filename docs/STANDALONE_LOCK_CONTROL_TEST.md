@@ -52,6 +52,10 @@ unique time of the request.
   shows an error if any part is missing or wrong.
 - If the lock refuses the command, the action fails, even if auto-lock or a person
   then brings the lock to the requested state.
+- If the lock refuses and the readings before and after match, Home Assistant keeps the
+  last state.
+- Home Assistant accepts a reply only for the lock, model and state that it requested.
+  The model it already knows decides which checks apply.
 - If the result is uncertain, Home Assistant shows an error, and the lock is
   unavailable until the gateway's next update, usually within a minute.
 - Commands to two locks run one after the other. A second command to the same lock

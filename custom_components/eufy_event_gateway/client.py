@@ -238,17 +238,26 @@ class GatewayClient:
             raise GatewayClientError("Gateway returned an invalid lock list")
         return [self._lock_state(lock) for lock in locks]
 
-    async def set_lock_state(self, serial: str, locked: bool) -> dict[str, Any]:
-        """Request one absolute action and return only device-confirmed state."""
+    async def set_lock_state(self, serial: str, locked: bool, model: str | None) -> dict[str, Any]:
+        """Request one absolute action and return only this lock's device-confirmed state.
+
+        The caller's expected model decides which confirmation applies, so a reply
+        cannot choose weaker checks for itself. Nothing is sent without that model.
+        """
+        if not isinstance(model, str):
+            raise GatewayClientError("Lock model is unknown, so no command was sent", code="unavailable")
+        expected = "locked" if locked else "unlocked"
         payload = await self._json(
             f"/api/locks/{quote(serial, safe='')}/state", method="POST",
             payload={"locked": locked}, timeout=110,
         )
         state = self._lock_state(payload.get("lock"))
-        if state.get("readOnly") is True:
+        if state["serial"] != serial or state["model"] != model or state["state"] != expected:
+            raise GatewayClientError("Gateway answered for another lock or state")
+        if model != "T85F1":
             if state.get("controlSupported") is not True:
                 raise GatewayClientError("Read-only lock observations cannot confirm a motor command")
-            if not self._lock_confirmed(payload["lock"], serial, "locked" if locked else "unlocked"):
+            if not self._lock_confirmed(payload["lock"], serial, expected):
                 raise GatewayClientError("Gateway did not prove that the lock reached the requested state")
         return state
 
@@ -1134,7 +1143,7 @@ class GatewayClient:
                     if isinstance(detail, str) and detail and len(detail) <= 300:
                         raise GatewayClientError(
                             f"Gateway returned HTTP {response.status}: {detail}",
-                            status=response.status, code=error_payload.get("code") if error_payload.get("code") in ("unavailable", "busy", "rate_limited", "outcome_unknown", "disabled") else None
+                            status=response.status, code=error_payload.get("code") if error_payload.get("code") in ("unavailable", "busy", "rate_limited", "outcome_unknown", "disabled", "refused") else None
                         )
                 self._raise_for_status(response)
                 payload = await response.json()

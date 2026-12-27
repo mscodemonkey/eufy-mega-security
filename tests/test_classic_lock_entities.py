@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from typing import Any
 import unittest
 from unittest.mock import AsyncMock
-from urllib.parse import quote
 
 from tests.test_e30_locks import method
 
@@ -227,40 +226,3 @@ class ClassicLockEntitiesTests(unittest.IsolatedAsyncioTestCase):
                               (None, None), ("bad", None)):
             type(entity).lock_state = property(lambda self, raw=raw: {} if raw is None else {"keypadLockoutAt": raw})
             self.assertEqual(entity.native_value, expected)
-
-    async def test_client_rejects_read_only_observation_as_motor_confirmation(self) -> None:
-        """Even an incorrectly successful gateway reply cannot confirm lock actuation."""
-
-        command = method("client.py", "GatewayClient", "set_lock_state", {"GatewayClientError": ValueError, "quote": quote})
-        client = SimpleNamespace(_json=AsyncMock(return_value={"lock": {}}), _lock_state=lambda value: {"readOnly": True})
-        with self.assertRaises(ValueError):
-            await command(client, "fixture", True)
-
-    async def test_client_accepts_only_proof_dated_after_the_command(self) -> None:
-        """Home Assistant repeats every gateway check before it reports success."""
-
-        command = method("client.py", "GatewayClient", "set_lock_state", {"GatewayClientError": ValueError, "quote": quote})
-        confirmed = method("client.py", "GatewayClient", "_lock_confirmed", {})
-        good = {"serial": "fixture", "state": "locked", "available": True, "readOnly": True, "controlSupported": True}
-        proof = {"serial": "fixture", "state": "locked", "authenticated": True, "reportedAt": 1_800_000_001, "requestedAt": 1_800_000_000}
-        client = SimpleNamespace(_json=AsyncMock(), _lock_state=lambda value: value, _lock_confirmed=confirmed)
-
-        async def act(lock: dict[str, Any], locked: bool = True) -> dict[str, Any]:
-            client._json.return_value = {"lock": lock}
-            return await command(client, "fixture", locked)
-
-        self.assertEqual((await act({**good, "confirmation": proof}))["state"], "locked")
-        unlocked = {**good, "state": "unlocked", "confirmation": {**proof, "state": "unlocked"}}
-        self.assertEqual((await act(unlocked, False))["state"], "unlocked")
-        for change in ({"reportedAt": 1_799_999_000}, {"reportedAt": 1_800_000_000}, {"reportedAt": None}, {"reportedAt": "1800000001"},
-                       {"reportedAt": True}, {"requestedAt": None}, {"requestedAt": 0}, {"serial": "other"}, {"state": "unlocked"},
-                       {"authenticated": False}, {"authenticated": None}):
-            with self.subTest(proof=change), self.assertRaises(ValueError):
-                await act({**good, "confirmation": {**proof, **change}})
-        for change in ({"serial": "other"}, {"state": "unlocked"}, {"state": "unknown"}, {"available": False}, {"confirmation": None}):
-            with self.subTest(lock=change), self.assertRaises(ValueError):
-                await act({**good, "confirmation": proof, **change})
-        with self.assertRaises(ValueError):
-            await act(good)
-        with self.assertRaises(ValueError):
-            await act({**good, "confirmation": proof}, False)

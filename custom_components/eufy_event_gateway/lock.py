@@ -144,7 +144,7 @@ class EufySmartLock(EufyLockEntity, LockEntity):
 
     async def _set_locked(self, locked: bool) -> None:
         try:
-            state = await self.coordinator.client.set_lock_state(self.serial, locked)
+            state = await self.coordinator.client.set_lock_state(self.serial, locked, self.lock_state.get("model"))
         except GatewayClientError as error:
             if getattr(error, "code", None) not in ("busy", "rate_limited", "unavailable", "disabled", "refused"):
                 self.coordinator.async_set_lock({**self.lock_state, "serial": self.serial,
