@@ -12,7 +12,7 @@ from __future__ import annotations
 import calendar
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import quote, urlencode, urlsplit, unquote, parse_qsl
 from collections.abc import AsyncIterator
 from typing import Any
@@ -29,6 +29,19 @@ def _cloud_month_valid(value: Any) -> bool:
     """Reject coerced or non-ASCII calendar inputs before an HTTP request."""
     return (type(value) is str and re.fullmatch(r"[0-9]{4}-[0-9]{2}", value) is not None
             and 2000 <= int(value[:4]) <= 2100 and 1 <= int(value[5:]) <= 12)
+
+
+def lock_reading_is_current(value: Any) -> bool:
+    """Accept only a reading time from the last six minutes, never one in the future.
+
+    Lock entities and command replies share this rule, so a command cannot
+    succeed on a reading that its own entity would show as unavailable.
+    """
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(value.replace("Z", "+00:00"))).total_seconds()
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return 0 <= age <= 360
 
 
 class GatewayClientError(Exception):
@@ -254,7 +267,7 @@ class GatewayClient:
         state = self._lock_state(payload.get("lock"))
         if state["serial"] != serial or state["model"] != model or state["state"] != expected:
             raise GatewayClientError("Gateway answered for another lock or state", code="outcome_unknown")
-        if state["available"] is not True or not self._observation_dated(state["stateObservedAt"]):
+        if state["available"] is not True or not lock_reading_is_current(state["stateObservedAt"]):
             raise GatewayClientError("Gateway answered without a current reading of the lock", code="outcome_unknown")
         if model != "T85F1":
             if state.get("controlSupported") is not True:
@@ -262,14 +275,6 @@ class GatewayClient:
             if not self._lock_confirmed(payload["lock"], serial, expected):
                 raise GatewayClientError("Gateway did not prove that the lock reached the requested state", code="outcome_unknown")
         return state
-
-    @staticmethod
-    def _observation_dated(value: Any) -> bool:
-        """Require a time with an offset, because a state without one was never observed."""
-        try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
-        except (TypeError, ValueError, AttributeError):
-            return False
 
     @staticmethod
     def _lock_confirmed(lock: dict[str, Any], serial: str, state: str) -> bool:

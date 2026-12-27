@@ -8,7 +8,7 @@ publish command results only after the gateway's independent device readback.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.lock import LockEntity
@@ -19,7 +19,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .client import GatewayClientError
+from .client import GatewayClientError, lock_reading_is_current
 from .const import DOMAIN
 from .coordinator import EufyGatewayCoordinator
 
@@ -64,12 +64,7 @@ class EufyLockEntity(CoordinatorEntity[EufyGatewayCoordinator]):
     def available(self) -> bool:
         """Reject missing, explicitly unavailable or older-than-six-minute facts."""
         state = self.lock_state
-        try:
-            observed = datetime.fromisoformat(state["stateObservedAt"].replace("Z", "+00:00"))
-            age = (datetime.now(timezone.utc) - observed).total_seconds()
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return False
-        return super().available and state.get("available") is True and 0 <= age <= 360
+        return super().available and state.get("available") is True and lock_reading_is_current(state.get("stateObservedAt"))
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -243,13 +238,9 @@ class EufyLockSettingEntity(EufyLockEntity):
     def available(self) -> bool:
         """Expire device settings independently from cloud notification settings."""
         key = "observedAt" if self.setting in ("volume", "autoLock", "autoLockDelaySeconds") else "notificationsObservedAt"
-        try:
-            stamp = self.lock_state["settings"][key]
-            observed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            age = (datetime.now(timezone.utc) - observed).total_seconds()
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return False
-        return super().available and self.setting_value is not None and 0 <= age <= 360
+        settings = self.lock_state.get("settings")
+        return (super().available and isinstance(settings, dict) and self.setting_value is not None
+                and lock_reading_is_current(settings.get(key)))
 
     async def async_set_setting(self, value: bool | int) -> None:
         """Publish confirmed facts; ambiguous failures clear settings alone."""

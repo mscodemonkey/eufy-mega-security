@@ -9,7 +9,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,6 +17,7 @@ import unittest
 from urllib.parse import quote
 
 ROOT = Path(__file__).parents[1] / "custom_components/eufy_event_gateway"
+NOW = datetime(2026, 12, 27, tzinfo=timezone.utc)
 STAMP = "2026-12-27T00:00:00.000Z"
 E30 = {"serial": "e30", "name": "Side door", "model": "T85F1", "state": "unlocked", "available": True,
        "batteryPercent": 75, "stateObservedAt": STAMP}
@@ -26,11 +27,20 @@ CLASSIC = {"serial": "classic", "name": "Front door", "model": "T8520", "state":
 OTHER = {**CLASSIC, "serial": "other", "name": "Back door", "model": "T8502"}
 
 
+class FrozenClock(datetime):
+    """Keep every reading's age exact."""
+
+    @classmethod
+    def now(cls, tz: Any = None) -> datetime:
+        """Return the test's fixed time."""
+        return NOW.astimezone(tz)
+
+
 def load(file: str, classes: dict[str, set[str] | None], namespace: dict[str, Any]) -> dict[str, Any]:
-    """Compile shipped classes without their framework bases, keeping only the named methods where given."""
+    """Compile shipped classes or functions without framework bases, keeping only the named methods where given."""
     kept = []
     for node in ast.parse((ROOT / file).read_text()).body:
-        if not isinstance(node, ast.ClassDef) or node.name not in classes:
+        if not isinstance(node, (ast.ClassDef, ast.FunctionDef)) or node.name not in classes:
             continue
         names = classes[node.name]
         if names is not None:
@@ -94,11 +104,11 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                 raise owner.failure
             return Response()
 
-        client = load("client.py", {"GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
-            "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "_observation_dated", "set_lock_state",
+        client = load("client.py", {"lock_reading_is_current": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
+            "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "set_lock_state",
             "set_lock_setting"}},
             {"ClientError": TransportError, "ClientResponseError": TransportError, "ClientTimeout": lambda total: total,
-             "quote": quote, "datetime": datetime})
+             "quote": quote, "datetime": FrozenClock, "timezone": timezone})
         coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock"}}, {})["EufyGatewayCoordinator"]()
         coordinator.client = client["GatewayClient"](SimpleNamespace(request=request), "http://synthetic")
         coordinator.cameras, coordinator.stations, coordinator.sensors = {}, {}, {}
@@ -289,6 +299,23 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                 await self.fails_as_unknown("e30", True, {**E30, "state": "locked", "stateObservedAt": stamp})
         await self.fails_as_unknown("e30", True, {**undated, "state": "locked"})
         await self.fails_as_unknown("classic", True, {**self.confirmed(CLASSIC, "locked"), "stateObservedAt": None})
+
+    async def test_reading_age_decides_success_as_it_does_for_the_entity(self) -> None:
+        """A matching reading counts only from now back to six minutes ago, for either kind of lock."""
+        before = dict(self.coordinator.locks)
+        for serial, lock in (("e30", E30), ("classic", CLASSIC)):
+            for locked in (True, False):
+                for age, current in ((0, True), (360, True), (-1, False), (361, False)):
+                    with self.subTest(serial=serial, locked=locked, age=age):
+                        observed = (NOW - timedelta(seconds=age)).isoformat().replace("+00:00", "Z")
+                        state = "locked" if locked else "unlocked"
+                        reply = {**self.confirmed(lock, state), "stateObservedAt": observed}
+                        if current:
+                            await self.act(serial, locked, 200, {"lock": reply})
+                            self.assertEqual(self.coordinator.locks, {**before, serial: {**lock, "state": state, "stateObservedAt": observed}})
+                            self.coordinator.locks = dict(before)
+                        else:
+                            await self.fails_as_unknown(serial, locked, reply)
 
     async def test_setting_reply_for_another_lock_changes_neither_bolt_state_nor_that_lock(self) -> None:
         """Settings are published by serial too, so the reply must name the lock that was asked."""

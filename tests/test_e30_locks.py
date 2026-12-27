@@ -27,6 +27,15 @@ def method(file: str, owner: str, name: str, namespace: dict):
     return namespace[name]
 
 
+def lock_reading_is_current():
+    """Load the shipped freshness rule that entities share with command replies."""
+    tree = ast.parse((ROOT / "client.py").read_text())
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "lock_reading_is_current")
+    namespace = {"datetime": datetime, "timezone": timezone}
+    exec(compile(ast.Module(body=[tree.body[1], node], type_ignores=[]), "client.py", "exec"), namespace)
+    return namespace[node.name]
+
+
 class E30LockTest(unittest.IsolatedAsyncioTestCase):
     """Protect physical state semantics and four-family event preservation."""
 
@@ -249,7 +258,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
             available = True
 
         namespace = {"CoordinatorEntity": Base, "EufyGatewayCoordinator": object,
-                     "Any": Any, "datetime": datetime, "timezone": timezone}
+                     "Any": Any, "datetime": datetime, "lock_reading_is_current": lock_reading_is_current()}
         exec(compile(ast.Module(body=[tree.body[1], cls], type_ignores=[]), "lock.py", "exec"), namespace)
         state = {"available": True, "stateObservedAt": datetime.now(timezone.utc).isoformat()}
         coordinator = SimpleNamespace(locks={"synthetic": state})
@@ -407,7 +416,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
                 return self.coordinator.locks[self.serial]
 
         namespace = {"EufyLockEntity": Base, "EufyGatewayCoordinator": object, "EntityCategory": SimpleNamespace(CONFIG="config"),
-                     "datetime": datetime, "timezone": timezone}
+                     "datetime": datetime, "lock_reading_is_current": lock_reading_is_current()}
         exec(compile(ast.Module(body=[tree.body[1], cls], type_ignores=[]), "lock.py", "exec"), namespace)
         now = datetime.now(timezone.utc).isoformat()
         settings = {"autoLock": False, "notifications": True, "observedAt": now, "notificationsObservedAt": now}
