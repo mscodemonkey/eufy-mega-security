@@ -19,7 +19,7 @@ capabilities:
     battery_level:
       connections:
         direct:
-          status: declared
+          status: tested
       read:
         parameter: 6001
     lock_event_origin:
@@ -40,7 +40,7 @@ capabilities:
     lock_status:
       connections:
         direct:
-          status: declared
+          status: tested
       read:
         parameter: 6000
       values:
@@ -70,6 +70,20 @@ capabilities:
       read:
         field: "person_name"
   controls:
+    lock:
+      connections:
+        direct:
+          status: tested
+      write:
+        action: lock
+      notes: "Physically confirmed on one T8520 type 51 from Home Assistant, with an admin account. Requires experimental_model_controls and experimental_lock_control. The T8520J11 and T8520S have not been tested."
+    unlock:
+      connections:
+        direct:
+          status: tested
+      write:
+        action: unlock
+      notes: "Physically confirmed on one T8520 type 51 from Home Assistant, with an admin account. Requires experimental_model_controls and experimental_lock_control. The T8520J11 and T8520S have not been tested."
     add_user:
       connections:
         direct:

@@ -4,8 +4,9 @@ This experimental option can lock and unlock a T8520,
 T8520J11 or T8520S (type 51), or a T8502 (type 180) with firmware earlier than
 2.2.0.0. **It moves a real bolt.**
 
-One T8520 and one T8502 (firmware 2.1.1.1) have locked and unlocked with the test
-page. The Home Assistant lock control has not been confirmed on hardware.
+One T8520 and one T8502 (firmware 2.1.1.1) have locked and unlocked with both the test
+page and the Home Assistant lock. A T8520 command took 6 to 10 seconds to confirm, and
+a T8502 command took about 12 seconds.
 
 ## Before you start
 

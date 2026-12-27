@@ -3,7 +3,7 @@
 The T8520, T8520J11 and T8520S models have a read-only candidate profile for a
 direct device reporting type 51. Enable **Experimental model controls** in the
 gateway app options to try it. Other types and attached routes are not admitted.
-The profile is off by default and has not been confirmed on the reporting hardware.
+The profile is off by default and has been confirmed on one T8520.
 
 The integration creates a **Reported lock state** binary sensor and battery
 sensor under the lock's device. Home Assistant displays its lock binary sensor
