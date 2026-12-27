@@ -157,9 +157,10 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             def __init__(self, coordinator: Any) -> None:
                 self.coordinator = coordinator
 
-        self.shipped_setting_entity = load("lock.py", {"EufyLockEntity": None, "EufyLockSettingEntity": None}, {
-            "CoordinatorEntity": CoordinatorEntity, "EufyGatewayCoordinator": object, "EntityCategory": SimpleNamespace(CONFIG="config"),
-            **{name: client[name] for name in ("lock_reading_is_current", "lock_setting_is_current")}})["EufyLockSettingEntity"]
+        shipped = load("lock.py", {"EufyLockEntity": None, "EufySmartLock": None, "EufyLockSettingEntity": None}, {
+            "CoordinatorEntity": CoordinatorEntity, "LockEntity": type("LockEntity", (), {}), "EufyGatewayCoordinator": object, "EntityCategory": SimpleNamespace(CONFIG="config"),
+            **{name: client[name] for name in ("lock_reading_is_current", "lock_setting_is_current")}})
+        self.shipped_lock_entity, self.shipped_setting_entity = shipped["EufySmartLock"], shipped["EufyLockSettingEntity"]
 
     async def act(self, serial: str, locked: bool, status: int, body: Any) -> None:
         """Send one command through the entity and give it the chosen reply."""
@@ -672,6 +673,23 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                         if result == "uncertain":
                             self.assertEqual(raised.exception.__cause__.code, "outcome_unknown")
                     self.assertEqual((len(self.sent), self.coordinator.locks), (1, others))
+
+    async def test_reply_does_not_restore_a_control_that_the_inventory_withdrew(self) -> None:
+        """The command worked, but the lock may no longer be controlled from here."""
+        before = dict(self.coordinator.locks)
+        for locked in (True, False):
+            for age, state in ((0.5, "newer"), (5, "older")):
+                with self.subTest(locked=locked, reading=state):
+                    self.coordinator.locks, self.sent = dict(before), []
+                    self.assertTrue(self.shipped_lock_entity(self.coordinator, "classic").available)
+                    update = self.reading("classic", not locked, RECEIVED - timedelta(seconds=age), name="Renamed", firmware="2")
+                    del update["controlSupported"]
+                    reply = self.confirmed(CLASSIC, "locked" if locked else "unlocked")
+                    await self.while_waiting(self.act("classic", locked, 200, {"lock": reply}),
+                                             lambda: self.coordinator._apply_event({"locks": [E30, update, OTHER]}))
+                    bolt = {} if state == "newer" else {key: reply[key] for key in ("state", "batteryPercent", "stateObservedAt")}
+                    self.assertEqual((len(self.sent), self.coordinator.locks), (1, {**before, "classic": {**update, **bolt}}))
+                    self.assertFalse(self.shipped_lock_entity(self.coordinator, "classic").available)
 
     def reading(self, serial: str, locked: bool, moment: datetime, **changes: Any) -> dict[str, Any]:
         """Author the gateway's update for a bolt reading taken at one moment."""

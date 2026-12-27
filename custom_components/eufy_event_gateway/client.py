@@ -62,6 +62,9 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     arrived during the request, and a group that was withdrawn during the request does
     not come back with the reading that it had before. A withdrawn bolt reading keeps
     its time but is unavailable.
+
+    A reply confirms none of the facts that describe the lock itself, such as its name
+    or whether it may be controlled. Those always come from the current inventory.
     """
     def moment(record: Any, key: str) -> datetime | None:
         """Read one usable time from an optional record."""
@@ -80,7 +83,9 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
             return old is None or now > old
         return old is not None and new is not None and new <= old
 
-    merged = dict(reply)
+    described = ("name", "model", "stationSerial", "firmware", "readOnly", "observationSource", "controlSupported")
+    merged = {key: value for key, value in reply.items() if key not in described}
+    merged.update({key: cached[key] for key in described if key in cached})
     now, new = moment(cached, "stateObservedAt"), moment(reply, "stateObservedAt")
     if now and new and (now > new or now == new and cached.get("available") is not True):
         merged.update({key: cached.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
