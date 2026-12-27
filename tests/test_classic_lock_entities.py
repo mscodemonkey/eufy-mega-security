@@ -107,7 +107,7 @@ class ClassicLockEntitiesTests(unittest.IsolatedAsyncioTestCase):
             for error in (None, RuntimeError("synthetic")):
                 operate = method("lock.py", "EufySmartLock", "_operate", {})
                 shown = []
-                entity = SimpleNamespace(_set_locked=AsyncMock(side_effect=error))
+                entity = SimpleNamespace(_set_locked=AsyncMock(side_effect=error), _attr_is_locking=None, _attr_is_unlocking=None)
                 entity.async_write_ha_state = lambda: shown.append(getattr(entity, attribute))
                 if error:
                     with self.assertRaises(RuntimeError):

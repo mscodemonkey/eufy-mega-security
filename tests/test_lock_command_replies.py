@@ -7,6 +7,7 @@ framework are synthetic, so no gateway, account or lock is involved.
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +58,8 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         """Connect the shipped client, coordinator update and entity around one synthetic reply."""
         self.reply: tuple[int, Any] = (200, {})
         self.sent: list[tuple[str, str, Any]] = []
+        self.answered = asyncio.Event()
+        self.answered.set()
         owner = self
 
         class Response:
@@ -66,6 +69,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
                 self.status, self.text = owner.reply[0], json.dumps(owner.reply[1])
 
             async def __aenter__(self) -> Response:
+                await owner.answered.wait()
                 return self
 
             async def __aexit__(self, *_args: object) -> bool:
@@ -95,16 +99,23 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         coordinator._sync_device_names = lambda _data: None
         coordinator.async_set_updated_data = lambda data: setattr(coordinator, "locks", data["locks"])
         self.coordinator = coordinator
-        self.entity = load("lock.py", {"EufySmartLock": {"_set_locked"}},
+        self.entity = load("lock.py", {"EufySmartLock": {"async_lock", "async_unlock", "_operate", "_set_locked"}},
                            {"GatewayClientError": client["GatewayClientError"], "HomeAssistantError": RuntimeError})["EufySmartLock"]
 
     async def act(self, serial: str, locked: bool, status: int, body: Any) -> None:
         """Send one command through the entity and give it the chosen reply."""
         self.reply = (status, body)
+        entity = self.make_entity(serial)
+        await (entity.async_lock() if locked else entity.async_unlock())
+
+    def make_entity(self, serial: str) -> Any:
+        """Create one idle entity that records the indicators it shows as (locking, unlocking)."""
         entity = self.entity()
-        entity.serial, entity.coordinator = serial, self.coordinator
+        entity.serial, entity.coordinator, entity.shown = serial, self.coordinator, []
         entity.lock_state = self.coordinator.locks.get(serial, {})
-        await entity._set_locked(locked)
+        entity._attr_is_locking = entity._attr_is_unlocking = None
+        entity.async_write_ha_state = lambda: entity.shown.append((bool(entity._attr_is_locking), bool(entity._attr_is_unlocking)))
+        return entity
 
     @staticmethod
     def confirmed(lock: dict[str, Any], state: str, /, **proof: Any) -> dict[str, Any]:
@@ -186,6 +197,62 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await self.act("removed", True, 200, {"lock": E30})
         self.assertEqual((self.sent, self.coordinator.locks), ([], before))
+
+    async def test_second_request_fails_while_the_first_command_is_running(self) -> None:
+        """Only the first command reaches the gateway, and only its indicator shows until it ends."""
+        before = dict(self.coordinator.locks)
+        for serial, lock in (("e30", E30), ("classic", CLASSIC)):
+            for first in (True, False):
+                for status in (200, 409):
+                    with self.subTest(serial=serial, first=first, status=status):
+                        self.coordinator.locks, self.sent = dict(before), []
+                        self.answered.clear()
+                        state = "locked" if first else "unlocked"
+                        self.reply = (200, {"lock": self.confirmed(lock, state)}) if status == 200 else (409, {"error": "synthetic", "code": "refused"})
+                        entity = self.make_entity(serial)
+                        running = asyncio.create_task(entity.async_lock() if first else entity.async_unlock())
+                        await asyncio.sleep(0)
+                        indicator = (first, not first)
+                        self.assertEqual((entity.shown, len(self.sent)), ([indicator], 1))
+                        for second in (entity.async_lock, entity.async_unlock):
+                            with self.assertRaisesRegex(RuntimeError, "already running"):
+                                await asyncio.wait_for(second(), 1)
+                            self.assertEqual((entity._attr_is_locking or False, entity._attr_is_unlocking or False), indicator)
+                        self.assertEqual((entity.shown, len(self.sent), self.coordinator.locks), ([indicator], 1, before))
+                        self.answered.set()
+                        if status == 200:
+                            await running
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "synthetic"):
+                                await running
+                        self.assertEqual(entity.shown, [indicator, (False, False)])
+                        self.assertEqual(self.coordinator.locks[serial]["state"], state if status == 200 else "unlocked")
+
+                        # The entity accepts a new command once the first one has ended.
+                        self.reply = (200, {"lock": self.confirmed(lock, "locked")})
+                        await entity.async_lock()
+                        self.assertEqual((len(self.sent), entity.shown[-1]), (2, (False, False)))
+
+    async def test_a_cancelled_command_clears_its_indicator(self) -> None:
+        """Stopping an automation must not leave the entity refusing every later command."""
+        self.answered.clear()
+        entity = self.make_entity("e30")
+        running = asyncio.create_task(entity.async_lock())
+        await asyncio.sleep(0)
+        running.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await running
+        self.assertEqual(entity.shown, [(True, False), (False, False)])
+
+    async def test_two_locks_can_be_asked_at_the_same_time(self) -> None:
+        """Each entity guards only its own lock. The gateway decides how to order them."""
+        self.answered.clear()
+        tasks = [asyncio.create_task(self.make_entity(serial).async_lock()) for serial in ("classic", "other")]
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.sent), 2)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 if __name__ == "__main__":

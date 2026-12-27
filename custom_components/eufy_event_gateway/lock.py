@@ -132,11 +132,17 @@ class EufySmartLock(EufyLockEntity, LockEntity):
         await self._operate(False)
 
     async def _operate(self, locked: bool) -> None:
-        """Show the action while the gateway works, then only what the lock reported."""
+        """Run one command at a time, showing the action only while the gateway works.
+
+        A further request fails before it can change the display or reach the
+        gateway, so it cannot end the running command's indicator.
+        """
+        if self._attr_is_locking or self._attr_is_unlocking:
+            raise HomeAssistantError("A lock or unlock command is already running")
         action = "_attr_is_locking" if locked else "_attr_is_unlocking"
         setattr(self, action, True)
-        self.async_write_ha_state()
         try:
+            self.async_write_ha_state()
             await self._set_locked(locked)
         finally:
             setattr(self, action, False)
