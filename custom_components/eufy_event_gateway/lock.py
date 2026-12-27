@@ -243,13 +243,18 @@ class EufyLockSettingEntity(EufyLockEntity):
                 and lock_reading_is_current(settings.get(key)))
 
     async def async_set_setting(self, value: bool | int) -> None:
-        """Publish confirmed facts; ambiguous failures clear settings alone."""
+        """Publish confirmed facts; ambiguous failures and cancellation clear settings alone."""
         try:
             state = await self.coordinator.client.set_lock_setting(self.serial, self.setting, value)
-        except GatewayClientError as error:
-            if error.code in (None, "outcome_unknown") and getattr(error, "status", None) != 400:
+        except (GatewayClientError, asyncio.CancelledError) as error:
+            cancelled = isinstance(error, asyncio.CancelledError)
+
+            # The gateway may still apply a cancelled change, so the old settings must not stay.
+            if cancelled or error.code in (None, "outcome_unknown") and getattr(error, "status", None) != 400:
                 state = {**self.lock_state, "serial": self.serial}
                 state.pop("settings", None)
                 self.coordinator.async_set_lock(state)
+            if cancelled:
+                raise
             raise HomeAssistantError(str(error)) from error
         self.coordinator.async_set_lock(state)

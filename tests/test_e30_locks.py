@@ -370,7 +370,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
                 self.code = code
 
         callback = method("lock.py", "EufyLockSettingEntity", "async_set_setting",
-                          {"GatewayClientError": ClientError, "HomeAssistantError": RuntimeError})
+                          {"asyncio": asyncio, "GatewayClientError": ClientError, "HomeAssistantError": RuntimeError})
         original = {"serial": "synthetic", "state": "locked", "available": True, "settings": {"autoLock": False}}
         published = []
         client = SimpleNamespace(set_lock_setting=AsyncMock())

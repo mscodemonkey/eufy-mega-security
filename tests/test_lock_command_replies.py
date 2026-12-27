@@ -439,6 +439,25 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entity.shown, [(True, False), (False, False)])
         self.assertEqual(self.coordinator.locks, {**before, "e30": {**E30, "state": "unknown", "available": False}})
 
+    async def test_a_cancelled_setting_change_clears_only_that_locks_settings(self) -> None:
+        """The lock may already have applied the change, which says nothing about its bolt."""
+        settings = {"autoLock": False, "volume": 1}
+        for serial, lock in (("e30", E30), ("other", OTHER)):
+            self.coordinator.locks[serial] = {**lock, "settings": dict(settings)}
+        before = dict(self.coordinator.locks)
+        self.answered.clear()
+        entity = self.setting_entity()
+        entity.serial, entity.setting, entity.coordinator, entity.lock_state = "e30", "autoLock", self.coordinator, before["e30"]
+        running = asyncio.create_task(entity.async_set_setting(True))
+        await asyncio.sleep(0)
+        self.assertEqual(self.sent, [("POST", "http://synthetic/api/locks/e30/settings", {"setting": "autoLock", "value": True})])
+        self.assertEqual(self.coordinator.locks, before)
+        running.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await running
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.coordinator.locks, {**before, "e30": E30})
+
     async def test_two_locks_can_be_asked_at_the_same_time(self) -> None:
         """Each entity guards only its own lock. The gateway decides how to order them."""
         self.answered.clear()
