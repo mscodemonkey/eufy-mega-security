@@ -126,18 +126,19 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
             return Response()
 
         client = load("client.py", {"lock_reading_is_current": None, "lock_setting_is_current": None, "keep_newer_lock_facts": None, "lock_fact_time": None,
-                                    "doubt_lock_facts": None, "settle_lock_facts": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
+                                    "doubt_lock_facts": None, "settle_lock_facts": None, "keep_latest_lock_facts": None, "latest_lock_facts": None, "GatewayClientError": None, "GatewayAuthenticationError": None, "GatewayClient": {
             "__init__", "_url", "_json", "_raise_for_status", "_lock_state", "_lock_confirmed", "set_lock_state",
             "set_lock_setting"}},
             {"ClientError": TransportError, "ClientResponseError": TransportError, "ClientTimeout": lambda total: total,
              "quote": quote, "datetime": FrozenClock, "timezone": timezone})
         coordinator = load("coordinator.py", {"EufyGatewayCoordinator": {"async_set_lock", "async_doubt_lock", "_settle_lock", "_apply_event"}},
-                           {name: client[name] for name in ("GatewayClientError", "doubt_lock_facts", "settle_lock_facts")})["EufyGatewayCoordinator"]()
+                           {name: client[name] for name in ("GatewayClientError", "doubt_lock_facts", "settle_lock_facts",
+                                                          "keep_latest_lock_facts", "latest_lock_facts")})["EufyGatewayCoordinator"]()
         coordinator.client = client["GatewayClient"](SimpleNamespace(request=request), "http://synthetic")
         coordinator.cameras, coordinator.stations, coordinator.sensors = {}, {}, {}
         coordinator.locks = {lock["serial"]: dict(lock) for lock in (E30, CLASSIC, OTHER)}
         coordinator._sync_device_names, coordinator._lock_events, coordinator._lock_inventories = lambda _data: None, {}, 0
-        coordinator._lock_doubts, coordinator._lock_doubt_counts = {}, {}
+        coordinator._lock_doubts, coordinator._lock_doubt_counts, coordinator._lock_latest = {}, {}, {}
         coordinator.async_set_updated_data = lambda data: setattr(coordinator, "locks", data["locks"])
         self.coordinator = coordinator
         self.error = client["GatewayClientError"]
@@ -500,6 +501,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         """Start the next case from these records, without what an earlier case put in doubt."""
         self.coordinator.locks = {serial: dict(lock) for serial, lock in records.items()}
         self.coordinator._lock_doubts.clear()
+        self.coordinator._lock_latest.clear()
 
     async def setting_fails_as_unknown(self, setting: str, value: bool | int, reply: dict[str, Any] | tuple[int, Any]) -> None:
         """Check that one unconfirmed change clears only the requested lock's settings."""
@@ -747,6 +749,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
 
     async def change_during_update(self, setting: str, before: Any, cached: Any, reply: dict[str, Any]) -> dict[str, Any]:
         """Turn a setting on, replace the cached settings while the reply is held, and return the resulting record."""
+        self.coordinator._lock_latest.clear()
         for serial, lock in (("e30", E30), ("other", OTHER)):
             self.coordinator.locks[serial] = {**lock, **({"settings": before} if before else {})}
         others, record = dict(self.coordinator.locks), dict(E30)

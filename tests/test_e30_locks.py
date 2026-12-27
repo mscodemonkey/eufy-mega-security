@@ -32,7 +32,7 @@ def freshness_rules():
     """Load the shipped freshness rules that entities share with command replies."""
     tree = ast.parse((ROOT / "client.py").read_text())
     names = ("lock_reading_is_current", "lock_setting_is_current", "keep_newer_lock_facts", "lock_fact_time",
-             "doubt_lock_facts", "settle_lock_facts")
+             "doubt_lock_facts", "settle_lock_facts", "keep_latest_lock_facts", "latest_lock_facts")
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
              or isinstance(node, ast.Assign) and node.targets[0].id == "LOCK_SETTING_GROUPS"]
     namespace = {"Any": Any, "datetime": datetime, "timezone": timezone}
@@ -42,7 +42,7 @@ def freshness_rules():
 
 def doubting_coordinator(client, record, published):
     """Run the shipped doubt handling over one cached record, collecting what it publishes."""
-    owner = SimpleNamespace(client=client, locks={record["serial"]: record}, _lock_doubts={}, _lock_doubt_counts={})
+    owner = SimpleNamespace(client=client, locks={record["serial"]: record}, _lock_doubts={}, _lock_doubt_counts={}, _lock_latest={})
     for name in ("_settle_lock", "async_doubt_lock"):
         setattr(owner, name, partial(method("coordinator.py", "EufyGatewayCoordinator", name, freshness_rules()), owner))
     owner.async_set_lock = lambda lock: published.append(owner._settle_lock(lock))
@@ -175,7 +175,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_all_event_families_preserve_siblings_and_empty_locks_replace(self):
         """Full and single updates must never erase an unrelated inventory."""
-        namespace = {"GatewayClientError": ValueError}
+        namespace = {"GatewayClientError": ValueError, **freshness_rules()}
         callbacks = {name: method("coordinator.py", "EufyGatewayCoordinator", name, namespace)
                      for name in ("_apply_event", "async_set_camera", "async_set_station", "async_set_lock", "_settle_lock")}
 
@@ -186,7 +186,7 @@ class E30LockTest(unittest.IsolatedAsyncioTestCase):
                 """Start with one record in every family."""
                 self.data = {family: {family: {"serial": family}} for family in ("cameras", "stations", "sensors", "locks")}
                 self.client = SimpleNamespace(_lock_state=lambda value: value)
-                self._lock_events, self._lock_inventories, self._lock_doubts = {}, 0, {}
+                self._lock_events, self._lock_inventories, self._lock_doubts, self._lock_latest = {}, 0, {}, {}
 
             def __getattr__(self, name):
                 """Read dynamic inventories after each production update."""

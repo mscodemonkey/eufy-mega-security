@@ -50,14 +50,16 @@ class _CoordinatorEntity:
 
 
 _CLIENT = _load("client.py", {"lock_reading_is_current", "lock_setting_is_current", "LOCK_SETTING_GROUPS", "lock_fact_time",
-                              "keep_newer_lock_facts", "doubt_lock_facts", "settle_lock_facts",
+                              "keep_newer_lock_facts", "doubt_lock_facts", "settle_lock_facts", "keep_latest_lock_facts",
+                              "latest_lock_facts",
                               "GatewayClientError"}, {"Any": Any, "datetime": datetime, "timezone": timezone})
 _LOCK = _load("lock.py", {"EufyLockEntity", "EufySmartLock", "EufyLockSettingEntity"}, {
     **_CLIENT, "asyncio": asyncio, "CoordinatorEntity": _CoordinatorEntity, "LockEntity": type("LockEntity", (), {
         "_attr_is_locking": None, "_attr_is_unlocking": None}), "EufyGatewayCoordinator": object,
     "EntityCategory": SimpleNamespace(CONFIG="config"), "HomeAssistantError": RuntimeError})
 _NAMESPACE = {"asyncio": asyncio, "Any": Any, "GatewayClientError": RuntimeError,
-              "UpdateFailed": RuntimeError, **{name: _CLIENT[name] for name in ("keep_newer_lock_facts", "doubt_lock_facts", "settle_lock_facts")}}
+              "UpdateFailed": RuntimeError, **{name: _CLIENT[name] for name in (
+                  "keep_newer_lock_facts", "doubt_lock_facts", "settle_lock_facts", "keep_latest_lock_facts", "latest_lock_facts")}}
 exec(compile(ast.fix_missing_locations(_METHODS), str(_SOURCE), "exec"), _NAMESPACE)
 
 
@@ -74,7 +76,8 @@ class PollOrderTests(unittest.IsolatedAsyncioTestCase):
                 "stations": {}, "sensors": {}, "locks": {}}
         fetched = {"cameras": [old, {"serial": "sibling", "battery": 20}],
                    "stations": [{"serial": "base"}], "sensors": [], "locks": []}
-        owner = SimpleNamespace(data=data, _lock_events={}, _lock_inventories=0, _lock_doubts={}, _lock_doubt_counts={})
+        owner = SimpleNamespace(data=data, _lock_events={}, _lock_inventories=0, _lock_doubts={},
+                                _lock_doubt_counts={}, _lock_latest={})
         owner._settle_lock = lambda row: _NAMESPACE["_settle_lock"](owner, row)
 
         async def read(family):
@@ -394,6 +397,7 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
     fixture, lock_fixture = LockPollOrderTests.fixture, LockPollOrderTests.lock_fixture
     lock, SETTINGS = LockPollOrderTests.lock, LockPollOrderTests.SETTINGS
     BEFORE, POLLED, REPLIED, LATER = (getattr(LockPollOrderTests, name) for name in ("BEFORE", "POLLED", "REPLIED", "LATER"))
+    BETWEEN = (datetime.now(timezone.utc) - timedelta(seconds=25)).isoformat()
     PATHS = ("poll", "full inventory", "single update")
 
     def e30(self, state: str, observed: str, **changes: Any) -> dict[str, Any]:
@@ -453,16 +457,23 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
                         entity = _LOCK["EufySmartLock"](owner, "door")
                         self.assertEqual((entity.available, entity.is_locked), (False, None))
                         for path in (*self.PATHS, *self.PATHS):
-                            for record in (original, make("locked", self.BEFORE), make("unlocked", self.LATER, available=False)):
+                            for record in (original, make("locked", self.BEFORE), make("unlocked", self.BETWEEN, available=False)):
                                 await self.deliver(owner, path, record)
-                                self.assertEqual(owner.locks["door"], {**record, "state": "unknown", "available": False})
+                                self.assertEqual((owner.locks["door"]["state"], owner.locks["door"]["available"]), ("unknown", False))
                                 self.assertEqual((entity.available, entity.is_locked), (False, None))
                         moved = make("unlocked", self.REPLIED)
                         await self.deliver(owner, newer, moved)
                         self.assertEqual(owner.locks["door"], moved)
                         self.assertEqual((entity.available, entity.is_locked), (True, False))
 
-                        # The doubt is settled, so later records count as usual.
+                        # The reading from before the command may still arrive, but it stays older than the new one.
+                        for path in self.PATHS:
+                            for old in (original, make("locked", self.BEFORE), {**original, "state": "unknown", "available": False, "batteryPercent": None}):
+                                await self.deliver(owner, path, {**old, "name": "Renamed"})
+                                self.assertEqual(owner.locks["door"], {**moved, "name": "Renamed"})
+                                self.assertEqual((entity.available, entity.is_locked), (True, False))
+
+                        # Later records count as usual.
                         await self.deliver(owner, "poll", make("locked", self.LATER))
                         self.assertEqual((entity.available, entity.is_locked), (True, True))
 
@@ -485,6 +496,62 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("door", owner.locks)
                     await self.deliver(owner, path, original)
                     self.assertEqual(owner.locks["door"]["state"], "unknown", "the old reading does not return with the lock")
+
+    async def test_older_reading_never_replaces_a_newer_one(self) -> None:
+        """This holds without any command, after a removal and for each group of settings by its own time."""
+        newest, older = self.e30("unlocked", self.REPLIED), self.e30("locked", self.POLLED)
+        older["settings"] = {**older["settings"], "autoLock": True, "notifications": False}
+        for path in self.PATHS:
+            with self.subTest(path):
+                owner, gate, _, sibling = self.lock_fixture(newest, [], None)
+                owner.sibling = sibling
+                gate.set()
+                await self.deliver(owner, path, newest)
+                await self.deliver(owner, path, older)
+                self.assertEqual(owner.locks["door"], newest)
+
+                # Only the notification settings are newer here.
+                mixed = {**older, "settings": {**older["settings"], "notificationsObservedAt": self.LATER}}
+                await self.deliver(owner, path, mixed)
+                self.assertEqual(owner.locks["door"], {**newest, "settings": {
+                    **newest["settings"], "notifications": False, "notificationsObservedAt": self.LATER}})
+                if path != "single update":
+                    await self.deliver(owner, path, None)
+                    self.assertNotIn("door", owner.locks)
+                    await self.deliver(owner, path, older)
+                    self.assertEqual((owner.locks["door"]["state"], owner.locks["door"]["stateObservedAt"]), ("unlocked", self.REPLIED))
+
+    async def test_older_reading_does_not_undo_a_withdrawal(self) -> None:
+        """The gateway withdraws a reading by marking the lock unavailable, and settings by clearing their time."""
+        for path in self.PATHS:
+            with self.subTest(path):
+                newest = self.e30("unlocked", self.REPLIED)
+                owner, gate, _, sibling = self.lock_fixture(newest, [], None)
+                owner.sibling = sibling
+                gate.set()
+                await self.deliver(owner, path, newest)
+                withdrawn = {**newest, "state": "unknown", "available": False, "settings": dict.fromkeys(self.SETTINGS)}
+                await self.deliver(owner, path, withdrawn)
+                self.assertEqual(owner.locks["door"], withdrawn)
+                await self.deliver(owner, path, self.e30("locked", self.POLLED))
+                self.assertEqual(owner.locks["door"], withdrawn)
+                await self.deliver(owner, path, self.e30("locked", self.LATER))
+                self.assertEqual(owner.locks["door"], self.e30("locked", self.LATER))
+
+    async def test_expired_or_impossible_time_does_not_block_readings(self) -> None:
+        """A corrected gateway clock must not hide good readings for as long as the correction."""
+        now = datetime.now(timezone.utc)
+        good = self.e30("unlocked", self.REPLIED)
+        for name, seconds in (("clock was far ahead", 3_600), ("clock was slightly ahead", 5)):
+            for path in self.PATHS:
+                with self.subTest(name, path=path):
+                    ahead = self.e30("locked", (now + timedelta(seconds=seconds)).isoformat())
+                    owner, gate, _, sibling = self.lock_fixture(ahead, [], None)
+                    owner.sibling = sibling
+                    gate.set()
+                    await self.deliver(owner, path, ahead)
+                    await self.deliver(owner, path, good)
+                    self.assertEqual(owner.locks["door"], good if seconds > 360 else ahead)
 
     async def test_lock_removed_before_the_doubt_does_not_return_with_its_old_reading(self) -> None:
         """The cache no longer shows the old reading, so the request's own copy has to."""

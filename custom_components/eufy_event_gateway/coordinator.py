@@ -26,7 +26,10 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .client import GatewayClient, GatewayClientError, doubt_lock_facts, keep_newer_lock_facts, settle_lock_facts
+from .client import (
+    GatewayClient, GatewayClientError, doubt_lock_facts, keep_latest_lock_facts, keep_newer_lock_facts, latest_lock_facts,
+    settle_lock_facts,
+)
 from .camera_control_queue import CameraControlNotSentError, CameraControlQueue
 from .const import DOMAIN
 from .image_cache import CameraImageCache
@@ -79,6 +82,11 @@ class EufyGatewayCoordinator(
         # reading, whichever way it arrives. The count tells a running poll of new doubts.
         self._lock_doubts: dict[str, dict[str, datetime | None]] = {}
         self._lock_doubt_counts: dict[str, int] = {}
+
+        # When each lock's bolt and settings were last read, and what was published for
+        # them. This outlasts the cached record, so a lock that is removed and comes back
+        # cannot bring an older reading with it.
+        self._lock_latest: dict[str, dict[str, tuple[datetime, dict[str, Any]]]] = {}
 
         # How many full lock inventories have replaced the cache. One that arrives
         # during a poll also settles which locks are absent.
@@ -261,15 +269,21 @@ class EufyGatewayCoordinator(
         self.async_set_updated_data(updated)
 
     def _settle_lock(self, lock: dict[str, Any]) -> dict[str, Any]:
-        """Withhold what an earlier request put in doubt, unless this record has a newer reading."""
+        """Make one record fit to publish, whichever way it arrived.
+
+        Readings older than the last ones published are replaced by those. Facts that an
+        earlier request put in doubt are withheld, unless this record has a newer reading.
+        """
         serial = lock["serial"]
-        if serial not in self._lock_doubts:
-            return lock
-        lock, left = settle_lock_facts(lock, self._lock_doubts[serial])
-        if left:
-            self._lock_doubts[serial] = left
-        else:
-            del self._lock_doubts[serial]
+        latest = self._lock_latest.get(serial, {})
+        lock = keep_latest_lock_facts(lock, latest)
+        if serial in self._lock_doubts:
+            lock, left = settle_lock_facts(lock, self._lock_doubts[serial])
+            if left:
+                self._lock_doubts[serial] = left
+            else:
+                del self._lock_doubts[serial]
+        self._lock_latest[serial] = latest_lock_facts(lock, latest)
         return lock
 
     def async_doubt_lock(self, serial: str, before: dict[str, Any], *facts: str) -> None:

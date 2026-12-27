@@ -147,6 +147,37 @@ def settle_lock_facts(lock: dict[str, Any], doubt: dict[str, datetime | None]) -
     return lock, left
 
 
+def keep_latest_lock_facts(lock: dict[str, Any], latest: dict[str, tuple[datetime, dict[str, Any]]]) -> dict[str, Any]:
+    """Replace each group of facts in a record that is older than the group published last.
+
+    ``latest`` holds, by the name of its time, when each group was last read and what was
+    published for it. A record without a time withdraws a group, so it is never older. A
+    time far from this computer's clock protects nothing, or a corrected gateway clock
+    would hide good readings for as long as the correction.
+    """
+    lock, now = dict(lock), datetime.now(timezone.utc)
+    for fact, (read, facts) in latest.items():
+        time = lock_fact_time(lock if fact == "stateObservedAt" else lock.get("settings"), fact)
+        if time and time < read and abs((now - read).total_seconds()) <= 360:
+            if fact == "stateObservedAt":
+                lock.update(facts)
+            else:
+                lock["settings"] = {**lock["settings"], **facts}
+    return lock
+
+
+def latest_lock_facts(lock: dict[str, Any], latest: dict[str, tuple[datetime, dict[str, Any]]]) -> dict[str, tuple[datetime, dict[str, Any]]]:
+    """Remember what is now published for each group. A withdrawn group keeps the time of its last reading."""
+    groups = {"stateObservedAt": (lock, ("state", "available", "batteryPercent")),
+              **{fact: (lock.get("settings") or {}, names) for fact, names in LOCK_SETTING_GROUPS.items()}}
+    result = {}
+    for fact, (record, names) in groups.items():
+        read = lock_fact_time(record, fact) or latest.get(fact, (None,))[0]
+        if read:
+            result[fact] = (read, {key: record.get(key) for key in (*names, fact)})
+    return result
+
+
 class GatewayClientError(Exception):
     """Report a gateway failure with optional HTTP status and fixed command code."""
 
