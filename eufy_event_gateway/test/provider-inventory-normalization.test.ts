@@ -90,7 +90,8 @@ test("refreshes standalone T8224 battery readings without replacing a partial bi
   const [known] = parseMegaInventory({ devices: [{
     device_sn: "bell", device_model: "T8224", device_type: 96, category: "eufy_security",
     parent_sn: "bell", device_channel: 0, member: { admin_user_id: "fixture-owner" },
-    params: [{ param_type: 1101, param_value: 55 }, { param_type: 1198, param_value: 99 }],
+    params: [{ param_type: 1101, param_value: 55 }, { param_type: 1198, param_value: 99 },
+      { param_type: 1142, param_value: -75 }],
   }] });
   const [partial] = parseMegaInventory({ devices: [{
     device_sn: "bell", params: [
@@ -101,15 +102,18 @@ test("refreshes standalone T8224 battery readings without replacing a partial bi
   assert.ok(known && partial);
   const merged = mergeInventoryMetadata(known, partial);
   assert.equal(inventoryBindingChanged(known, merged), false);
+  assert.deepEqual(merged.paramTypes, [1101, 1138, 1198, 2111]);
   assert.deepEqual(merged.reads, {
-    batteryLevel: 46, batteryHealth: 99, batteryTemperature: 22, batteryCharging: false,
+    batteryLevel: 46, batteryHealth: 99, batteryTemperature: 22, batteryCharging: false, wifiRssi: -75,
   });
   for (const conflict of [
     { model: "T8215" }, { deviceType: 97 }, { category: "eufy_care" },
     { parentSerial: "hub" }, { channel: 1 }, { adminUserId: "other-owner" },
     { memberUserId: "other-member" }, { memberType: 2 },
   ]) {
-    assert.deepEqual(mergeInventoryMetadata(known, { ...partial, ...conflict }).reads, known.reads);
+    const rejected = mergeInventoryMetadata(known, { ...partial, ...conflict });
+    assert.deepEqual(rejected.paramTypes, [1101, 1198]);
+    assert.deepEqual(rejected.reads, known.reads);
   }
   assert.deepEqual(mergeInventoryMetadata({ ...known, parentSerial: "hub" }, partial).reads, known.reads);
   assert.deepEqual(mergeInventoryMetadata({ ...known, model: "T8223", deviceType: 95 }, partial).reads, known.reads);
