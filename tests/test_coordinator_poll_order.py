@@ -598,6 +598,23 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
             await self.deliver(owner, path, original)
             self.assertEqual((owner.locks["door"]["state"], owner.locks["door"]["available"]), ("unknown", False))
 
+    async def test_reading_published_before_the_lock_was_removed_does_not_settle_the_doubt(self) -> None:
+        """Neither the cache nor the request's own copy shows this reading, but it was published before the doubt."""
+        first = self.e30("unlocked", self.POLLED)
+
+        def during(owner: Any) -> None:
+            """Publish one more reading and then remove the lock."""
+            _NAMESPACE["_apply_event"](owner, {"lock": first})
+            _NAMESPACE["_apply_event"](owner, {"locks": [owner.sibling]})
+
+        for path in self.PATHS:
+            with self.subTest(path=path):
+                owner = await self.start(self.e30("locked", self.BEFORE), "cancelled", lambda owner: _LOCK["EufySmartLock"](owner, "door").async_unlock(), during)
+                await self.deliver(owner, path, first)
+                self.assertEqual((owner.locks["door"]["state"], owner.locks["door"]["available"]), ("unknown", False))
+                await self.deliver(owner, path, self.e30("locked", self.REPLIED))
+                self.assertEqual(owner.locks["door"]["state"], "locked")
+
     async def test_reading_published_before_the_doubt_does_not_settle_it(self) -> None:
         """The gateway reads the lock before it sends a command, so that reading is no result."""
         first = self.e30("locked", self.POLLED)
@@ -627,7 +644,11 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(owner.locks["door"]["state"], "locked")
 
     async def test_poll_settles_only_doubts_from_before_it_started(self) -> None:
-        """A request that ends in doubt during a poll says nothing about facts that it could not change."""
+        """A request that ends in doubt during a poll says nothing about facts that it could not change.
+
+        News that arrives meanwhile decides whether the lock exists and may be controlled,
+        but an old reading in it does not cost the poll its newer ones.
+        """
         unknown = _CLIENT["GatewayClientError"]("synthetic", code="outcome_unknown")
         original, polled = self.e30("locked", self.BEFORE), self.e30("unlocked", self.REPLIED)
         polled["settings"] = {**polled["settings"], "autoLock": True, "notifications": False}
@@ -637,9 +658,13 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
                           lambda owner: _LOCK["EufySmartLock"](owner, "door").async_unlock())
         cases = (("setting, then unlock", settings, bolt, {**polled, **withheld}), ("unlock, then setting", bolt, settings, bare),
                  ("setting twice", settings, settings, bare), ("unlock twice", bolt, bolt, {**polled, **withheld}))
-        for name, first, second, expected in cases:
+        readonly = {key: value for key, value in original.items() if key != "controlSupported"}
+        news = {"none": lambda owner: None, "full inventory": lambda owner: {"locks": [original, owner.sibling]}, "single update": lambda owner: {"lock": original},
+                "control withdrawn": lambda owner: {"locks": [readonly, owner.sibling]}, "lock removed": lambda owner: {"locks": [owner.sibling]}}
+        for (name, first, second, wanted), arrived in ((case, arrived) for case in cases for arrived in news):
             for ending in ("cancelled", "uncertain"):
-                with self.subTest(name, ending=ending):
+                with self.subTest(name, ending=ending, arrived=arrived):
+                    expected = {key: value for key, value in wanted.items() if arrived != "control withdrawn" or key != "controlSupported"}
                     owner = await self.start(original, "uncertain", first)
                     entered, gate, answer = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -665,14 +690,19 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
                     answer.set()
                     with self.assertRaises(asyncio.CancelledError if ending == "cancelled" else RuntimeError):
                         await request
+                    if event := news[arrived](owner):
+                        _NAMESPACE["_apply_event"](owner, event)
                     gate.set()
                     result = await asyncio.wait_for(poll, 1)
                     owner.async_set_updated_data(result)
+                    if arrived == "lock removed":
+                        self.assertNotIn("door", owner.locks)
+                        continue
                     self.assertEqual(owner.locks["door"], expected)
 
                     # What the poll could not settle still needs a newer reading.
                     await self.deliver(owner, "poll", polled)
-                    self.assertEqual(owner.locks["door"], expected)
+                    self.assertEqual(owner.locks["door"], wanted)
                     later = self.e30("unlocked", self.LATER)
                     await self.deliver(owner, "poll", later)
                     self.assertEqual(owner.locks["door"], later)

@@ -230,10 +230,16 @@ class EufyGatewayCoordinator(
                 if serial not in current:
                     updated[family].pop(serial, None)
                 elif current[serial] is not previous.get(serial):
-                    if family == "locks" and serial in previous and self._lock_events.get(serial) == lock_events.get(serial):
-                        if serial in updated[family]:
-                            polled = updated[family][serial]
-                            updated[family][serial] = keep_newer_lock_facts(previous[serial], current[serial], polled, inventory=polled)
+                    if family == "locks":
+
+                        # Only an event says whether the lock exists and what it is called. Its readings go by their own times.
+                        event = serial not in previous or self._lock_events.get(serial) != lock_events.get(serial)
+                        polled = updated[family].get(serial)
+                        if polled:
+                            updated[family][serial] = keep_newer_lock_facts(previous.get(serial, {}), current[serial], polled,
+                                                                            inventory=current[serial] if event else polled)
+                        elif event:
+                            updated[family][serial] = current[serial]
                     else:
                         updated[family][serial] = current[serial]
         if self._lock_inventories != lock_inventories:
@@ -295,7 +301,8 @@ class EufyGatewayCoordinator(
         ``before`` is the cached record when the request left. A lock that was removed
         meanwhile stays removed, but its old reading must not come back with it later.
         """
-        self._lock_doubts[serial] = doubt_lock_facts(self._lock_doubts.get(serial, {}), facts, before, self.locks.get(serial, {}))
+        self._lock_doubts[serial] = doubt_lock_facts(self._lock_doubts.get(serial, {}), facts, before, self.locks.get(serial, {}),
+                                                    latest=self._lock_latest.get(serial))
         counts = self._lock_doubt_counts.get(serial, {})
         self._lock_doubt_counts[serial] = {**counts, **{fact: counts.get(fact, 0) + 1 for fact in facts}}
         if serial in self.locks:

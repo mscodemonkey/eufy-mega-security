@@ -110,19 +110,21 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     return merged
 
 
-def doubt_lock_facts(doubt: dict[str, datetime | None], facts: tuple[str, ...], *records: dict[str, Any]) -> dict[str, datetime | None]:
+def doubt_lock_facts(doubt: dict[str, datetime | None], facts: tuple[str, ...], *records: dict[str, Any],
+                     latest: dict[str, tuple[datetime, dict[str, Any]]] | None = None) -> dict[str, datetime | None]:
     """Remember the latest known time of each group of facts that an uncertain request put in doubt.
 
     A group is named by its own time: ``stateObservedAt`` for the bolt, ``observedAt`` or
     ``notificationsObservedAt`` for settings. The records are everything that may show it
-    as it was before the request acted. An existing doubt never moves back.
+    as it was before the request acted, and ``latest`` is what was published last, also
+    for a lock that is no longer listed. An existing doubt never moves back.
     """
-    def latest(fact: str) -> datetime | None:
-        """Find the last time that any record gives for this group."""
+    def last_known(fact: str) -> datetime | None:
+        """Find the last time that anything gives for this group."""
         found = [lock_fact_time(record if fact == "stateObservedAt" else record.get("settings"), fact) for record in records]
-        return max((time for time in (doubt.get(fact), *found) if time), default=None)
+        return max((time for time in (doubt.get(fact), (latest or {}).get(fact, (None,))[0], *found) if time), default=None)
 
-    return {**doubt, **{fact: latest(fact) for fact in facts}}
+    return {**doubt, **{fact: last_known(fact) for fact in facts}}
 
 
 def settle_lock_facts(lock: dict[str, Any], doubt: dict[str, datetime | None]) -> tuple[dict[str, Any], dict[str, datetime | None]]:
