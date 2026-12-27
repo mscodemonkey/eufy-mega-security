@@ -61,6 +61,21 @@ test("a direct reading outlasts an older cloud value but never a later change", 
   assert.equal(heldLockReading({ ...cloud, state: "locked" }, stamped(second - 60), reading, readAt + 1), null, "cloud agrees");
 });
 
+test("an uncertain command keeps the lock unknown until the cloud is strictly newer", () => {
+  const readAt = 1_800_000_000_500, second = 1_800_000_000;
+  const reading = { state: "unknown", batteryPercent: null, readAt } as const;
+  const stamped = (time?: unknown): MegaDevice => row(FRONT, { params: [{ param_type: 6000, param_value: "3", update_time: time }] });
+  for (const state of ["locked", "unlocked", "unknown"] as const) {
+    const cloud: SmartLockState = { serial: FRONT, name: "Lock", model: "T8520", state, available: true, batteryPercent: 70,
+      stateObservedAt: "2026-12-26T00:00:00.000Z", readOnly: true, observationSource: "cloud_inventory" };
+    for (const time of [undefined, second - 60, second]) {
+      assert.deepEqual(heldLockReading(cloud, stamped(time), reading, readAt + 179_999), { ...cloud, state: "unknown", available: false }, `${state} ${time}`);
+    }
+    assert.equal(heldLockReading(cloud, stamped(second + 1), reading, readAt + 60_000), null, "later value");
+    assert.equal(heldLockReading(cloud, stamped(second - 60), reading, readAt + 180_000), null, "too old");
+  }
+});
+
 type Reading = "locked" | "unlocked" | Error;
 
 /** Start a provider over synthetic locks, with each lock's answers supplied by the test. */
@@ -197,3 +212,61 @@ test("a lock notification reads the cloud again without contacting the lock", as
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(inventory.mock.callCount(), before + 1); assert.deepEqual(order, []);
 });
+
+/** Build the front door's cloud row with one reported state and the time Eufy stamped on it. */
+const reported = (value: "3" | "4", stampedAt: number): MegaDevice =>
+  row(FRONT, { params: [{ param_type: 6000, param_value: value, update_time: Math.floor(stampedAt / 1_000) }, { param_type: 6001, param_value: "70" }] });
+
+/** Let a lock notification fetch the cloud inventory again, and wait until it is published. */
+async function readCloudAgain(push: (event: MegaPushEvent) => void, inventory: { mock: { callCount(): number } }): Promise<void> {
+  const before = inventory.mock.callCount();
+  const event = parsePushEvent({ device_sn: FRONT, station_sn: FRONT, type: "51",
+    payload: Buffer.from(JSON.stringify({ event_type: 257, device_sn: FRONT })).toString("base64") });
+  push({ ...event!, transportSentAtMilliseconds: Date.now() });
+  for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(inventory.mock.callCount(), before + 1);
+}
+
+for (const [locked, first, old, moved] of [[true, "unlocked", "3", "4"], [false, "locked", "4", "3"]] as const) {
+  const command = locked ? "lock" : "unlock";
+  for (const cause of ["no reading afterwards", "a lost connection"] as const) {
+    test(`an uncertain ${command} after ${cause} is not hidden by the old cloud value`, async context => {
+      const rows = [reported(old, Date.now() - 600_000)];
+      const { provider, inventory, latest, push } = await house(context, { [FRONT]: [first, new T85V0StatusError("timeout")] }, { resultCode: null, rows });
+      if (cause === "a lost connection") context.mock.method(FirstPartyPpcsSession.prototype, "commandStandaloneLock",
+        async (_identity: unknown, _command: string, _sequence: number, _current: () => void, sent: () => void) => { sent(); throw new T85V0StatusError("session"); });
+      await assert.rejects(provider.setLockState(FRONT, locked), failure("outcome_unknown"));
+      for (let check = 0; check < 2; check++) {
+        await readCloudAgain(push, inventory);
+        assert.equal(latest(FRONT)?.state, "unknown"); assert.equal(latest(FRONT)?.available, false);
+      }
+      rows[0] = reported(moved, Date.now() + 2_000);
+      await readCloudAgain(push, inventory);
+      assert.equal(latest(FRONT)?.state, locked ? "locked" : "unlocked"); assert.equal(latest(FRONT)?.available, true);
+    });
+  }
+
+  test(`a change while the connection closes after a confirmed ${command} counts as later`, async context => {
+    const rows = [reported(old, Date.now() - 600_000)], closing = Promise.withResolvers<void>(), reached = Promise.withResolvers<void>();
+    const { provider, inventory, latest, push } = await house(context, { [FRONT]: [first, locked ? "locked" : "unlocked"] }, { rows });
+    context.mock.method(FirstPartyPpcsSession.prototype, "waitUntilClosed", async () => { reached.resolve(); await closing.promise; });
+    const pending = provider.setLockState(FRONT, locked); await reached.promise;
+    const read = latest(FRONT)!;
+    assert.equal(read.state, locked ? "locked" : "unlocked", "the reading is published before the connection closes");
+    await readCloudAgain(push, inventory);
+    assert.equal(latest(FRONT)?.state, read.state, "an older cloud value does not replace it");
+
+    // Someone turns the lock back before the connection has closed.
+    await new Promise(resolve => setTimeout(resolve, 1_100));
+    rows[0] = reported(old, Date.now());
+    await readCloudAgain(push, inventory);
+    assert.equal(latest(FRONT)?.state, first);
+    await new Promise(resolve => setTimeout(resolve, 1_100));
+    closing.resolve();
+    const state = await pending;
+    assert.equal(state.state, read.state); assert.equal(state.stateObservedAt, read.stateObservedAt, "the reply keeps the time of the reading");
+    assert.equal(latest(FRONT)?.state, first, "the finished command does not undo the later change");
+    await readCloudAgain(push, inventory);
+    assert.equal(latest(FRONT)?.state, first);
+  });
+}

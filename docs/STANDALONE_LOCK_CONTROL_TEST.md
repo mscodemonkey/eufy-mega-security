@@ -65,7 +65,9 @@ unique time of the request.
 - Home Assistant accepts a reply only for the lock, model and state that it requested.
   The model it already knows decides which checks apply.
 - If the result is uncertain, Home Assistant shows an error, and the lock is
-  unavailable until the gateway's next update, usually within a minute.
+  unavailable. The gateway keeps it unknown until the lock is read again, Eufy's cloud
+  has a value stamped later, or three minutes have passed. An older cloud value does
+  not end this sooner.
 - Commands to two locks run one after the other. A second command to the same lock
   waits up to ten seconds before it starts.
 

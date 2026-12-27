@@ -69,31 +69,41 @@ export function standaloneLockControllable(row: MegaDevice, authenticated: (user
     adminUserId: row.member?.admin_user_id ?? null }, authenticated);
 }
 
-/** A state that EMS read from the lock itself, with the local time of that reading. */
+/**
+ * What EMS last learned from the lock itself, with the local time when it did.
+ * "unknown" means that a command was sent but its result could not be read.
+ */
 export interface DirectLockReading {
-  readonly state: "locked" | "unlocked";
+  readonly state: "locked" | "unlocked" | "unknown";
   readonly batteryPercent: number | null;
   readonly readAt: number;
 }
 
 /**
- * Choose between a recent direct reading and a cloud value that disagrees.
+ * Choose between a recent direct reading and the cloud value.
  *
  * Eufy stamps the lock state in whole seconds. A stamp after the reading is a
  * later change, such as auto-lock, so the cloud wins at once. An older or missing
  * stamp is a value that has not caught up, so the reading stands for a short
  * time. That limit also corrects a wrong clock. Null means use the cloud value.
+ *
+ * After an uncertain command the lock stays unknown under the same limit, even if
+ * the old cloud value looks plausible. A stamp from the same second then proves
+ * nothing, so only a strictly later one ends it.
  */
 export function heldLockReading(cloud: SmartLockState, row: MegaDevice | undefined, reading: DirectLockReading | undefined, now: number): SmartLockState | null {
-  if (!reading || cloud.state === reading.state || now < reading.readAt || now - reading.readAt >= DIRECT_READING_HOLD_MILLISECONDS) return null;
+  if (!reading || now < reading.readAt || now - reading.readAt >= DIRECT_READING_HOLD_MILLISECONDS) return null;
+  const uncertain = reading.state === "unknown";
+  if (!uncertain && cloud.state === reading.state) return null;
   const stamps = (row?.params ?? []).filter(parameter => integer(parameter?.param_type) === 6000)
     .map(parameter => integer((parameter as { readonly update_time?: unknown }).update_time));
-  if (stamps.length === 1 && stamps[0] !== null && (stamps[0]! + 1) * 1_000 > reading.readAt) return null;
+  if (stamps.length === 1 && stamps[0] !== null && (stamps[0]! + (uncertain ? 0 : 1)) * 1_000 > reading.readAt) return null;
   return withDirectReading(cloud, reading);
 }
 
-/** Replace only the facts that a direct reading supplies. */
+/** Replace only the facts that a direct reading supplies. An unknown state makes the lock unavailable and keeps its other facts. */
 export function withDirectReading(lock: SmartLockState, reading: DirectLockReading): SmartLockState {
+  if (reading.state === "unknown") return { ...lock, state: "unknown", available: false };
   return { ...lock, state: reading.state, available: true, batteryPercent: reading.batteryPercent ?? lock.batteryPercent,
     stateObservedAt: new Date(reading.readAt).toISOString() };
 }

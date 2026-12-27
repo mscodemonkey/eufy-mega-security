@@ -1051,27 +1051,30 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       try { await cancellableDelay(Math.min(rest, 10_000), undefined, signal ? { signal } : undefined); }
       catch { throw new E30LockError("unavailable"); }
     }
-    let result: LockCommandResult;
-    try { result = await this.runLockCommandTrial(serial, locked ? "lock" : "unlock", signal ?? new AbortController().signal, onDispatch); }
+    let result: LockCommandResult, state: SmartLockState | null = null;
+
+    // Publish as soon as the lock has answered. Closing the connection takes time, and a change meanwhile must count as later.
+    const onResult = ({ after, batteryPercent }: LockCommandResult): void => {
+      state = this.#publishStandaloneLock(serial, { state: after, batteryPercent, readAt: Date.now() });
+    };
+    try { result = await this.runLockCommandTrial(serial, locked ? "lock" : "unlock", signal ?? new AbortController().signal, onDispatch, onResult); }
     catch (error) {
       const failure = error instanceof T85V0StatusError ? error : new T85V0StatusError("session");
       logger.warn("lock_command_failed", t85v0StatusFailureSummary(failure));
-      if (failure.detail?.commandSent) this.#publishStandaloneLock(serial, null);
+      if (failure.detail?.commandSent) this.#publishStandaloneLock(serial, { state: "unknown", batteryPercent: null, readAt: Date.now() });
       throw new E30LockError(failure.detail?.commandSent ? "outcome_unknown" : failure.stage === "busy" ? "busy" : "unavailable");
     }
-    const state = this.#publishStandaloneLock(serial, result.after === "unknown" ? null
-      : { state: result.after, batteryPercent: result.batteryPercent, readAt: Date.now() });
     if (result.outcome === "refused") throw new E30LockError(result.after === result.before ? "refused" : "outcome_unknown");
     if (result.outcome === "unconfirmed" || !result.confirmation || !state) throw new E30LockError("outcome_unknown");
-    return { ...state, confirmation: result.confirmation };
+    return { ...state as SmartLockState, confirmation: result.confirmation };
   }
 
-  /** Publish one direct reading. Null means the bolt may have moved, so the state is unknown until the next observation. */
-  #publishStandaloneLock(serial: string, reading: DirectLockReading | null): SmartLockState | null {
+  /** Publish one direct reading. "unknown" means the bolt may have moved, and lasts until a later observation. */
+  #publishStandaloneLock(serial: string, reading: DirectLockReading): SmartLockState | null {
     const current = this.#classicLocks.find(lock => lock.serial === serial);
     if (!current) return null;
-    if (reading) this.#directLockReadings.set(serial, reading); else this.#directLockReadings.delete(serial);
-    const next: SmartLockState = reading ? withDirectReading(current, reading) : { ...current, state: "unknown", available: false };
+    this.#directLockReadings.set(serial, reading);
+    const next = withDirectReading(current, reading);
     this.#classicLocks = this.#classicLocks.map(lock => lock === current ? next : lock);
     this.#publishLocks();
     return next;
@@ -1596,16 +1599,19 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    * authenticated readings. The lock is read first and nothing is sent when that
    * reading is not authenticated, already matches or is unknown. It is read again
    * afterwards. Only that authenticated reading can confirm the command, and it
-   * never overrides a refusal.
+   * never overrides a refusal. ``onResult`` gets the result as soon as it is
+   * known, before the connection closes.
    */
-  async runLockCommandTrial(serial: string, command: LockCommand, signal: AbortSignal, onDispatch?: () => void): Promise<LockCommandResult> {
+  async runLockCommandTrial(serial: string, command: LockCommand, signal: AbortSignal, onDispatch?: () => void,
+    onResult?: (result: LockCommandResult) => void): Promise<LockCommandResult> {
     this.#assertRtcPreparationIdle();
     if (!this.config.experimentalLockControl || command !== "lock" && command !== "unlock") throw new T85V0StatusError("admission", "feature_disabled");
-    return await this.#lockTrial(serial, signal, command, onDispatch) as LockCommandResult;
+    return await this.#lockTrial(serial, signal, command, onDispatch, onResult) as LockCommandResult;
   }
 
   /** Own one exclusive standalone or attached lock connection for a reading or a command. */
-  async #lockTrial(serial: string, signal: AbortSignal, command?: LockCommand, onDispatch?: () => void): Promise<T85V0StatusSummary | LockCommandResult> {
+  async #lockTrial(serial: string, signal: AbortSignal, command?: LockCommand, onDispatch?: () => void,
+    onResult?: (result: LockCommandResult) => void): Promise<T85V0StatusSummary | LockCommandResult> {
     this.#assertRtcPreparationIdle();
     const device = this.#devices.get(serial), generation = this.#startupGeneration;
     const accountBinding = this.#client.authenticatedBinding();
@@ -1796,13 +1802,14 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         const target = lockCommandTarget(command), first = await read(), firstReceivedAt = seconds(); mark("read");
         const before = first.reportedState;
         const role = accountRole ? { accountRole } : {};
+        const finish = (result: LockCommandResult): LockCommandResult => { onResult?.(result); return result; };
 
         // If this reading would not count as proof, no later one could confirm the command, so do not move the bolt.
         const now = lockReadingEvidence(first);
         if (!lockEvidenceIsFresh(now, serial, requestedAt, firstReceivedAt)) throw new T85V0StatusError("admission", "authenticated_reading_unavailable");
         if (before === "unknown") throw new T85V0StatusError("admission", "current_state_unknown");
         const already = confirmLockState(now, serial, target, requestedAt, firstReceivedAt);
-        if (already) return { command, outcome: "already", before, after: before, batteryPercent: first.batteryPercent, resultCode: null, ...role, confirmation: already };
+        if (already) return finish({ command, outcome: "already", before, after: before, batteryPercent: first.batteryPercent, resultCode: null, ...role, confirmation: already });
 
         // The next step is the only one that can move the bolt.
         boundary = "command";
@@ -1833,7 +1840,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         // A lock that was set up again has a new key, so fetch it again after any doubt.
         if (outcome !== "confirmed") this.#lockPublicKeys.delete(serial);
         logger.info("lock_command_trial", `command=${command} outcome=${outcome} before=${before} after=${after} result_code=${answer.resultCode ?? "none"} reported=${answer.reported} ${timings.join(" ")} finished_ms=${Date.now() - began}`);
-        return { command, outcome, before, after, batteryPercent, resultCode: answer.resultCode, ...role, ...(outcome === "confirmed" ? { confirmation: confirmation! } : {}) };
+        return finish({ command, outcome, before, after, batteryPercent, resultCode: answer.resultCode, ...role, ...(outcome === "confirmed" ? { confirmation: confirmation! } : {}) });
       }
       const keyTime = nextKeyTime();
       const summary = await owned(() => standalone
