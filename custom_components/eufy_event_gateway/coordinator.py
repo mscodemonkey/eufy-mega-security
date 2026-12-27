@@ -73,6 +73,10 @@ class EufyGatewayCoordinator(
         # How many inventory events have named each lock. A poll compares these
         # to tell a gateway event from a command reply, which changes no count.
         self._lock_events: dict[str, int] = {}
+
+        # How many full lock inventories have replaced the cache. One that arrives
+        # during a poll also settles which locks are absent.
+        self._lock_inventories = 0
         self.camera_controls = CameraControlQueue(
             lambda operation: self.config_entry.async_create_background_task(
                 self.hass, operation, "Eufy camera setting"
@@ -173,10 +177,13 @@ class EufyGatewayCoordinator(
 
         A lock command's reply is no inventory. If only a reply changed a lock, the
         poll still decides whether that lock is present and may be controlled.
+
+        A full lock inventory that arrives during the poll is newer than the poll, so
+        a lock that it leaves out stays absent, even if no copy of the cache had it.
         """
         before = {family: dict((self.data or {}).get(family, {}))
                   for family in ("cameras", "stations", "sensors", "locks")}
-        lock_events = dict(self._lock_events)
+        lock_events, lock_inventories = dict(self._lock_events), self._lock_inventories
 
         # Polling is recovery only. Normal updates arrive through the long-lived
         # SSE connection started after the first successful refresh.
@@ -203,6 +210,9 @@ class EufyGatewayCoordinator(
                             updated[family][serial] = merge_polled_lock(previous[serial], current[serial], updated[family][serial])
                     else:
                         updated[family][serial] = current[serial]
+        if self._lock_inventories != lock_inventories:
+            present = (self.data or {}).get("locks", {})
+            updated["locks"] = {serial: lock for serial, lock in updated["locks"].items() if serial in present}
         self._sync_device_names(updated)
         return updated
 
@@ -371,6 +381,7 @@ class EufyGatewayCoordinator(
         if isinstance(locks, list):
             updated = {"cameras": dict(self.cameras), "stations": dict(self.stations),
                        "sensors": dict(self.sensors), "locks": {}}
+            self._lock_inventories += 1
             for lock in locks:
                 try:
                     normalized = self.client._lock_state(lock)

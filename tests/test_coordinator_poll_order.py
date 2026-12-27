@@ -72,7 +72,7 @@ class PollOrderTests(unittest.IsolatedAsyncioTestCase):
                 "stations": {}, "sensors": {}, "locks": {}}
         fetched = {"cameras": [old, {"serial": "sibling", "battery": 20}],
                    "stations": [{"serial": "base"}], "sensors": [], "locks": []}
-        owner = SimpleNamespace(data=data, _lock_events={})
+        owner = SimpleNamespace(data=data, _lock_events={}, _lock_inventories=0)
 
         async def read(family):
             entered.set()
@@ -254,6 +254,33 @@ class LockPollOrderTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(locks.get("door"), None if removed else event)
                         owner.async_set_updated_data({**owner.data, "locks": locks})
                         self.assertFalse(entity.available)
+
+    async def test_full_inventory_during_a_poll_keeps_unlisted_locks_absent(self) -> None:
+        """A lock that only the poll lists stays absent after a newer full inventory, but not after a single update."""
+        door, other = self.lock("locked", self.POLLED), {**self.lock("unlocked", self.LATER), "serial": "other"}
+        cases = (("empty inventory", [{"locks": []}], {}),
+                 ("inventory of another lock", [{"locks": [other]}], {"other": other}),
+                 ("inventory, then a single lock", [{"locks": []}, {"lock": other}], {"other": other}),
+                 ("single lock, then an inventory", [{"lock": other}, {"locks": []}], {}),
+                 ("only a single lock", [{"lock": other}], {"door": door, "other": other}),
+                 ("another family's inventory", [{"sensors": []}], {"door": door}))
+        for name, events, expected in cases:
+            with self.subTest(name):
+                owner, gate, entered, fetched = self.fixture()
+                fetched["locks"], owner.client._lock_state = [door], lambda lock: lock
+                owner.async_set_lock = lambda row: _NAMESPACE["async_set_lock"](owner, row)
+                self.assertEqual(owner.data["locks"], {})
+                task = asyncio.create_task(_NAMESPACE["_async_update_data"](owner))
+                await asyncio.wait_for(entered.wait(), 1)
+                for event in events:
+                    _NAMESPACE["_apply_event"](owner, event)
+                gate.set()
+                result = await asyncio.wait_for(task, 1)
+                self.assertEqual(result["locks"], expected)
+
+                # The next poll starts after the inventory, so it may list the lock again.
+                owner.async_set_updated_data(result)
+                self.assertIn("door", (await _NAMESPACE["_async_update_data"](owner))["locks"])
 
     async def test_uncertain_outcome_stays_unknown_after_the_poll(self) -> None:
         """The poll may have read the bolt before the command moved it, but it still describes the lock."""

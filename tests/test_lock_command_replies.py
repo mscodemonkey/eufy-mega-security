@@ -133,7 +133,7 @@ class LockCommandReplyTest(unittest.IsolatedAsyncioTestCase):
         coordinator.client = client["GatewayClient"](SimpleNamespace(request=request), "http://synthetic")
         coordinator.cameras, coordinator.stations, coordinator.sensors = {}, {}, {}
         coordinator.locks = {lock["serial"]: dict(lock) for lock in (E30, CLASSIC, OTHER)}
-        coordinator._sync_device_names, coordinator._lock_events = lambda _data: None, {}
+        coordinator._sync_device_names, coordinator._lock_events, coordinator._lock_inventories = lambda _data: None, {}, 0
         coordinator.async_set_updated_data = lambda data: setattr(coordinator, "locks", data["locks"])
         self.coordinator = coordinator
         self.error = client["GatewayClientError"]
