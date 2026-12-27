@@ -26,7 +26,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .client import GatewayClient, GatewayClientError
+from .client import GatewayClient, GatewayClientError, merge_polled_lock
 from .camera_control_queue import CameraControlNotSentError, CameraControlQueue
 from .const import DOMAIN
 from .image_cache import CameraImageCache
@@ -69,6 +69,10 @@ class EufyGatewayCoordinator(
             hass.async_add_executor_job,
         )
         self._event_task: asyncio.Task[None] | None = None
+
+        # How many inventory events have named each lock. A poll compares these
+        # to tell a gateway event from a command reply, which changes no count.
+        self._lock_events: dict[str, int] = {}
         self.camera_controls = CameraControlQueue(
             lambda operation: self.config_entry.async_create_background_task(
                 self.hass, operation, "Eufy camera setting"
@@ -166,9 +170,13 @@ class EufyGatewayCoordinator(
         Event and confirmed-command rows are replaced rather than mutated.
         Their identity therefore marks a newer observation, including additions
         and removals, while unchanged rows can still recover from this poll.
+
+        A lock command's reply is no inventory. If only a reply changed a lock, the
+        poll still decides whether that lock is present and may be controlled.
         """
         before = {family: dict((self.data or {}).get(family, {}))
                   for family in ("cameras", "stations", "sensors", "locks")}
+        lock_events = dict(self._lock_events)
 
         # Polling is recovery only. Normal updates arrive through the long-lived
         # SSE connection started after the first successful refresh.
@@ -190,7 +198,11 @@ class EufyGatewayCoordinator(
                 if serial not in current:
                     updated[family].pop(serial, None)
                 elif current[serial] is not previous.get(serial):
-                    updated[family][serial] = current[serial]
+                    if family == "locks" and serial in previous and self._lock_events.get(serial) == lock_events.get(serial):
+                        if serial in updated[family]:
+                            updated[family][serial] = merge_polled_lock(previous[serial], current[serial], updated[family][serial])
+                    else:
+                        updated[family][serial] = current[serial]
         self._sync_device_names(updated)
         return updated
 
@@ -365,15 +377,18 @@ class EufyGatewayCoordinator(
                 except GatewayClientError:
                     continue
                 updated["locks"][normalized["serial"]] = normalized
+                self._lock_events[normalized["serial"]] = self._lock_events.get(normalized["serial"], 0) + 1
             self._sync_device_names(updated)
             self.async_set_updated_data(updated)
 
         lock = event.get("lock")
         if isinstance(lock, dict):
             try:
-                self.async_set_lock(self.client._lock_state(lock))
+                normalized = self.client._lock_state(lock)
             except GatewayClientError:
-                pass
+                return
+            self._lock_events[normalized["serial"]] = self._lock_events.get(normalized["serial"], 0) + 1
+            self.async_set_lock(normalized)
 
     def _sync_device_names(
         self, data: dict[str, dict[str, dict[str, Any]]]

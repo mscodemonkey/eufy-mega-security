@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,10 +20,42 @@ _CLASS = next(node for node in _TREE.body if isinstance(node, ast.ClassDef)
               and node.name == "EufyGatewayCoordinator")
 _METHODS = ast.Module(body=[node for node in _CLASS.body
                            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                           and node.name in {"_async_update_data", "async_set_camera", "_apply_event"}],
+                           and node.name in {"_async_update_data", "async_set_camera", "async_set_lock", "_apply_event"}],
                       type_ignores=[])
+
+
+def _load(file: str, names: set[str], namespace: dict[str, Any]) -> dict[str, Any]:
+    """Compile whole shipped functions and classes without Home Assistant."""
+    tree = ast.parse((_SOURCE.parent / file).read_text())
+    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
+    nodes = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names]
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[future, *nodes], type_ignores=[])), file, "exec"), namespace)
+    return namespace
+
+
+class _CoordinatorEntity:
+    """Stand in for a connected Home Assistant coordinator entity."""
+
+    available = True
+
+    def __class_getitem__(cls, _item: Any) -> type:
+        return cls
+
+    def __init__(self, coordinator: Any) -> None:
+        self.coordinator = coordinator
+
+    def async_write_ha_state(self) -> None:
+        """Ignore display updates."""
+
+
+_CLIENT = _load("client.py", {"lock_reading_is_current", "lock_setting_is_current", "keep_newer_lock_facts", "merge_polled_lock",
+                              "GatewayClientError"}, {"Any": Any, "datetime": datetime, "timezone": timezone})
+_LOCK = _load("lock.py", {"EufyLockEntity", "EufySmartLock", "EufyLockSettingEntity"}, {
+    **_CLIENT, "asyncio": asyncio, "CoordinatorEntity": _CoordinatorEntity, "LockEntity": type("LockEntity", (), {
+        "_attr_is_locking": None, "_attr_is_unlocking": None}), "EufyGatewayCoordinator": object,
+    "EntityCategory": SimpleNamespace(CONFIG="config"), "HomeAssistantError": RuntimeError})
 _NAMESPACE = {"asyncio": asyncio, "Any": Any, "GatewayClientError": RuntimeError,
-              "UpdateFailed": RuntimeError}
+              "UpdateFailed": RuntimeError, "merge_polled_lock": _CLIENT["merge_polled_lock"]}
 exec(compile(ast.fix_missing_locations(_METHODS), str(_SOURCE), "exec"), _NAMESPACE)
 
 
@@ -39,7 +72,7 @@ class PollOrderTests(unittest.IsolatedAsyncioTestCase):
                 "stations": {}, "sensors": {}, "locks": {}}
         fetched = {"cameras": [old, {"serial": "sibling", "battery": 20}],
                    "stations": [{"serial": "base"}], "sensors": [], "locks": []}
-        owner = SimpleNamespace(data=data)
+        owner = SimpleNamespace(data=data, _lock_events={})
 
         async def read(family):
             entered.set()
@@ -119,3 +152,149 @@ class PollOrderTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "synthetic gateway failure"):
             await _NAMESPACE["_async_update_data"](owner)
         self.assertIs(owner.data, result)
+
+
+class LockPollOrderTests(unittest.IsolatedAsyncioTestCase):
+    """Keep a command's outcome, but let the poll describe the lock."""
+
+    fixture = PollOrderTests.fixture
+
+    BEFORE, POLLED, REPLIED, LATER = ((datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat() for age in (40, 30, 20, 10))
+    SETTINGS = {"volume": 2, "autoLock": False, "autoLockDelaySeconds": 60, "notifications": True, "lockedNotifications": True,
+                "unlockedNotifications": True, "observedAt": BEFORE, "notificationsObservedAt": BEFORE}
+
+    def lock(self, state: str, observed: str, **changes: Any) -> dict[str, Any]:
+        """Author one controllable standalone lock."""
+        return {"serial": "door", "name": "Door", "model": "T8520", "state": state, "available": True, "batteryPercent": 70,
+                "stateObservedAt": observed, "readOnly": True, "observationSource": "cloud_inventory", "controlSupported": True, **changes}
+
+    def lock_fixture(self, cached: dict[str, Any], polled: list[dict[str, Any]], outcome: Any):
+        """Hold a poll of the given locks open while one lock request ends with a record or an error."""
+        owner, gate, entered, fetched = self.fixture()
+        sibling = {**self.lock("locked", self.BEFORE), "serial": "sibling"}
+        owner.async_set_updated_data({**owner.data, "locks": {"door": cached, "sibling": sibling}})
+        fetched["locks"] = [*polled, {**sibling, "name": "Recovered"}]
+
+        async def finish(*_args: Any) -> dict[str, Any]:
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        owner.client._lock_state = lambda lock: lock
+        owner.client.set_lock_state = owner.client.set_lock_setting = finish
+        owner.async_set_lock = lambda row: _NAMESPACE["async_set_lock"](owner, row)
+        return owner, gate, entered, sibling
+
+    async def poll_around(self, owner: Any, gate: asyncio.Event, entered: asyncio.Event, during: Any) -> dict[str, Any]:
+        """Run everything given while the poll is held, then publish the poll and return its locks."""
+        task = asyncio.create_task(_NAMESPACE["_async_update_data"](owner))
+        await asyncio.wait_for(entered.wait(), 1)
+        await during()
+        gate.set()
+        result = await asyncio.wait_for(task, 1)
+        owner.async_set_updated_data(result)
+        self.assertEqual(result["locks"]["sibling"]["name"], "Recovered")
+        return result["locks"]
+
+    async def test_poll_decides_presence_and_control_after_a_command(self) -> None:
+        """A successful command is no proof that the lock is still listed or controllable."""
+        for locked in (True, False):
+            wanted, old = ("locked", "unlocked") if locked else ("unlocked", "locked")
+            for kept in (True, False):
+                with self.subTest(locked=locked, kept=kept):
+                    polled = self.lock(old, self.POLLED, name="Renamed", batteryPercent=50)
+                    del polled["controlSupported"]
+                    owner, gate, entered, _ = self.lock_fixture(self.lock(old, self.BEFORE), [polled] if kept else [], self.lock(wanted, self.REPLIED))
+                    entity = _LOCK["EufySmartLock"](owner, "door")
+
+                    async def command() -> None:
+                        """Complete the command and check that the entity shows it."""
+                        await (entity.async_lock() if locked else entity.async_unlock())
+                        self.assertEqual((entity.available, entity.is_locked), (True, locked))
+
+                    locks = await self.poll_around(owner, gate, entered, command)
+                    self.assertFalse(entity.available)
+                    if kept:
+                        self.assertEqual(locks["door"], {**polled, "state": wanted, "stateObservedAt": self.REPLIED, "batteryPercent": 70})
+                    else:
+                        self.assertNotIn("door", locks)
+
+    async def test_poll_with_a_still_newer_reading_wins_after_a_command(self) -> None:
+        """Someone moved the bolt after the reading in the reply."""
+        polled = self.lock("unlocked", self.LATER)
+        owner, gate, entered, _ = self.lock_fixture(self.lock("unlocked", self.BEFORE), [polled], self.lock("locked", self.REPLIED))
+        locks = await self.poll_around(owner, gate, entered, _LOCK["EufySmartLock"](owner, "door").async_lock)
+        self.assertEqual(locks["door"], polled)
+
+    async def test_inventory_event_during_the_poll_wins_before_or_after_a_command(self) -> None:
+        """The event is newer than anything that the poll asked for."""
+        for removed in (True, False):
+            for first in (True, False):
+                for single in (False,) if removed else (True, False):
+                    with self.subTest(removed=removed, event_first=first, single=single):
+                        reply = self.lock("locked", self.REPLIED)
+                        owner, gate, entered, sibling = self.lock_fixture(self.lock("unlocked", self.BEFORE), [self.lock("unlocked", self.POLLED)], reply)
+                        event = self.lock("unlocked", self.LATER, name="Event")
+                        del event["controlSupported"]
+                        entity = _LOCK["EufySmartLock"](owner, "door")
+                        steps = [lambda: _NAMESPACE["_apply_event"](owner, {"lock": event} if single else {"locks": [] if removed else [event]}), entity.async_lock]
+
+                        async def during() -> None:
+                            """Run the event and the command in either order."""
+                            for step in steps if first else reversed(steps):
+                                result = step()
+                                if result is not None:
+                                    await result
+
+                        task = asyncio.create_task(_NAMESPACE["_async_update_data"](owner))
+                        await asyncio.wait_for(entered.wait(), 1)
+                        await during()
+                        gate.set()
+                        locks = (await asyncio.wait_for(task, 1))["locks"]
+                        self.assertEqual(locks.get("door"), None if removed else event)
+                        owner.async_set_updated_data({**owner.data, "locks": locks})
+                        self.assertFalse(entity.available)
+
+    async def test_uncertain_outcome_stays_unknown_after_the_poll(self) -> None:
+        """The poll may have read the bolt before the command moved it, but it still describes the lock."""
+        unknown = _CLIENT["GatewayClientError"]("synthetic", code="outcome_unknown")
+        for error in (unknown, asyncio.CancelledError()):
+            for kept in (True, False):
+                with self.subTest(error=type(error).__name__, kept=kept):
+                    polled = self.lock("unlocked", self.POLLED)
+                    del polled["controlSupported"]
+                    owner, gate, entered, _ = self.lock_fixture(self.lock("unlocked", self.BEFORE), [polled] if kept else [], error)
+
+                    async def command() -> None:
+                        """Expect the caller's own error."""
+                        with self.assertRaises(RuntimeError if error is unknown else asyncio.CancelledError):
+                            await _LOCK["EufySmartLock"](owner, "door").async_lock()
+
+                    locks = await self.poll_around(owner, gate, entered, command)
+                    self.assertEqual(locks.get("door"), {**polled, "state": "unknown", "available": False, "stateObservedAt": self.BEFORE} if kept else None)
+
+    async def test_settings_change_during_a_poll_follows_the_same_rule(self) -> None:
+        """A confirmed setting stays, an uncertain one stays unknown, and the poll still removes the lock."""
+        cached = {"serial": "door", "name": "Door", "model": "T85F1", "state": "locked", "available": True, "batteryPercent": 70,
+                  "stateObservedAt": self.BEFORE, "settings": self.SETTINGS}
+        confirmed = {**self.SETTINGS, "autoLock": True, "observedAt": self.REPLIED}
+        cases = (("confirmed", {**cached, "stateObservedAt": self.REPLIED, "settings": confirmed}, confirmed, self.REPLIED),
+                 ("uncertain", _CLIENT["GatewayClientError"]("synthetic", code="outcome_unknown"), None, self.POLLED))
+        for name, outcome, settings, observed in cases:
+            for kept in (True, False):
+                with self.subTest(name, kept=kept):
+                    polled = {**cached, "name": "Renamed", "stateObservedAt": self.POLLED, "settings": {**self.SETTINGS, "observedAt": self.POLLED}}
+                    owner, gate, entered, _ = self.lock_fixture(cached, [polled] if kept else [], outcome)
+                    entity = _LOCK["EufyLockSettingEntity"](owner, "door", "autoLock")
+
+                    async def change() -> None:
+                        """Turn auto-lock on, expecting an error only if the outcome is uncertain."""
+                        if settings:
+                            await entity.async_set_setting(True)
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                await entity.async_set_setting(True)
+
+                    locks = await self.poll_around(owner, gate, entered, change)
+                    expected = {**{key: value for key, value in polled.items() if key != "settings"}, "stateObservedAt": observed}
+                    self.assertEqual(locks.get("door"), {**expected, **({"settings": settings} if settings else {})} if kept else None)

@@ -50,7 +50,8 @@ def lock_setting_is_current(settings: dict[str, Any], setting: str) -> bool:
     return lock_reading_is_current(settings.get(key))
 
 
-def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply: dict[str, Any]) -> dict[str, Any]:
+def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply: dict[str, Any],
+                          inventory: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return a confirmed reply without undoing anything newer that arrived while it was on its way.
 
     ``before`` is the cached record when the request left. Bolt facts, each group of
@@ -64,8 +65,10 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     its time but is unavailable.
 
     A reply confirms none of the facts that describe the lock itself, such as its name
-    or whether it may be controlled. Those always come from the current inventory.
+    or whether it may be controlled. Those always come from the current inventory,
+    which is the cached record unless the caller has a later one.
     """
+    inventory = cached if inventory is None else inventory
     def moment(record: Any, key: str) -> datetime | None:
         """Read one usable time from an optional record."""
         try:
@@ -85,7 +88,7 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
 
     described = ("name", "model", "stationSerial", "firmware", "readOnly", "observationSource", "controlSupported")
     merged = {key: value for key, value in reply.items() if key not in described}
-    merged.update({key: cached[key] for key in described if key in cached})
+    merged.update({key: inventory[key] for key in described if key in inventory})
     now, new = moment(cached, "stateObservedAt"), moment(reply, "stateObservedAt")
     if now and new and (now > new or now == new and cached.get("available") is not True):
         merged.update({key: cached.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
@@ -99,6 +102,22 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
         merged.pop("lastEvent", None)
         if cached.get("lastEvent"):
             merged["lastEvent"] = cached["lastEvent"]
+    return merged
+
+
+def merge_polled_lock(before: dict[str, Any], replied: dict[str, Any], polled: dict[str, Any]) -> dict[str, Any]:
+    """Combine a polled lock with the outcome of a command that ended while the poll was running.
+
+    The poll describes the lock and decides whether it may be controlled. Readings are
+    compared by their times. An uncertain outcome left the bolt unknown or removed the
+    settings, and the poll may have read either one before the command acted, so those
+    stay as they are until the next update.
+    """
+    merged = keep_newer_lock_facts(before, replied, polled, inventory=polled)
+    if replied.get("available") is not True:
+        merged.update({key: replied.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
+    if "settings" in before and "settings" not in replied:
+        merged.pop("settings", None)
     return merged
 
 
