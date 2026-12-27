@@ -77,14 +77,16 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     """Return a confirmed reply without undoing anything newer that arrived while it was on its way.
 
     ``before`` is the cached record when the request left. Bolt facts, each group of
-    settings, the last event and the last keypad lockout carry their own time. All of them come from the
-    gateway's clock, so they can be compared with each other. The reply wins a tie.
+    settings, the last event and the last keypad lockout carry their own time. All of
+    them come from the gateway's clock, so they can be compared with each other. The
+    reply wins a tie.
 
     The gateway withdraws a group of settings by clearing its time, which says nothing
     about when. A reply without a time therefore gives way only to an update that
     arrived during the request, and a group that was withdrawn during the request does
     not come back with the reading that it had before. A withdrawn bolt reading keeps
-    its time but is unavailable. A cached reading with an impossible time gives way.
+    its time but is unavailable. A bolt that was never read has no time, so the rule for
+    settings holds for it too. A cached reading with an impossible time gives way.
 
     A reply confirms none of the facts that describe the lock itself, such as its name
     or whether it may be controlled. Those always come from the current inventory,
@@ -95,7 +97,7 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     def cache_is_newer(old: Any, now: Any, new: Any, key: str) -> bool:
         """Decide between the cache and the reply for facts that share one time."""
         old, now, new = lock_fact_time(old, key), lock_fact_time(now, key), lock_fact_time(new, key)
-        if key in LOCK_SETTING_GROUPS:
+        if key in ("stateObservedAt", *LOCK_SETTING_GROUPS):
             if lock_time_is_impossible(now):
                 return False
             old = None if lock_time_is_impossible(old) else old
@@ -108,8 +110,10 @@ def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply:
     described = ("name", "model", "stationSerial", "firmware", "readOnly", "observationSource", "controlSupported")
     merged = {key: value for key, value in reply.items() if key not in described}
     merged.update({key: inventory[key] for key in described if key in inventory})
-    now, new = lock_fact_time(cached, "stateObservedAt"), lock_fact_time(reply, "stateObservedAt")
-    if now and new and not lock_time_is_impossible(now) and (now > new or now == new and cached.get("available") is not True):
+    now = lock_fact_time(cached, "stateObservedAt")
+    withdrawn = (now and now == lock_fact_time(reply, "stateObservedAt") and not lock_time_is_impossible(now)
+                 and cached.get("available") is not True)
+    if withdrawn or cache_is_newer(before, cached, reply, "stateObservedAt"):
         merged.update({key: cached.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
     groups = [(key, *names) for key, names in LOCK_SETTING_GROUPS.items()]
     for keys in groups:

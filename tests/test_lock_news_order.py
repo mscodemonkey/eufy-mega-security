@@ -10,7 +10,8 @@ entities through many seeded sequences and check the rules after every step:
    a reading newer than any from before. An answer that was already on its way does not
    count, whether to a poll or to another request.
 3. A current reading that is newer than all of that is shown at once, and older ones do
-   not take a shown reading away. A failed poll changes nothing.
+   not take a shown reading away. A failed poll changes nothing, and a poll without a
+   reading does not take away one that arrived while it was open.
 4. Only inventory decides whether the lock exists, may be controlled and what it is
    called. An update that arrives during a poll is newer than the poll.
 5. The bolt, the lock settings and the notifications each follow these rules alone, and
@@ -110,6 +111,8 @@ class Lock:
         self.truth: dict[Any, Any] = {}
         for fact in facts:
             self.read(fact)
+        if self.events and world.random.random() < 0.5:
+            self.restart()
         self.bolt = shipped._LOCK["EufySmartLock"](world.owner, serial)
         self.settings = {name: shipped._LOCK["EufyLockSettingEntity"](world.owner, serial, name)
                          for name in ("autoLock", "volume", "notifications") if len(facts) > 1}
@@ -146,6 +149,15 @@ class Lock:
             self.gateway["lastEvent"] = {"action": "locked", "method": "keypad", "userName": None, "receivedAt": moment}
         else:
             self.gateway["keypadLockoutAt"] = moment
+
+    def restart(self) -> None:
+        """Let the gateway start again. An E30 or C33 has no reading, time or event until it is asked."""
+        self.gateway.update(state="unknown", available=False, batteryPercent=None, stateObservedAt=None)
+        self.gateway.pop("lastEvent", None)
+        if "settings" in self.gateway:
+            self.gateway["settings"] = dict.fromkeys(self.gateway["settings"])
+        if "keypadLockoutAt" in self.gateway:
+            self.gateway["keypadLockoutAt"] = None
 
     def withdraw(self, fact: str) -> None:
         """Let the gateway take back one group of facts."""
@@ -302,7 +314,7 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         lock = world.random.choice(list(world.locks.values()))
         fact = world.random.choice(lock.facts)
         action = world.random.choice(("read", "read", "read", "read", "withdraw", "rename", "remove",
-                                     *(("control",) if lock.controllable else ()), *(("happen", "happen") if lock.events else ())))
+                                     *(("control",) if lock.controllable else ()), *(("happen", "happen", "restart") if lock.events else ())))
         if action == "read":
             lock.read(fact)
         elif action == "withdraw":
@@ -312,6 +324,8 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
             lock.gateway["name"] = f"Name {lock.names}"
         elif action == "happen":
             lock.happen()
+        elif action == "restart":
+            lock.restart()
         elif action == "control" and "controlSupported" in lock.gateway:
             del lock.gateway["controlSupported"]
         elif action == "control":
@@ -369,6 +383,13 @@ class LockNewsOrderTests(unittest.IsolatedAsyncioTestCase):
         # An update during the poll decides presence and description. Its readings are judged by time like any others.
         described = {serial: world.during.get(serial, record) for serial, record in news.items()}
         expected = {serial: self.expect(world.locks[serial], record if described[serial] else None) for serial, record in news.items()}
+        for serial, lock in world.locks.items():
+            for fact, moment in (current(lock.cached) if described[serial] and serial in world.during and news[serial] else {}).items():
+
+                # The poll has no time for this reading, which arrived while the poll was open.
+                old = times(world.before.get(serial))[fact]
+                if moment and not times(news[serial])[fact] and (old is None or moment > old):
+                    expected[serial][fact] = moment
         events = [(lock, key, self.newest(world, lock, key, news[serial])) for serial, lock in world.locks.items() if described[serial] for key in lock.events]
         world.gate.set_result(news)
         world.owner.async_set_updated_data(await world.poll)

@@ -825,6 +825,46 @@ class LockDoubtTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(owner, "poll", self.lock("locked", self.REPLIED))
         self.assertEqual(owner.locks["door"]["state"], "locked")
 
+    async def test_first_reading_during_a_poll_is_not_lost(self) -> None:
+        """An E30 or C33 has no reading and no time until the gateway first asks it, which a poll may still report."""
+        nothing = {"state": "unknown", "available": False, "batteryPercent": None}
+        settings = {"observedAt": None, "notificationsObservedAt": None, **dict.fromkeys(self.SETTINGS)}
+        lever = {"model": "T85L0", "readOnly": True, "observationSource": "device_query", "keypadLockoutAt": None}
+        for model in ("E30", "C33"):
+            fresh = self.e30("unlocked", self.POLLED)
+            initial = {**fresh, **nothing, "stateObservedAt": None, "settings": settings}
+            if model == "C33":
+                fresh, initial = ({**{key: value for key, value in record.items() if key != "settings"}, **lever} for record in (fresh, initial))
+            for single in (True, False):
+                for withdrawn in (False, True):
+                    with self.subTest(model=model, single=single, withdrawn=withdrawn):
+                        polled = {**fresh, **nothing} if withdrawn else initial
+                        owner, gate, entered, sibling = self.lock_fixture(initial, [polled], None)
+                        owner.sibling = sibling
+                        entity = _LOCK["EufyLockEntity"](owner, "door")
+                        self.assertFalse(entity.available)
+                        task = asyncio.create_task(_NAMESPACE["_async_update_data"](owner))
+                        await asyncio.wait_for(entered.wait(), 1)
+                        _NAMESPACE["_apply_event"](owner, {"lock": fresh} if single else {"locks": [fresh, sibling]})
+                        self.assertTrue(entity.available)
+                        gate.set()
+                        owner.async_set_updated_data(await asyncio.wait_for(task, 1))
+                        wanted = ("unknown", False) if withdrawn else ("unlocked", True)
+                        self.assertEqual((owner.locks["door"]["state"], entity.available), wanted)
+                        for path in self.PATHS:
+                            await self.deliver(owner, path, fresh)
+                            self.assertEqual((owner.locks["door"]["state"], entity.available), wanted)
+
+                        # The gateway withdraws the reading, which keeps its time, or starts again without one.
+                        for gone in ({**fresh, **nothing}, initial):
+                            await self.deliver(owner, "poll", gone)
+                            self.assertEqual((owner.locks["door"]["state"], entity.available), ("unknown", False))
+                            await self.deliver(owner, "poll", fresh)
+                            self.assertEqual((owner.locks["door"]["state"], entity.available), ("unknown", False))
+                        later = {**fresh, "state": "locked", "stateObservedAt": self.REPLIED}
+                        await self.deliver(owner, "poll", later)
+                        self.assertEqual((owner.locks["door"]["state"], entity.available), ("locked", True))
+
     async def test_poll_settles_only_doubts_from_before_it_started(self) -> None:
         """A request that ends in doubt during a poll says nothing about facts that it could not change.
 
