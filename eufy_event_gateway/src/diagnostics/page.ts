@@ -358,7 +358,8 @@ action('test-view', async () => {
       } else outcome = 'HTTP ' + result.status;
     }
   } catch(error) {
-    outcome = controller.signal.aborted ? 'Timed out waiting for video data.' : error.message;
+    outcome = controller.signal.aborted ? 'Timed out waiting for video data.'
+      : /^Preview returned HTTP [1-5][0-9]{2}$/.test(error?.message) ? error.message.slice(17) : 'Request failed.';
   } finally {
     clearTimeout(timeout);
     controller.abort();
