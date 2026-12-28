@@ -2171,8 +2171,24 @@ export class GatewayServer {
     if (!Number.isInteger(duration) || (duration as number) < 1 || (duration as number) > 120) {
       return json(response, 400, { error: "Recording duration must be between 1 and 120 seconds" });
     }
+    const guided = body.diagnostic === true;
+    if (guided) {
+      if (!this.config.apiToken || !isBearerAuthorized(request.headers.authorization, this.config.apiToken)) {
+        return json(response, 401, { error: "Unauthorized" });
+      }
+      if (duration !== 3 || Object.keys(body).length !== 2) {
+        return json(response, 400, { error: "Guided previews last three seconds" });
+      }
+    }
+    const controller = new AbortController();
+    const close = (): void => { if (!response.writableFinished) controller.abort(); };
+    if (guided) response.on("close", close);
+    const timeout = guided ? setTimeout(() => controller.abort(), 30_000) : undefined;
     try {
-      const clip = await this.streams.recordClip(serial, duration as number);
+      const clip = guided
+        ? await this.streams.recordClip(serial, 3, 20_000, true, controller.signal, { maximumRecordingBytes: 8_000_000 })
+        : await this.streams.recordClip(serial, duration as number);
+      if (response.destroyed) return;
       response.writeHead(200, {
         "Content-Type": "video/mp4",
         "Content-Length": clip.length,
@@ -2180,8 +2196,17 @@ export class GatewayServer {
       });
       response.end(clip);
     } catch (error) {
+      if (guided) {
+        if (response.destroyed) return;
+        const stage = controller.signal.aborted ? "timeout" : "preview_unavailable";
+        logger.warn("guided_picture_check_failed", `stage=${stage}`);
+        return json(response, stage === "timeout" ? 504 : 409, { stage });
+      }
       logger.warn("clip_recording_failed", `Camera clip recording failed: ${safeError(error)}`);
       throw error;
+    } finally {
+      clearTimeout(timeout);
+      if (guided) response.removeListener("close", close);
     }
   }
 

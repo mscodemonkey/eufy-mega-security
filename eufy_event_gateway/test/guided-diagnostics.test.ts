@@ -1,0 +1,169 @@
+/**
+ * Exercise the guided browser report against the existing gateway API shape.
+ *
+ * A synthetic browser keeps the test independent of devices, accounts and
+ * vendor services. The assertions inspect the same JSON shown before download.
+ */
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { loadConfig } from "../src/config.js";
+import { GatewayState } from "../src/domain/gateway-state.js";
+import type { CameraProvider } from "../src/provider/provider.js";
+import { GatewayServer } from "../src/server.js";
+import { SnapshotStore } from "../src/storage/snapshot-store.js";
+import type { LiveStreamManager } from "../src/stream/live-stream-manager.js";
+import { guidedDiagnosticsScript } from "../src/diagnostics/guided-page.js";
+
+test("guided discovery exports closed evidence and keeps unavailable lock status distinct", async () => {
+  const elements = new Map<string, { value: string; textContent: string; hidden: boolean; disabled: boolean; addEventListener: () => void; scrollIntoView: () => void }>();
+  const element = (id: string) => {
+    if (!elements.has(id)) elements.set(id, { value: "", textContent: "", hidden: true, disabled: false, addEventListener() {}, scrollIntoView() {} });
+    return elements.get(id)!;
+  };
+  const target = { name: "fixture-name", serial: "dev1", model: "T85D0" };
+  let calls = 0;
+  const api = async (path: string, method: string, body: { target: string }) => {
+    calls++;
+    assert.equal(path, "bundle/device-decisions");
+    assert.equal(method, "POST");
+    assert.equal(body.target, "dev1");
+    return { json: async () => ({ model: "T85D0", firmware: "1.2.3", topology: "direct",
+      raw: "fixture-private-data", displayName: "fixture-name", account: "fixture-account" }) };
+  };
+  const run = new Function("el", "action", "api", "targets", "window",
+    guidedDiagnosticsScript() + "\nreturn { guidedSelect, guidedRun };")(
+    element, () => undefined, api, [target], { addEventListener() {} },
+  ) as {
+    guidedSelect: (selected: typeof target) => void;
+    guidedRun: (skip: boolean) => Promise<void>;
+  };
+  run.guidedSelect(target);
+  assert.equal(calls, 0);
+  element("guided-issue").value = "https://github.com/other-owner/eufy-mega-security/issues/78";
+  await run.guidedRun(false);
+  assert.equal(calls, 0);
+  assert.match(element("guided-error").textContent, /EMS GitHub issue/);
+  element("guided-issue").value = "https://github.com/mscodemonkey/eufy-mega-security/issues/78";
+  await run.guidedRun(false);
+  assert.equal(calls, 1);
+  const preview = element("guided-report").textContent;
+  const report = JSON.parse(preview);
+  assert.equal(report.issue_number, 78);
+  assert.equal(element("guided-subject").textContent, "EMS diagnostics for #78");
+  assert.deepEqual(report.device, { model: "T85D0", firmware: "1.2.3", topology: "direct" });
+  assert.deepEqual(report.checks.map((item: { outcome: string }) => item.outcome), ["passed", "unavailable", "unavailable"]);
+  assert.doesNotMatch(preview, /dev1|fixture-/);
+  element("guided-issue").value = "";
+  await run.guidedRun(true);
+  assert.equal(calls, 1);
+  const skipped = JSON.parse(element("guided-report").textContent);
+  assert.equal(skipped.issue_number, undefined);
+  assert.equal(skipped.checks[0].outcome, "skipped");
+});
+
+test("a live preview needs an explicit observation and never enters the report", async () => {
+  const elements = new Map<string, {
+    value: string; textContent: string; hidden: boolean; disabled: boolean; src?: string;
+    addEventListener: () => void; scrollIntoView: () => void; removeAttribute: () => void; load: () => void;
+  }>();
+  const element = (id: string) => {
+    if (!elements.has(id)) {
+      elements.set(id, { value: "", textContent: "", hidden: true, disabled: false,
+        addEventListener() {}, scrollIntoView() {}, removeAttribute() {}, load() {} });
+    }
+    return elements.get(id)!;
+  };
+  const target = { name: "Camera label", serial: "dev2", model: "T8171", streamSupported: true };
+  let views = ["default"], calls = 0;
+  const api = async () => ({ json: async () => ({ model: "T8171", firmware: "1.2.3", topology: "attached",
+    parentModel: "T8030", parentFirmware: "3.4.5", views, extra: "unknown content" }) });
+  const readPreview = async (selection: string, signal: AbortSignal, guided: boolean) => {
+    assert.equal(selection, "dev2");
+    assert.equal(signal.aborted, false);
+    assert.equal(guided, true);
+    calls++;
+    return new Blob(["fixture-content"], { type: "video/mp4" });
+  };
+  const run = new Function("el", "action", "api", "targets", "window", "readDiagnosticPreview",
+    guidedDiagnosticsScript() + "\nreturn { guidedSelect, guidedRun, guidedPictureObservation, guidedInvalidate };")(
+    element, () => undefined, api, [target], { addEventListener() {} }, readPreview,
+  ) as {
+    guidedSelect: (selected: typeof target) => void; guidedRun: (skip: boolean) => Promise<void>;
+    guidedPictureObservation: (observation: string) => void; guidedInvalidate: () => void;
+  };
+  run.guidedSelect(target);
+  assert.equal(calls, 0);
+  element("guided-integration").value = "v0.1.328";
+  await run.guidedRun(false);
+  assert.equal(calls, 1);
+  assert.equal(element("guided-observation").hidden, false);
+  assert.equal(element("guided-export").hidden, true);
+  run.guidedPictureObservation("unknown");
+  assert.equal(element("guided-export").hidden, false);
+  const preview = element("guided-report").textContent;
+  const report = JSON.parse(preview);
+  assert.equal(report.integration_version, "0.1.328");
+  assert.equal(report.device.homebase_model, "T8030");
+  const { preview_wait_ms: wait, ...finding } = report.checks[1];
+  assert.ok(Number.isInteger(wait) && wait >= 0);
+  assert.deepEqual(finding, { check: "live_picture", evidence: "live_preview", observation: "unknown", outcome: "inconclusive" });
+  assert.doesNotMatch(preview, /dev2|Camera label|fixture-content|blob:|unknown content/);
+  run.guidedInvalidate();
+  assert.equal(element("guided-video").hidden, true);
+
+  views = [];
+  await run.guidedRun(false);
+  assert.equal(calls, 1);
+  assert.equal(JSON.parse(element("guided-report").textContent).checks[1].outcome, "unavailable");
+  await run.guidedRun(true);
+  assert.equal(calls, 1);
+  assert.equal(JSON.parse(element("guided-report").textContent).checks[1].outcome, "skipped");
+});
+
+test("the guided endpoint requires auth and aborts a private three-second recording on disconnect", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ems-guided-http-"));
+  const state = new GatewayState();
+  state.registerCamera({ serial: "dev3", name: "Camera", model: "T8171", stationSerial: "base",
+    streamSupported: true, doorbellSupported: false });
+  let entered!: () => void, cancelled!: () => void;
+  const opened = new Promise<void>(resolve => { entered = resolve; });
+  const closed = new Promise<void>(resolve => { cancelled = resolve; });
+  const captures: Parameters<LiveStreamManager["recordClip"]>[] = [];
+  const streams = {
+    async recordClip(...arguments_: Parameters<LiveStreamManager["recordClip"]>) {
+      captures.push(arguments_);
+      const signal = arguments_[4]!;
+      await new Promise<void>(resolve => {
+        signal.addEventListener("abort", () => { cancelled(); resolve(); }, { once: true });
+        entered();
+      });
+      throw Error("fixture disconnect");
+    },
+  } as unknown as LiveStreamManager;
+  const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture" },
+    state, new SnapshotStore(directory), streams, {} as CameraProvider, null);
+  const client = new AbortController();
+  try {
+    await server.listen();
+    const url = `http://127.0.0.1:${server.port}/api/cameras/dev3/record.mp4`;
+    const options = { method: "POST", headers: { authorization: "Bearer fixture", "content-type": "application/json" } };
+    assert.equal((await fetch(url, { ...options, headers: {}, body: JSON.stringify({ duration: 3, diagnostic: true }) })).status, 401);
+    assert.equal((await fetch(url, { ...options, body: JSON.stringify({ duration: 30, diagnostic: true }) })).status, 400);
+    assert.equal(captures.length, 0);
+    const pending = fetch(url, { ...options, body: JSON.stringify({ duration: 3, diagnostic: true }), signal: client.signal });
+    void pending.catch(() => undefined);
+    await opened;
+    assert.deepEqual(captures[0]?.slice(0, 4), ["dev3", 3, 20_000, true]);
+    assert.deepEqual(captures[0]?.[5], { maximumRecordingBytes: 8_000_000 });
+    client.abort();
+    await assert.rejects(pending);
+    await closed;
+  } finally {
+    client.abort();
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
