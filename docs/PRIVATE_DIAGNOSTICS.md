@@ -12,9 +12,15 @@ your GitHub issue for which device to choose and what to try.
 
 Open **Diagnostics** from **Open Web UI** in the Home Assistant EMS app, then
 load your devices. The guided checks use your signed-in Home Assistant session.
-A direct gateway connection uses the gateway API token. **Needs evidence**
-shows cameras with an available check and specific evidence gaps. **All devices**
-lists everything EMS discovered.
+A direct gateway connection uses the gateway API token.
+
+- **Recommended checks** shows open product questions that match your camera
+  and connection. Each check explains what the result would help establish
+  and adds the relevant issue to the report.
+- **Requested report** is for a request from the project. Confirm you were
+  asked for evidence, then select an eligible camera. Paste an issue link or
+  number if your request included one.
+- **All devices** shows the inventory and any known gaps.
 
 Choose **Test this device** on a camera. Close any other viewers, start the live
 picture check, and play the short clip. Answer whether you could see a picture.
@@ -23,8 +29,7 @@ checks. Devices without an available check can be viewed, and reports are
 available from the guided camera check. A C30 lock can show up in inventory
 while its lock position stays unverified.
 
-If you're following up on an issue, paste its link or enter its number. You can
-also enter the EMS integration version from Home Assistant. Review the report
+You can also enter the EMS integration version from Home Assistant. Review the report
 before downloading, then use the suggested email subject when sharing it
 privately. The report contains the outcome and device model information. The
 clip is only shown in the local browser.

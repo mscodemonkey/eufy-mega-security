@@ -5,6 +5,7 @@
  * explicit download exports a report built from closed, identifier-free fields.
  */
 
+import { guidedRecommendations } from "./guided-recommendations.js";
 import { getLogIdentity } from "../logging.js";
 
 /** Render the guided device list, test controls and redacted report preview. */
@@ -17,15 +18,19 @@ export function guidedDiagnosticsPanel(): string {
 #guided button:disabled{opacity:.6;cursor:default}
 #guided-list article{display:flex;gap:12px;align-items:center;justify-content:space-between;border-top:1px solid #dce6e0;padding:12px 0}
 #guided-list p{margin:4px 0;color:#455d53}#guided-list h3{margin:16px 0 8px}
-#guided input{box-sizing:border-box;max-width:100%;width:330px}
+#guided input[type=text]{box-sizing:border-box;max-width:100%;width:330px}
 #guided video{width:100%;max-height:18rem;background:#172a25}
 #guided-report{max-height:20rem;overflow:auto}#guided-error{color:#9c321b}
 </style>
 <h2 id="guided-heading">Device diagnostics</h2>
 <p id="guided-intro">Load your devices to see which checks are available.</p>
 <div id="guided-tabs" hidden>
-<button id="guided-evidence" type="button" aria-pressed="true">Needs evidence</button>
+<button id="guided-evidence" type="button" aria-pressed="true">Recommended checks</button>
+<button id="guided-requested" type="button" aria-pressed="false">Requested report</button>
 <button id="guided-all" type="button" aria-pressed="false">All devices</button>
+</div>
+<div id="guided-request" hidden>
+<label><input id="guided-request-confirmed" type="checkbox"> I've been asked to send a report or provide evidence.</label>
 </div>
 <div id="guided-list"></div>
 <p><a href="https://github.com/mscodemonkey/eufy-mega-security/blob/main/docs/PRIVATE_DIAGNOSTICS.md#run-a-guided-device-check">How to run a guided device check</a></p>
@@ -36,7 +41,7 @@ export function guidedDiagnosticsPanel(): string {
 <label for="guided-issue">GitHub issue (optional)
 <input id="guided-issue" type="text" placeholder="Issue number or link" autocomplete="off"></label>
 <label for="guided-integration">EMS integration version (optional)
-<input id="guided-integration" type="text" placeholder="For example, 0.1.328" autocomplete="off"></label>
+<input id="guided-integration" type="text" placeholder="Installed version in Home Assistant" autocomplete="off"></label>
 <p id="guided-error" role="alert"></p>
 <button class="guided-primary" id="guided-run" type="button">Start live picture check</button>
 <button id="guided-skip" type="button">Skip this check</button>
@@ -65,7 +70,8 @@ export function guidedDiagnosticsScript(): string {
   const version = getLogIdentity().version.replace(/[^A-Za-z0-9.+-]/g, "");
   return `
 const guidedGatewayVersion = ${JSON.stringify(version)};
-let guidedSelected = null, guidedReport = null, guidedAll = false;
+const guidedRecommendations = ${JSON.stringify(guidedRecommendations)};
+let guidedSelected = null, guidedReport = null, guidedMode = 'recommended';
 let guidedJob = null, guidedPreview = null, guidedPreviewWait = null;
 function guidedIssueNumber(raw) {
   const text = raw.trim();
@@ -115,15 +121,34 @@ function guidedInvalidate() {
 function guidedIsC30(target) {
   return ['T85D0', 'T85D0C', 'T85D0111'].includes(target.model);
 }
+function guidedRecommendation(target) {
+  return guidedRecommendations.find(item => item.issue === target.recommendedIssue && item.camera === target.model);
+}
+function guidedCanRun(target) {
+  if(!target?.streamSupported) return false;
+  if(guidedMode === 'recommended') return Boolean(guidedRecommendation(target));
+  return guidedMode === 'requested' && el('guided-request-confirmed').checked;
+}
+function guidedClearSelection() {
+  guidedInvalidate();
+  guidedSelected = null;
+  el('guided-selected').hidden = true;
+}
 function guidedSelect(target) {
   guidedInvalidate();
   guidedSelected = target;
   el('guided-selected').hidden = false;
   el('guided-title').textContent = target.name + ' (' + target.model + ')';
-  el('guided-test').hidden = !target.streamSupported;
-  el('guided-instructions').textContent = target.streamSupported
-    ? 'This opens a short video preview on this page and may briefly wake the camera. The report contains results and no video. Close any other viewers first.'
+  const canRun = guidedCanRun(target);
+  const recommendation = guidedMode === 'recommended' ? guidedRecommendation(target) : undefined;
+  el('guided-test').hidden = !canRun;
+  el('guided-issue').value = recommendation ? '#' + recommendation.issue : '';
+  el('guided-issue').readOnly = Boolean(recommendation);
+  el('guided-instructions').textContent = canRun
+    ? (recommendation ? recommendation.purpose + ' ' : '') +
+      'The check opens a short video preview and may briefly wake the camera. Close any other viewers first. The report includes the result and leaves the video in your browser.'
     : guidedIsC30(target) ? 'Lock position is unverified because a fresh read is unavailable.'
+    : target.streamSupported ? 'Use Requested report if you’ve been asked to run a check on this camera.'
     : 'EMS found this device. No guided check is available for this setup.';
   el('guided-selected').scrollIntoView({block:'nearest'});
 }
@@ -133,39 +158,46 @@ function guidedDeviceRow(target) {
   const name = document.createElement('strong');
   const description = document.createElement('p');
   const button = document.createElement('button');
+  const recommendation = guidedMode === 'recommended' ? guidedRecommendation(target) : undefined;
+  const canRun = guidedCanRun(target);
   name.textContent = target.name;
-  description.textContent = target.streamSupported ? 'Live picture' : guidedIsC30(target) ? 'Lock position unverified' : 'No guided check available';
+  description.textContent = recommendation
+    ? recommendation.title + ' · #' + recommendation.issue + '. ' + recommendation.purpose
+    : guidedIsC30(target) ? 'Lock position unverified' : canRun ? 'Live picture' : target.model;
   detail.append(name, description);
   button.type = 'button';
-  button.textContent = target.streamSupported ? 'Test this device' : 'View details';
+  button.textContent = canRun ? 'Test this device' : 'View details';
   button.onclick = () => guidedSelect(target);
   row.append(detail, button);
   return row;
 }
 function guidedRenderDevices() {
   const list = el('guided-list');
+  const ready = targets.filter(target => target.streamSupported && guidedRecommendation(target));
+  const requested = guidedMode === 'requested';
+  const confirmed = el('guided-request-confirmed').checked;
   list.replaceChildren();
-  el('guided-intro').hidden = targets.length > 0;
-  el('guided-intro').textContent = 'The gateway returned no devices.';
   el('guided-tabs').hidden = !targets.length;
-  el('guided-evidence').setAttribute('aria-pressed', String(!guidedAll));
-  el('guided-all').setAttribute('aria-pressed', String(guidedAll));
-  if(guidedAll) {
-    list.append(...targets.map(guidedDeviceRow));
-    return;
+  el('guided-request').hidden = !targets.length || !requested;
+  for(const [id, mode] of [['guided-evidence', 'recommended'], ['guided-requested', 'requested'], ['guided-all', 'all']]) {
+    el(id).setAttribute('aria-pressed', String(guidedMode === mode));
   }
-  const ready = targets.filter(target => target.streamSupported);
-  const gaps = targets.filter(target => !target.streamSupported && guidedIsC30(target));
-  if(targets.length && !ready.length && !gaps.length) {
-    el('guided-intro').hidden = false;
-    el('guided-intro').textContent = 'No guided checks are available for your devices. You can find them under All devices.';
-  }
-  for(const [title, devices] of [['Ready to test', ready], ['Evidence still needed', gaps]]) {
-    if(!devices.length) continue;
-    const heading = document.createElement('h3');
-    heading.textContent = title;
-    list.append(heading, ...devices.map(guidedDeviceRow));
-  }
+  const requestedDevices = confirmed ? targets.filter(target => target.streamSupported) : [];
+  const rows = guidedMode === 'all' ? targets : requested ? requestedDevices : ready;
+  const intro = el('guided-intro');
+  intro.hidden = Boolean(targets.length) && (guidedMode === 'all' || requested && rows.length > 0);
+  intro.textContent = !targets.length ? 'The gateway returned no devices.'
+    : requested ? confirmed ? 'None of your devices has a guided check. Follow the instructions in your request for other evidence.'
+      : 'Use this section when the project has asked you to run a check.'
+    : ready.length ? 'These checks help investigate known problems on the devices shown.'
+      : 'There are no recommended checks for your setup right now.';
+  for(const row of rows) list.append(guidedDeviceRow(row));
+}
+function guidedSwitchMode(mode) {
+  guidedClearSelection();
+  guidedMode = mode;
+  el('guided-request-confirmed').checked = false;
+  guidedRenderDevices();
 }
 function guidedReportId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('');
@@ -203,11 +235,12 @@ function guidedPictureObservation(observation) {
   guidedShowReport();
 }
 async function guidedRun(skip) {
-  if(!guidedSelected?.streamSupported || guidedJob) return;
+  if(!guidedCanRun(guidedSelected) || guidedJob) return;
   guidedInvalidate();
   let issue, integration;
   try {
-    issue = guidedIssueNumber(el('guided-issue').value);
+    issue = guidedMode === 'recommended' ? guidedRecommendation(guidedSelected).issue
+      : guidedIssueNumber(el('guided-issue').value);
     integration = guidedVersion(el('guided-integration').value);
   } catch(error) { el('guided-error').textContent = error.message; return; }
   const target = guidedSelected;
@@ -266,8 +299,13 @@ for(const id of ['guided-issue','guided-integration','token','load']) {
   el(id).addEventListener(id === 'load' ? 'click' : 'input', guidedInvalidate);
 }
 window.addEventListener('pagehide', guidedInvalidate);
-el('guided-evidence').onclick = () => { guidedAll = false; guidedRenderDevices(); };
-el('guided-all').onclick = () => { guidedAll = true; guidedRenderDevices(); };
+el('guided-evidence').onclick = () => guidedSwitchMode('recommended');
+el('guided-requested').onclick = () => guidedSwitchMode('requested');
+el('guided-all').onclick = () => guidedSwitchMode('all');
+el('guided-request-confirmed').addEventListener('change', () => {
+  guidedClearSelection();
+  guidedRenderDevices();
+});
 el('guided-cancel').onclick = guidedInvalidate;
 action('guided-run', () => guidedRun(false));
 action('guided-skip', () => guidedRun(true));

@@ -14,6 +14,7 @@ import { BundleCapture, diagnosticTargets } from "../src/diagnostics/bundle-capt
 import { diagnosticsPage } from "../src/diagnostics/page.js";
 import { GatewayState } from "../src/domain/gateway-state.js";
 import { createLogger } from "../src/logging.js";
+import { initialHomeBaseState } from "../src/provider/eufy-provider.js";
 import type { CameraProvider } from "../src/provider/provider.js";
 import { GatewayServer, createStreamToken } from "../src/server.js";
 import { SnapshotStore } from "../src/storage/snapshot-store.js";
@@ -42,6 +43,18 @@ function fixture(): GatewayState {
 }
 
 function decode(capture: BundleCapture) { return JSON.parse(gunzipSync(capture.archive(fixture())!).toString()); }
+
+test("evidence recommendations apply to the affected camera and HomeBase pair", () => {
+  const state = fixture();
+  state.registerStation(initialHomeBaseState({ ...state.listInventoryDiagnostics().find(row => row.model === "T8030"),
+    model: "T8030", deviceType: 18, paramTypes: [], reads: {} } as never, false));
+  const targets = diagnosticTargets(state);
+  const known = targets.find(row => row.serial === "private-camera");
+  const standalone = targets.find(row => row.serial === "private-standalone");
+  assert.equal(known?.recommendedIssue, 1039);
+  assert.equal(standalone?.recommendedIssue, undefined);
+  assert.equal(targets.find(row => row.model === "T8900")?.recommendedIssue, undefined);
+});
 
 test("one metadata projection covers attached and standalone cameras, stations, NVR and sensors without identities", () => {
   const state = fixture();
