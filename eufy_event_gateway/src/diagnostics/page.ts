@@ -18,6 +18,7 @@ export function diagnosticsPage(): string {
 <p>For Home Assistant app installs, the support utility can use your saved integration connection without copying a token. See the private diagnostics guide in the project documentation.</p>
 <label>Gateway API token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
 <button id="load">Load devices</button>
+<p id="load-error" role="alert"></p>
 ${guidedDiagnosticsPanel()}
 <details><summary>Other diagnostics</summary>
 <p>Select a device, start a short session and reproduce the problem in Home Assistant or the Eufy app.</p>
@@ -252,14 +253,21 @@ async function status() {
   show(JSON.stringify(value, null, 2));
   if(value.state !== 'active') { abortStream(); clearInterval(poll); poll = null; }
 }
-function action(id, fn) { el(id).onclick = async () => { try {
+function action(id, fn, reportError = show) { el(id).onclick = async () => { try {
   if(prepareBusy) throw Error('Complete video sign-in preparation in Open web UI, or restart after a failure.');
   if(generalJob && !['general-cancel','trial-siren-stop','nvr-power-cancel','nvr-guard-cancel'].includes(id)) throw Error('Finish or cancel the general video test first.');
   await fn();
-} catch(error) { show(error.message); } }; }
+} catch(error) { reportError(error.message); } }; }
 ${guidedDiagnosticsScript()}
 action('load', async () => {
-  targets = (await (await api('bundle/targets')).json()).devices;
+  el('load-error').textContent = '';
+  try {
+    const response = await (await api('bundle/targets')).json();
+    if(!Array.isArray(response.devices)) throw Error('Invalid device list');
+    targets = response.devices;
+  } catch {
+    throw Error('Could not load devices. Check your gateway API token and try again.');
+  }
   guidedInvalidate();
   guidedSelected = null;
   el('guided-selected').hidden = true;
@@ -267,8 +275,8 @@ action('load', async () => {
   el('device').replaceChildren(new Option('All devices', ''));
   for(const target of targets) el('device').add(new Option(target.name + ' (' + target.model + ')', target.serial));
   clearTrialAdmission();
-  await status();
-});
+  try { await status(); } catch(error) { show(error.message); }
+}, message => { el('load-error').textContent = message; });
 let decisionTarget = null, decisionGeneration = 0, decisionReport = null, viewJob = null, decisionPreviewUrl = null;
 function clearDecisionPreview() {
   const preview = el('decision-preview');

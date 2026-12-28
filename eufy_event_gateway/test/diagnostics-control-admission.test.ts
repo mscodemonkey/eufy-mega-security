@@ -63,6 +63,19 @@ function harness() {
   return { el, calls, controls, departures, respond: (handler: typeof reply) => { reply = handler; } };
 }
 
+test("Load devices shows failures outside Other diagnostics and clears them after retry", async () => {
+  assert.match(diagnosticsPage(), /id="load-error" role="alert"[\s\S]*?<summary>Other diagnostics<\/summary>/);
+  const h = harness();
+  h.respond(async () => ({ httpFailure: true }));
+  await h.el("load").onclick!();
+  assert.match(h.el("load-error").textContent, /Could not load devices/);
+  assert.equal(h.el("status").textContent, "");
+  h.respond(async path => path.endsWith("targets") ? { devices: [] } : { state: "idle" });
+  await h.el("load").onclick!();
+  assert.equal(h.el("load-error").textContent, "");
+  assert.match(h.el("status").textContent, /idle/);
+});
+
 for (const actions of [["ptz", "spotlight", "aiTracking"], ["spotlight", "spotlightState"]]) {
   test(`Diagnostics admits the full advertised control list: ${actions.join(",")}`, async () => {
     const h = harness();
