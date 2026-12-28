@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.331
+
+- Limit guided reports to devices with a diagnostic check (#1173)
+- Prioritize useful checks in guided diagnostics (#1174)
+
 ## 0.1.330
 
 - Use Home Assistant ingress for guided diagnostics (#1171)
