@@ -8,6 +8,26 @@ You'll need app and integration v0.1.131 or newer. Follow the short request in
 your GitHub issue for which device to choose and what to try.
 
 
+## Run a guided device check
+
+Open **Diagnostics** in the EMS web UI and load your devices. **Needs evidence**
+shows cameras with an available check first and explains other evidence gaps.
+Use **All devices** to find a specific device.
+
+Choose **Test this device** on a camera. Close any other viewers, start the live
+picture check, and play the short clip. Answer whether you could see a picture.
+This checks the start of a live view. Longer playback and audio need their own
+checks. **View details** on other devices offers an inventory check. For example,
+a C30 lock can show up in inventory while its lock position stays unverified.
+
+If you're following up on an issue, paste its link or enter its number. You can
+also enter the EMS integration version from Home Assistant. Review the report
+before downloading, then use the suggested email subject when sharing it
+privately. The report contains the outcome and device model information. The
+clip is only shown in the local browser.
+
+Use **Other diagnostics** for the existing capture and download tools.
+
 ## Inspect one device and test live views
 
 Open **Diagnostics**, load devices, choose one and expand **Device decisions and view tests**.

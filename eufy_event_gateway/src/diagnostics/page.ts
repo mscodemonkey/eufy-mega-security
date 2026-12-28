@@ -5,6 +5,8 @@
  * viewer until stop, expiry or page departure. Nothing is uploaded automatically.
  */
 
+import { guidedDiagnosticsPanel, guidedDiagnosticsScript } from "./guided-page.js";
+
 /** Build the diagnostics page without inserting inventory or credentials into HTML. */
 export function diagnosticsPage(): string {
   return `<!doctype html>
@@ -12,11 +14,13 @@ export function diagnosticsPage(): string {
 <title>Eufy diagnostics</title>
 <meta name="color-scheme" content="light">
 <style>html{color-scheme:light;background:#fff}body{background:#fff;font:17px system-ui;max-width:680px;margin:40px auto;padding:0 20px;color:#243244}label{display:block;margin:20px 0}input,select,button{font:inherit;padding:9px}input[type=password]{width:90%}button{margin:6px 8px 6px 0}pre{white-space:pre-wrap;background:#f2f4f7;padding:16px}small{display:block;margin-top:7px;color:#526070}</style>
-<h1>Create a diagnostic bundle</h1>
+<h1>Diagnostics</h1>
 <p>For Home Assistant app installs, the support utility can use your saved integration connection without copying a token. See the private diagnostics guide in the project documentation.</p>
-<p>Select a device, start a short session and reproduce the problem in Home Assistant or the Eufy app. HomeBases, standalone cameras, sensors and other discovered devices use the same workflow.</p>
 <label>Gateway API token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
 <button id="load">Load devices</button>
+${guidedDiagnosticsPanel()}
+<details><summary>Other diagnostics</summary>
+<p>Select a device, start a short session and reproduce the problem in Home Assistant or the Eufy app.</p>
 <label>Device <select id="device"><option value="">All devices</option></select></label>
 <details><summary>Device decisions and view tests</summary>
 <p>Select a device and inspect its current EMS capabilities and the Android model reference. Available views use the gateway’s existing live routes.</p>
@@ -160,6 +164,7 @@ export function diagnosticsPage(): string {
 <pre id="status" role="status">Enter your gateway API token to begin.</pre>
 <p>Send the downloaded file to <a href="mailto:mscm.projects@gmail.com">mscm.projects@gmail.com</a> with your issue number and what you tried. Files over 20 MB are best shared with a private cloud link granting that address download access. Keep media and private links out of public GitHub issues.</p>
 <p>Evidence is held in gateway memory for up to 10 minutes. Download stops capture. Clear evidence erases the session. A gateway restart also erases it.</p>
+</details>
 <script>
 const el = id => document.getElementById(id);
 let targets = [], stream = null, poll = null, activeTrialSerial = null, nvrJob = null, nvrClip = null, doorbellJob = null, doorbellClip = null;
@@ -191,12 +196,22 @@ const unavailableTrialMessages = {
 };
 const show = value => { el('status').textContent = value; };
 const abortStream = () => { if(stream) stream.abort(); stream = null; };
-async function api(path, method = 'GET', body) {
+async function api(path, method = 'GET', body, signal) {
   const headers = { Authorization: 'Bearer ' + el('token').value };
   if(body !== undefined) headers['Content-Type'] = 'application/json';
-  const result = await fetch('api/diagnostics/' + path, { method, headers, cache: 'no-store', ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const result = await fetch('api/diagnostics/' + path, { method, headers, signal, cache: 'no-store', ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   if(!result.ok) throw Error('Gateway returned HTTP ' + result.status + '. Check your token, selection and capture status.');
   return result;
+}
+async function readDiagnosticPreview(target, signal, guided = false) {
+  const result = await fetch('api/cameras/' + encodeURIComponent(target) + '/record.mp4', {
+    headers: { Authorization: 'Bearer ' + el('token').value, 'Content-Type': 'application/json' },
+    method: 'POST', body: JSON.stringify(guided ? { duration: 3, diagnostic: true } : { duration: 3 }),
+    signal, cache: 'no-store'
+  });
+  if(guided && result.status === 504) throw new DOMException('Preview timed out', 'TimeoutError');
+  if(!result.ok) throw Error('Preview returned HTTP ' + result.status);
+  return await result.blob();
 }
 el('raw-history-status').onclick = async () => {
   try { el('raw-history-result').textContent = JSON.stringify(await (await api('raw-history')).json(), null, 2); }
@@ -242,8 +257,13 @@ function action(id, fn) { el(id).onclick = async () => { try {
   if(generalJob && !['general-cancel','trial-siren-stop','nvr-power-cancel','nvr-guard-cancel'].includes(id)) throw Error('Finish or cancel the general video test first.');
   await fn();
 } catch(error) { show(error.message); } }; }
+${guidedDiagnosticsScript()}
 action('load', async () => {
   targets = (await (await api('bundle/targets')).json()).devices;
+  guidedInvalidate();
+  guidedSelected = null;
+  el('guided-selected').hidden = true;
+  guidedRenderDevices();
   el('device').replaceChildren(new Option('All devices', ''));
   for(const target of targets) el('device').add(new Option(target.name + ' (' + target.model + ')', target.serial));
   clearTrialAdmission();
@@ -314,14 +334,8 @@ action('test-view', async () => {
   const timeout = setTimeout(() => controller.abort(), 35000);
   let outcome = 'request failed';
   try {
-    const route = view === 'default' ? 'record.mp4' : 'live-' + view + '.h264';
-    const result = await fetch('api/cameras/' + encodeURIComponent(target) + '/' + route, {
-      headers: { Authorization: 'Bearer ' + el('token').value, 'Content-Type': 'application/json' },
-      method: view === 'default' ? 'POST' : 'GET', ...(view === 'default' ? { body: JSON.stringify({duration:3}) } : {}),
-      signal: controller.signal, cache: 'no-store'
-    });
-    if(result.ok && view === 'default') {
-      const blob = await result.blob();
+    if(view === 'default') {
+      const blob = await readDiagnosticPreview(target, controller.signal);
       if(generation !== decisionGeneration) return;
       decisionPreviewUrl = URL.createObjectURL(blob);
       const preview = el('decision-preview');
@@ -333,12 +347,18 @@ action('test-view', async () => {
       };
       preview.src = decisionPreviewUrl; preview.hidden = false;
       outcome = 'Preview received. Play it to check the image.';
-    } else if(result.ok && result.body) {
-      const first = await result.body.getReader().read();
-      outcome = first.value?.length ? 'Received stream bytes. Lens and resolution unverified.' : 'Stream ended before video data.';
-    } else outcome = 'HTTP ' + result.status;
-  } catch {
-    outcome = controller.signal.aborted ? 'Timed out waiting for video data.' : 'Request failed.';
+    } else {
+      const result = await fetch('api/cameras/' + encodeURIComponent(target) + '/live-' + view + '.h264', {
+        headers: { Authorization: 'Bearer ' + el('token').value },
+        signal: controller.signal, cache: 'no-store'
+      });
+      if(result.ok && result.body) {
+        const first = await result.body.getReader().read();
+        outcome = first.value?.length ? 'Received stream bytes. Lens and resolution unverified.' : 'Stream ended before video data.';
+      } else outcome = 'HTTP ' + result.status;
+    }
+  } catch(error) {
+    outcome = controller.signal.aborted ? 'Timed out waiting for video data.' : error.message;
   } finally {
     clearTimeout(timeout);
     controller.abort();

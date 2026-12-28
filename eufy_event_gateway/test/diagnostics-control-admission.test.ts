@@ -31,6 +31,7 @@ class FormElement {
 
   replaceChildren(...options: { value: string }[]): void { this.value = options[0]?.value ?? ""; }
   add(option: { value: string }): void { this.value ||= option.value; }
+  setAttribute(): void {}
   removeAttribute(): void {}
   load(): void {}
   pause(): void {}
