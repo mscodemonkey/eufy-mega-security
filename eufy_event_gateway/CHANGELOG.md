@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.329
+
+- Record HomeBase 3 alarm-volume readback evidence (#1163)
+- Add guided read-only device diagnostics (#1167)
+- Show device loading failures beside diagnostics controls (#1168)
+- Wait for observable video progress in RTC tests (#1169)
+
 ## 0.1.328
 
 - Improve event image recovery when the picture header identifies the camera instead of its HomeBase. Reject unrelated identities.
