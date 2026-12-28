@@ -8,19 +8,22 @@
 import { guidedDiagnosticsPanel, guidedDiagnosticsScript } from "./guided-page.js";
 
 /** Build the diagnostics page without inserting inventory or credentials into HTML. */
-export function diagnosticsPage(): string {
+export function diagnosticsPage(supervisorIngress = false): string {
+  const tokenField = '<label>Gateway API token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>';
   return `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Eufy diagnostics</title>
 <meta name="color-scheme" content="light">
 <style>html{color-scheme:light;background:#fff}body{background:#fff;font:17px system-ui;max-width:680px;margin:40px auto;padding:0 20px;color:#243244}label{display:block;margin:20px 0}input,select,button{font:inherit;padding:9px}input[type=password]{width:90%}button{margin:6px 8px 6px 0}pre{white-space:pre-wrap;background:#f2f4f7;padding:16px}small{display:block;margin-top:7px;color:#526070}</style>
 <h1>Diagnostics</h1>
-<p>For Home Assistant app installs, the support utility can use your saved integration connection without copying a token. See the private diagnostics guide in the project documentation.</p>
-<label>Gateway API token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+${supervisorIngress ? '<p>Device diagnostics uses your Home Assistant session. The gateway token is only needed for Other diagnostics.</p>'
+  : '<p>Enter the gateway API token to load devices and run diagnostics.</p>'}
+${supervisorIngress ? "" : tokenField}
 <button id="load">Load devices</button>
 <p id="load-error" role="alert"></p>
 ${guidedDiagnosticsPanel()}
 <details><summary>Other diagnostics</summary>
+${supervisorIngress ? tokenField : ""}
 <p>Select a device, start a short session and reproduce the problem in Home Assistant or the Eufy app.</p>
 <label>Device <select id="device"><option value="">All devices</option></select></label>
 <details><summary>Device decisions and view tests</summary>
@@ -197,8 +200,14 @@ const unavailableTrialMessages = {
 };
 const show = value => { el('status').textContent = value; };
 const abortStream = () => { if(stream) stream.abort(); stream = null; };
-async function api(path, method = 'GET', body, signal) {
-  const headers = { Authorization: 'Bearer ' + el('token').value };
+const guidedIngress = ${supervisorIngress};
+function diagnosticHeaders(guided) {
+  return guided && guidedIngress && !el('token').value
+    ? { 'X-EMS-Guided-Diagnostics': '1' }
+    : { Authorization: 'Bearer ' + el('token').value };
+}
+async function api(path, method = 'GET', body, signal, guided = false) {
+  const headers = diagnosticHeaders(guided);
   if(body !== undefined) headers['Content-Type'] = 'application/json';
   const result = await fetch('api/diagnostics/' + path, { method, headers, signal, cache: 'no-store', ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   if(!result.ok) throw Error('Gateway returned HTTP ' + result.status + '. Check your token, selection and capture status.');
@@ -206,7 +215,7 @@ async function api(path, method = 'GET', body, signal) {
 }
 async function readDiagnosticPreview(target, signal, guided = false) {
   const result = await fetch('api/cameras/' + encodeURIComponent(target) + '/record.mp4', {
-    headers: { Authorization: 'Bearer ' + el('token').value, 'Content-Type': 'application/json' },
+    headers: { ...diagnosticHeaders(guided), 'Content-Type': 'application/json' },
     method: 'POST', body: JSON.stringify(guided ? { duration: 3, diagnostic: true } : { duration: 3 }),
     signal, cache: 'no-store'
   });
@@ -262,11 +271,12 @@ ${guidedDiagnosticsScript()}
 action('load', async () => {
   el('load-error').textContent = '';
   try {
-    const response = await (await api('bundle/targets')).json();
+    const response = await (await api('bundle/targets', 'GET', undefined, undefined, true)).json();
     if(!Array.isArray(response.devices)) throw Error('Invalid device list');
     targets = response.devices;
   } catch {
-    throw Error('Could not load devices. Check your gateway API token and try again.');
+    throw Error(guidedIngress ? 'Could not load devices. Reopen EMS from Home Assistant and try again.'
+      : 'Could not load devices. Check your gateway API token and try again.');
   }
   guidedInvalidate();
   guidedSelected = null;
@@ -275,7 +285,9 @@ action('load', async () => {
   el('device').replaceChildren(new Option('All devices', ''));
   for(const target of targets) el('device').add(new Option(target.name + ' (' + target.model + ')', target.serial));
   clearTrialAdmission();
-  try { await status(); } catch(error) { show(error.message); }
+  if (!guidedIngress || el('token').value) {
+    try { await status(); } catch(error) { show(error.message); }
+  }
 }, message => { el('load-error').textContent = message; });
 let decisionTarget = null, decisionGeneration = 0, decisionReport = null, viewJob = null, decisionPreviewUrl = null;
 function clearDecisionPreview() {

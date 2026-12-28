@@ -219,7 +219,7 @@ async function guidedRun(skip) {
     if(!skip) {
       el('guided-result').textContent = 'Checking whether EMS discovered this device…';
       try {
-        result = await (await api('bundle/device-decisions', 'POST', { target: target.serial }, job.signal)).json();
+        result = await (await api('bundle/device-decisions', 'POST', { target: target.serial }, job.signal, true)).json();
         outcome = result?.model === target.model && result.model !== 'unknown' ? 'passed' : 'inconclusive';
       } catch { outcome = 'unavailable'; }
     }

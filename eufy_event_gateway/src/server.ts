@@ -331,6 +331,8 @@ export class GatewayServer {
   async #route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
       const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
+      const supervisorIngress = this.config.supervisorIngress === true && isSupervisorIngress(request);
+      const guidedIngress = supervisorIngress && request.headers["x-ems-guided-diagnostics"] === "1" && !url.search;
       if (url.pathname === "/api/diagnostics/parameter-check") {
         response.setHeader("cache-control", "no-store");
         if (!this.config.apiToken || !isBearerAuthorized(request.headers.authorization, this.config.apiToken)) return json(response, 401, { stage: "unauthorized" });
@@ -387,7 +389,7 @@ export class GatewayServer {
         }
       }
       if (url.pathname === "/diagnostics" && request.method === "GET") {
-        return html(response, 200, diagnosticsPage());
+        return html(response, 200, diagnosticsPage(supervisorIngress));
       }
       if (["/api/diagnostics/raw-history/files", "/api/diagnostics/raw-history/export"].includes(url.pathname)) {
         response.setHeader("cache-control", "no-store");
@@ -434,7 +436,11 @@ export class GatewayServer {
       }
       if (url.pathname.startsWith("/api/diagnostics/bundle") || url.pathname === "/api/diagnostics/summary") {
         response.setHeader("cache-control", "no-store");
-        if (!this.config.apiToken || !isBearerAuthorized(request.headers.authorization, this.config.apiToken)) {
+        const guidedRead = guidedIngress && (
+          request.method === "GET" && url.pathname === "/api/diagnostics/bundle/targets"
+          || request.method === "POST" && url.pathname === "/api/diagnostics/bundle/device-decisions"
+        );
+        if (!this.config.apiToken || !guidedRead && !isBearerAuthorized(request.headers.authorization, this.config.apiToken)) {
           return json(response, 401, { error: "Unauthorized" });
         }
         return await this.#diagnosticBundle(request, response, url.pathname);
@@ -482,6 +488,8 @@ export class GatewayServer {
         return json(response, 200, this.eventImageCapture.status());
       }
       const segments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+      const guidedPreview = guidedIngress && request.method === "POST"
+        && /^\/api\/cameras\/[^/]+\/record\.mp4$/.test(url.pathname);
       const calendarRoute = request.method === "GET" && segments[0] === "api" && segments[1] === "cameras"
         && segments[3] === "cloud-calendar" && segments.length === 4;
       const cloudHistoryRoute = request.method === "GET" && segments[0] === "api" && segments[1] === "cameras"
@@ -513,7 +521,7 @@ export class GatewayServer {
             ? url.searchParams.getAll(STREAM_TOKEN_QUERY).length === 1
               && validateNativeStreamToken(segments[2]!, url.searchParams.get(STREAM_TOKEN_QUERY), this.config.apiToken)
             : validateStreamToken(segments[2]!, url.searchParams.get(STREAM_TOKEN_QUERY), this.config.apiToken));
-        if (!streamAuthorized && !isBearerAuthorized(request.headers.authorization, this.config.apiToken)) {
+        if (!guidedPreview && !streamAuthorized && !isBearerAuthorized(request.headers.authorization, this.config.apiToken)) {
           return json(response, 401, generalTrial || generalPreparation ? { stage: "admission" } : { error: "Unauthorized" });
         }
       }
@@ -1474,7 +1482,7 @@ export class GatewayServer {
         request.method === "POST" &&
         segments[0] === "api" && segments[1] === "cameras" && segments[3] === "record.mp4" && segments.length === 4
       ) {
-        return await this.#recordClip(request, segments[2]!, response);
+        return await this.#recordClip(request, segments[2]!, response, guidedPreview);
       }
       if (
         request.method === "GET" &&
@@ -2161,9 +2169,9 @@ export class GatewayServer {
     }
   }
 
-  async #recordClip(request: IncomingMessage, serial: string, response: ServerResponse): Promise<void> {
-    if (!this.state.hasCamera(serial)) return json(response, 404, { error: "Camera not found" });
-    if (!this.state.getCamera(serial).streamSupported) {
+  async #recordClip(request: IncomingMessage, cameraKey: string, response: ServerResponse, guidedIngress: boolean): Promise<void> {
+    if (!this.state.hasCamera(cameraKey)) return json(response, 404, { error: "Camera not found" });
+    if (!this.state.getCamera(cameraKey).streamSupported) {
       return json(response, 409, { error: "Clip recording is unavailable for this camera" });
     }
     const body = await readJson(request);
@@ -2172,10 +2180,11 @@ export class GatewayServer {
       return json(response, 400, { error: "Recording duration must be between 1 and 120 seconds" });
     }
     const guided = body.diagnostic === true;
+    const bearer = this.config.apiToken && isBearerAuthorized(request.headers.authorization, this.config.apiToken);
+    if ((guided || guidedIngress) && !bearer && !(this.config.apiToken && guided && guidedIngress)) {
+      return json(response, 401, { error: "Unauthorized" });
+    }
     if (guided) {
-      if (!this.config.apiToken || !isBearerAuthorized(request.headers.authorization, this.config.apiToken)) {
-        return json(response, 401, { error: "Unauthorized" });
-      }
       if (duration !== 3 || Object.keys(body).length !== 2) {
         return json(response, 400, { error: "Guided previews last three seconds" });
       }
@@ -2186,8 +2195,8 @@ export class GatewayServer {
     const timeout = guided ? setTimeout(() => controller.abort(), 30_000) : undefined;
     try {
       const clip = guided
-        ? await this.streams.recordClip(serial, 3, 20_000, true, controller.signal, { maximumRecordingBytes: 8_000_000 })
-        : await this.streams.recordClip(serial, duration as number);
+        ? await this.streams.recordClip(cameraKey, 3, 20_000, true, controller.signal, { maximumRecordingBytes: 8_000_000 })
+        : await this.streams.recordClip(cameraKey, duration as number);
       if (response.destroyed) return;
       response.writeHead(200, {
         "Content-Type": "video/mp4",
@@ -2473,6 +2482,14 @@ function requiredInteger(value: unknown): number {
 function requiredBoolean(value: unknown): boolean {
   if (typeof value !== "boolean") throw new SyntaxError("Expected a boolean value");
   return value;
+}
+
+/** Recognize Supervisor by its transport peer and ingress routing marker. */
+export function isSupervisorIngress(request: Pick<IncomingMessage, "socket" | "headers">): boolean {
+  const address = request.socket.remoteAddress;
+  const path = request.headers["x-ingress-path"];
+  return (address === "172.30.32.2" || address === "::ffff:172.30.32.2")
+    && typeof path === "string" && /^\/api\/hassio_ingress\/[A-Za-z0-9_-]+\/?$/.test(path);
 }
 
 /** Validate a bearer header without leaking token material in an error path. */
