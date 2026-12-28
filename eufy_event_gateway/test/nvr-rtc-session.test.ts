@@ -663,9 +663,12 @@ for (const scenario of ['repaired-gap', 'missing-gap', 'missing-video-gap', 'ful
       } else {
         await session.start();
         const before = session.stats.video;
-        await new Promise(resolve => setTimeout(resolve, 300));
         assert.ok(before > 0);
-        assert.ok(session.stats.video > before);
+        const nextFrameDeadline = performance.now() + 2_000;
+        while (session.stats.video <= before && !session.output.destroyed && performance.now() < nextFrameDeadline) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        assert.ok(session.stats.video > before, 'video continued after the start result');
         assert.equal(session.output.destroyed, false);
         assert.equal(session.codec, codec);
         if (scenario === 'start-late-video') assert.ok(session.timings.firstVideo! - session.timings.mediaRequest! >= 4000);
