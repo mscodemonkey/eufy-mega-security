@@ -18,7 +18,7 @@ import { SnapshotStore } from "../src/storage/snapshot-store.js";
 import type { LiveStreamManager } from "../src/stream/live-stream-manager.js";
 import { guidedDiagnosticsScript } from "../src/diagnostics/guided-page.js";
 
-test("guided discovery exports closed evidence and keeps unavailable lock status distinct", async () => {
+test("inventory-only devices expose details without running a check or offering a report", async () => {
   const elements = new Map<string, { value: string; textContent: string; hidden: boolean; disabled: boolean; addEventListener: () => void; scrollIntoView: () => void }>();
   const element = (id: string) => {
     if (!elements.has(id)) elements.set(id, { value: "", textContent: "", hidden: true, disabled: false, addEventListener() {}, scrollIntoView() {} });
@@ -26,14 +26,7 @@ test("guided discovery exports closed evidence and keeps unavailable lock status
   };
   const target = { name: "fixture-name", serial: "dev1", model: "T85D0" };
   let calls = 0;
-  const api = async (path: string, method: string, body: { target: string }) => {
-    calls++;
-    assert.equal(path, "bundle/device-decisions");
-    assert.equal(method, "POST");
-    assert.equal(body.target, "dev1");
-    return { json: async () => ({ model: "T85D0", firmware: "1.2.3", topology: "direct",
-      raw: "fixture-private-data", displayName: "fixture-name", account: "fixture-account" }) };
-  };
+  const api = async () => { calls++; };
   const run = new Function("el", "action", "api", "targets", "window",
     guidedDiagnosticsScript() + "\nreturn { guidedSelect, guidedRun };")(
     element, () => undefined, api, [target], { addEventListener() {} },
@@ -41,28 +34,16 @@ test("guided discovery exports closed evidence and keeps unavailable lock status
     guidedSelect: (selected: typeof target) => void;
     guidedRun: (skip: boolean) => Promise<void>;
   };
-  run.guidedSelect(target);
+  for (const model of ["T85D0", "T8030", "T8900", "T85F1"]) {
+    run.guidedSelect({ ...target, model });
+    assert.equal(element("guided-test").hidden, true);
+    assert.equal(element("guided-export").hidden, true);
+    if (model === "T85D0") assert.match(element("guided-instructions").textContent, /unverified/);
+    await run.guidedRun(false);
+    await run.guidedRun(true);
+    assert.equal(element("guided-export").hidden, true);
+  }
   assert.equal(calls, 0);
-  element("guided-issue").value = "https://github.com/other-owner/eufy-mega-security/issues/78";
-  await run.guidedRun(false);
-  assert.equal(calls, 0);
-  assert.match(element("guided-error").textContent, /EMS GitHub issue/);
-  element("guided-issue").value = "https://github.com/mscodemonkey/eufy-mega-security/issues/78";
-  await run.guidedRun(false);
-  assert.equal(calls, 1);
-  const preview = element("guided-report").textContent;
-  const report = JSON.parse(preview);
-  assert.equal(report.issue_number, 78);
-  assert.equal(element("guided-subject").textContent, "EMS diagnostics for #78");
-  assert.deepEqual(report.device, { model: "T85D0", firmware: "1.2.3", topology: "direct" });
-  assert.deepEqual(report.checks.map((item: { outcome: string }) => item.outcome), ["passed", "unavailable", "unavailable"]);
-  assert.doesNotMatch(preview, /dev1|fixture-/);
-  element("guided-issue").value = "";
-  await run.guidedRun(true);
-  assert.equal(calls, 1);
-  const skipped = JSON.parse(element("guided-report").textContent);
-  assert.equal(skipped.issue_number, undefined);
-  assert.equal(skipped.checks[0].outcome, "skipped");
 });
 
 test("a live preview needs an explicit observation and never enters the report", async () => {
@@ -97,6 +78,12 @@ test("a live preview needs an explicit observation and never enters the report",
   };
   run.guidedSelect(target);
   assert.equal(calls, 0);
+  assert.equal(element("guided-test").hidden, false);
+  element("guided-issue").value = "https://github.com/other-owner/eufy-mega-security/issues/78";
+  await run.guidedRun(false);
+  assert.equal(calls, 0);
+  assert.match(element("guided-error").textContent, /EMS GitHub issue/);
+  element("guided-issue").value = "https://github.com/mscodemonkey/eufy-mega-security/issues/878";
   element("guided-integration").value = "v0.1.328";
   await run.guidedRun(false);
   assert.equal(calls, 1);
@@ -107,6 +94,8 @@ test("a live preview needs an explicit observation and never enters the report",
   const preview = element("guided-report").textContent;
   const report = JSON.parse(preview);
   assert.equal(report.integration_version, "0.1.328");
+  assert.equal(report.issue_number, 878);
+  assert.equal(element("guided-subject").textContent, "EMS diagnostics for #878");
   assert.equal(report.device.homebase_model, "T8030");
   const { preview_wait_ms: wait, ...finding } = report.checks[1];
   assert.ok(Number.isInteger(wait) && wait >= 0);
