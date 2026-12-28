@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.330
+
+- Use Home Assistant ingress for guided diagnostics (#1171)
+
 ## 0.1.329
 
 - Record HomeBase 3 alarm-volume readback evidence (#1163)
