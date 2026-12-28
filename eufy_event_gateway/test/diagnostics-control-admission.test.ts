@@ -37,22 +37,22 @@ class FormElement {
   pause(): void {}
 }
 
-function harness() {
+function harness(ingress = false) {
   const elements = new Map<string, FormElement>();
   const el = (id: string): FormElement => {
     if (!elements.has(id)) elements.set(id, new FormElement(id));
     return elements.get(id)!;
   };
   const departures: (() => void)[] = [];
-  const calls: { path: string; method?: string; body?: string; signal?: AbortSignal }[] = [];
+  const calls: { path: string; method?: string; body?: string; signal?: AbortSignal; headers?: Record<string, string> }[] = [];
   let reply: (path: string, options: { method?: string; body?: string }) => Promise<unknown> = async () => ({ actions: ["motion"] });
-  const fetch = async (path: string, options: { method?: string; body?: string; signal?: AbortSignal }) => {
+  const fetch = async (path: string, options: { method?: string; body?: string; signal?: AbortSignal; headers?: Record<string, string> }) => {
     calls.push({ path, ...options });
     const result = path.endsWith("/general-rtc-prepare") ? { state: "idle" } : await reply(path, options);
     const failure = result as { httpFailure?: boolean; jsonFailure?: boolean };
     return { ok: !failure?.httpFailure, json: async () => { if(failure?.jsonFailure) throw Error("Invalid JSON"); return result; } };
   };
-  const script = diagnosticsPage().split("<script>")[1]!.split("</script>")[0]!;
+  const script = diagnosticsPage(ingress).split("<script>")[1]!.split("</script>")[0]!;
   const controls = runInNewContext(script + "\n;({generalControls,cloudControls});", {
     document: { getElementById: el, querySelectorAll: () => [...elements.values()] }, fetch,
     Option: function(this: { value: string }, _text: string, value: string) { this.value = value; },
@@ -62,6 +62,18 @@ function harness() {
   el("device").value = "demo"; el("token").value = "fixture";
   return { el, calls, controls, departures, respond: (handler: typeof reply) => { reply = handler; } };
 }
+
+test("the Home Assistant guided inventory request uses ingress with an empty token", async () => {
+  const h = harness(true);
+  h.el("token").value = "";
+  h.respond(async () => ({ devices: [] }));
+  await h.el("load").onclick!();
+  const list = h.calls.find(call => call.path.endsWith("/targets"));
+  assert.equal(list?.headers?.["X-EMS-Guided-Diagnostics"], "1");
+  assert.equal(list?.headers?.Authorization, undefined);
+  assert.equal(h.calls.some(call => call.path.endsWith("/bundle")), false);
+  assert.equal(h.el("load-error").textContent, "");
+});
 
 test("Load devices shows failures outside Other diagnostics and clears them after retry", async () => {
   assert.match(diagnosticsPage(), /id="load-error" role="alert"[\s\S]*?<summary>Other diagnostics<\/summary>/);

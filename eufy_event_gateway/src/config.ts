@@ -21,6 +21,9 @@ export interface GatewayConfig {
   readonly maxStreamSeconds: number;
   readonly apiToken: string | null;
 
+  /** Enable the Home Assistant Supervisor ingress boundary only inside its app runtime. */
+  readonly supervisorIngress?: boolean;
+
   /** Optional per-station LAN destinations, with existing peer authentication retained. */
   readonly homeBaseLocalAddresses?: readonly HomeBaseAddress[];
 
@@ -183,6 +186,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Gatewa
     streamGraceMilliseconds: positiveInteger(environment.EUFY_GATEWAY_STREAM_GRACE_SECONDS, 10) * 1_000,
     maxStreamSeconds: positiveInteger(environment.EUFY_GATEWAY_MAX_STREAM_SECONDS, 120),
     apiToken,
+    supervisorIngress: Boolean(nonEmpty(environment.SUPERVISOR_TOKEN)),
     captureFailedEventImages,
     experimentalEventImageRequest,
     experimentalHomeBaseEventImages,

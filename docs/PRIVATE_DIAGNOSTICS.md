@@ -10,7 +10,9 @@ your GitHub issue for which device to choose and what to try.
 
 ## Run a guided device check
 
-Open **Diagnostics** in the EMS web UI and load your devices. **Needs evidence**
+Open **Diagnostics** from **Open Web UI** in the Home Assistant EMS app, then
+load your devices. The guided checks use your signed-in Home Assistant session.
+A direct gateway connection uses the gateway API token. **Needs evidence**
 shows cameras with an available check first and explains other evidence gaps.
 Use **All devices** to find a specific device.
 

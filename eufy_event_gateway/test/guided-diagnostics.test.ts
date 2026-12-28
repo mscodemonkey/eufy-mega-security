@@ -12,7 +12,8 @@ import test from "node:test";
 import { loadConfig } from "../src/config.js";
 import { GatewayState } from "../src/domain/gateway-state.js";
 import type { CameraProvider } from "../src/provider/provider.js";
-import { GatewayServer } from "../src/server.js";
+import { GatewayServer, isSupervisorIngress } from "../src/server.js";
+import { Server, type IncomingMessage } from "node:http";
 import { SnapshotStore } from "../src/storage/snapshot-store.js";
 import type { LiveStreamManager } from "../src/stream/live-stream-manager.js";
 import { guidedDiagnosticsScript } from "../src/diagnostics/guided-page.js";
@@ -123,6 +124,58 @@ test("a live preview needs an explicit observation and never enters the report",
   assert.equal(JSON.parse(element("guided-report").textContent).checks[1].outcome, "skipped");
 });
 
+test("Supervisor ingress requires the actual proxy peer and routing marker", () => {
+  const request = (address: string, headers: IncomingMessage["headers"]) => ({
+    socket: { remoteAddress: address } as IncomingMessage["socket"], headers,
+  });
+  const headers = { "x-ingress-path": "/api/hassio_ingress/fixture", "x-forwarded-for": "172.30.32.2" };
+  assert.equal(isSupervisorIngress(request("127.0.0.1", headers)), false);
+  assert.equal(isSupervisorIngress(request("172.30.32.2", {})), false);
+  assert.equal(isSupervisorIngress(request("172.30.32.2", { "x-ingress-path": "/other" })), false);
+  assert.equal(isSupervisorIngress(request("::ffff:172.30.32.2", headers)), true);
+});
+
+test("the Supervisor guide can list devices and check discovery without opening other diagnostics", async context => {
+  const directory = await mkdtemp(join(tmpdir(), "ems-guided-ingress-"));
+  const state = new GatewayState();
+  state.registerCamera({ serial: "dev4", name: "Camera", model: "T8171", stationSerial: "base",
+    streamSupported: true, doorbellSupported: false });
+  const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture", supervisorIngress: true },
+    state, new SnapshotStore(directory), {} as LiveStreamManager, {} as CameraProvider, null);
+  const emit = Server.prototype.emit;
+  const peer = context.mock.method(Server.prototype, "emit", function (
+    this: Server, event: string | symbol, ...args: unknown[]
+  ) {
+    if (event === "request") {
+      const request = args[0] as IncomingMessage;
+      Object.defineProperty(request.socket, "remoteAddress", { configurable: true, value: "172.30.32.2" });
+    }
+    return Reflect.apply(emit, this, [event, ...args]);
+  });
+  try {
+    await server.listen();
+    const url = `http://127.0.0.1:${server.port}`;
+    const headers = { "x-ingress-path": "/api/hassio_ingress/fixture", "x-ems-guided-diagnostics": "1",
+      "content-type": "application/json" };
+    const page = await fetch(url + "/diagnostics", { headers });
+    assert.match(await page.text(), /const guidedIngress = true/);
+    const response = await fetch(url + "/api/diagnostics/bundle/targets", { headers });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).devices[0]?.model, "T8171");
+    const decision = await fetch(url + "/api/diagnostics/bundle/device-decisions",
+      { method: "POST", headers, body: JSON.stringify({ target: "dev4" }) });
+    assert.equal(decision.status, 200);
+    assert.equal((await decision.json()).model, "T8171");
+    assert.equal((await fetch(url + "/api/diagnostics/bundle", { headers })).status, 401);
+    assert.equal((await fetch(url + "/api/cameras/dev4/record.mp4",
+      { method: "POST", headers, body: JSON.stringify({ duration: 3 }) })).status, 401);
+  } finally {
+    peer.mock.restore();
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("the guided endpoint requires auth and aborts a private three-second recording on disconnect", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ems-guided-http-"));
   const state = new GatewayState();
@@ -143,7 +196,7 @@ test("the guided endpoint requires auth and aborts a private three-second record
       throw Error("fixture disconnect");
     },
   } as unknown as LiveStreamManager;
-  const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture" },
+  const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture", supervisorIngress: true },
     state, new SnapshotStore(directory), streams, {} as CameraProvider, null);
   const client = new AbortController();
   try {
@@ -151,6 +204,11 @@ test("the guided endpoint requires auth and aborts a private three-second record
     const url = `http://127.0.0.1:${server.port}/api/cameras/dev3/record.mp4`;
     const options = { method: "POST", headers: { authorization: "Bearer fixture", "content-type": "application/json" } };
     assert.equal((await fetch(url, { ...options, headers: {}, body: JSON.stringify({ duration: 3, diagnostic: true }) })).status, 401);
+    const forged = { "x-ingress-path": "/api/hassio_ingress/fixture", "x-ems-guided-diagnostics": "1",
+      "x-forwarded-for": "172.30.32.2", "content-type": "application/json" };
+    const targets = `http://127.0.0.1:${server.port}/api/diagnostics/bundle/targets`;
+    assert.equal((await fetch(targets, { headers: forged })).status, 401);
+    assert.equal((await fetch(url, { ...options, headers: forged, body: JSON.stringify({ duration: 3, diagnostic: true }) })).status, 401);
     assert.equal((await fetch(url, { ...options, body: JSON.stringify({ duration: 30, diagnostic: true }) })).status, 400);
     assert.equal(captures.length, 0);
     const pending = fetch(url, { ...options, body: JSON.stringify({ duration: 3, diagnostic: true }), signal: client.signal });
