@@ -32,12 +32,13 @@ export function guidedDiagnosticsPanel(): string {
 <div id="guided-selected" hidden>
 <h3 id="guided-title"></h3>
 <p id="guided-instructions"></p>
+<div id="guided-test" hidden>
 <label for="guided-issue">GitHub issue (optional)
 <input id="guided-issue" type="text" placeholder="Issue number or link" autocomplete="off"></label>
 <label for="guided-integration">EMS integration version (optional)
 <input id="guided-integration" type="text" placeholder="For example, 0.1.328" autocomplete="off"></label>
 <p id="guided-error" role="alert"></p>
-<button class="guided-primary" id="guided-run" type="button">Run check</button>
+<button class="guided-primary" id="guided-run" type="button">Start live picture check</button>
 <button id="guided-skip" type="button">Skip this check</button>
 <button id="guided-cancel" type="button" hidden>Cancel check</button>
 <p id="guided-result" role="status" aria-live="polite"></p>
@@ -53,6 +54,7 @@ export function guidedDiagnosticsPanel(): string {
 <pre id="guided-report"></pre>
 <p>Email subject <strong id="guided-subject"></strong></p>
 <button id="guided-download" type="button">Download redacted report</button>
+</div>
 </div>
 </div>
 </section>`;
@@ -118,11 +120,11 @@ function guidedSelect(target) {
   guidedSelected = target;
   el('guided-selected').hidden = false;
   el('guided-title').textContent = target.name + ' (' + target.model + ')';
-  el('guided-run').textContent = target.streamSupported ? 'Start live picture check' : 'Check device discovery';
+  el('guided-test').hidden = !target.streamSupported;
   el('guided-instructions').textContent = target.streamSupported
     ? 'This opens a short video preview on this page and may briefly wake the camera. The report contains results and no video. Close any other viewers first.'
-    : guidedIsC30(target) ? 'You can check discovery. Lock position is unverified because a fresh read is unavailable.'
-    : 'You can check whether EMS discovered this device. No live check is available in this guide for this setup yet.';
+    : guidedIsC30(target) ? 'Lock position is unverified because a fresh read is unavailable.'
+    : 'EMS found this device. No guided check is available for this setup.';
   el('guided-selected').scrollIntoView({block:'nearest'});
 }
 function guidedDeviceRow(target) {
@@ -132,7 +134,7 @@ function guidedDeviceRow(target) {
   const description = document.createElement('p');
   const button = document.createElement('button');
   name.textContent = target.name;
-  description.textContent = target.streamSupported ? 'Live picture' : guidedIsC30(target) ? 'Lock position unverified' : 'Discovery only';
+  description.textContent = target.streamSupported ? 'Live picture' : guidedIsC30(target) ? 'Lock position unverified' : 'No guided check available';
   detail.append(name, description);
   button.type = 'button';
   button.textContent = target.streamSupported ? 'Test this device' : 'View details';
@@ -153,7 +155,11 @@ function guidedRenderDevices() {
     return;
   }
   const ready = targets.filter(target => target.streamSupported);
-  const gaps = targets.filter(target => !target.streamSupported);
+  const gaps = targets.filter(target => !target.streamSupported && guidedIsC30(target));
+  if(targets.length && !ready.length && !gaps.length) {
+    el('guided-intro').hidden = false;
+    el('guided-intro').textContent = 'No guided checks are available for your devices. You can find them under All devices.';
+  }
   for(const [title, devices] of [['Ready to test', ready], ['Evidence still needed', gaps]]) {
     if(!devices.length) continue;
     const heading = document.createElement('h3');
@@ -177,11 +183,7 @@ function guidedReportFor(target, result, outcome, issue, integration) {
         homebase_model: /^T[0-9A-Z-]{3,12}$/.test(inventory.parentModel) ? inventory.parentModel : null,
         homebase_firmware: firmware(inventory.parentFirmware)
       } : {}) },
-    checks: [{ check: 'gateway_inventory', outcome, evidence: 'local_inventory' },
-      ...(guidedIsC30(target) ? [
-        { check: 'battery', outcome: 'unavailable', evidence: 'no_supported_observation' },
-        { check: 'lock_position', outcome: 'unavailable', evidence: 'no_fresh_read' },
-      ] : [])],
+    checks: [{ check: 'gateway_inventory', outcome, evidence: 'local_inventory' }],
   };
 }
 function guidedShowReport() {
@@ -201,7 +203,7 @@ function guidedPictureObservation(observation) {
   guidedShowReport();
 }
 async function guidedRun(skip) {
-  if(!guidedSelected || guidedJob) return;
+  if(!guidedSelected?.streamSupported || guidedJob) return;
   guidedInvalidate();
   let issue, integration;
   try {
@@ -225,37 +227,32 @@ async function guidedRun(skip) {
     }
     if(guidedJob !== job) return;
     guidedReport = guidedReportFor(target, result, outcome, issue, integration);
-    if(target.streamSupported) {
-      if(!skip && outcome === 'passed' && result.views?.includes('default')) {
-        el('guided-result').textContent = 'Opening a short live preview…';
-        const started = performance.now();
-        try {
-          const clip = await readDiagnosticPreview(target.serial, job.signal, true);
-          if(guidedJob !== job) return;
-          if(!clip.size || clip.type !== 'video/mp4') throw Error('Missing preview');
-          guidedPreviewWait = Math.round(performance.now() - started);
-          guidedPreview = URL.createObjectURL(clip);
-          const video = el('guided-video');
-          video.src = guidedPreview;
-          video.hidden = false;
-          el('guided-observation').hidden = false;
-          el('guided-result').textContent = 'Preview received. Play it to check the picture.';
-          return;
-        } catch(error) {
-          if(guidedJob !== job) return;
-          guidedReport.checks.push({ check: 'live_picture', outcome: 'unavailable',
-            evidence: job.signal.aborted || error?.name === 'TimeoutError' ? 'timeout' : 'preview_unavailable',
-            preview_wait_ms: Math.round(performance.now() - started) });
-        }
-      } else {
-        guidedReport.checks.push({ check: 'live_picture', outcome: skip ? 'skipped' : 'unavailable',
-          evidence: skip ? 'user_skipped' : 'preview_not_admitted' });
+    if(!skip && outcome === 'passed' && result.views?.includes('default')) {
+      el('guided-result').textContent = 'Opening a short live preview…';
+      const started = performance.now();
+      try {
+        const clip = await readDiagnosticPreview(target.serial, job.signal, true);
+        if(guidedJob !== job) return;
+        if(!clip.size || clip.type !== 'video/mp4') throw Error('Missing preview');
+        guidedPreviewWait = Math.round(performance.now() - started);
+        guidedPreview = URL.createObjectURL(clip);
+        const video = el('guided-video');
+        video.src = guidedPreview;
+        video.hidden = false;
+        el('guided-observation').hidden = false;
+        el('guided-result').textContent = 'Preview received. Play it to check the picture.';
+        return;
+      } catch(error) {
+        if(guidedJob !== job) return;
+        guidedReport.checks.push({ check: 'live_picture', outcome: 'unavailable',
+          evidence: job.signal.aborted || error?.name === 'TimeoutError' ? 'timeout' : 'preview_unavailable',
+          preview_wait_ms: Math.round(performance.now() - started) });
       }
-      el('guided-result').textContent = skip ? 'Live picture check skipped.' : 'EMS could not open the short preview. Close any other viewers before trying again.';
     } else {
-      el('guided-result').textContent = outcome === 'passed' ? 'Device found in the gateway inventory.'
-        : skip ? 'Discovery check skipped.' : 'The gateway could not verify the selected device.';
+      guidedReport.checks.push({ check: 'live_picture', outcome: skip ? 'skipped' : 'unavailable',
+        evidence: skip ? 'user_skipped' : 'preview_not_admitted' });
     }
+    el('guided-result').textContent = skip ? 'Live picture check skipped.' : 'EMS could not open the short preview. Close any other viewers before trying again.';
     guidedShowReport();
   } finally {
     clearTimeout(timeout);
