@@ -8,7 +8,8 @@ import { projectPpcsReceiveObservation } from "../stream/ppcs-receive-timeline.j
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type { GatewayState } from "../domain/gateway-state.js";
-import type { GatewayEvent, StreamDiagnostic, StreamFrameKind, StreamStartupBoundary } from "../domain/types.js";
+import type { CameraState, GatewayEvent, StreamDiagnostic, StreamFrameKind, StreamStartupBoundary } from "../domain/types.js";
+import { guidedRecommendations } from "./guided-recommendations.js";
 import { safeCameraModel } from "../domain/safe-camera-model.js";
 import { getLogIdentity } from "../logging.js";
 
@@ -52,10 +53,15 @@ interface MediaEntry {
 
 /** Return local selectors for every discovered device, including unadmitted cameras. */
 export function diagnosticTargets(state: GatewayState) {
-  const devices = new Map<string, { serial: string; name: string; model: string; streamSupported: boolean }>();
-  for (const device of [...state.listInventoryDiagnostics(), ...state.listStations(), ...state.listSensors(), ...state.listCameras()]) {
+  const stations = state.listStations();
+  const stationModels = new Map(stations.map(station => [station.serial, station.model]));
+  const devices = new Map<string, Pick<CameraState, "serial" | "name" | "model" | "streamSupported"> & { recommendedIssue?: number }>();
+  for (const device of [...state.listInventoryDiagnostics(), ...stations, ...state.listSensors(), ...state.listCameras()]) {
+    const streamSupported = "streamSupported" in device && device.streamSupported === true;
+    const station = streamSupported && device.stationSerial !== device.serial ? stationModels.get(device.stationSerial) : undefined;
+    const recommendation = station ? guidedRecommendations.find(item => item.camera === device.model && item.homeBase === station) : undefined;
     devices.set(device.serial, { serial: device.serial, name: device.name, model: safeCameraModel(device.model),
-      streamSupported: "streamSupported" in device && device.streamSupported === true });
+      streamSupported, ...(recommendation ? { recommendedIssue: recommendation.issue } : {}) });
   }
   return [...devices.values()];
 }

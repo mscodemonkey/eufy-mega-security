@@ -48,17 +48,17 @@ test("inventory-only devices expose details without running a check or offering 
 
 test("a live preview needs an explicit observation and never enters the report", async () => {
   const elements = new Map<string, {
-    value: string; textContent: string; hidden: boolean; disabled: boolean; src?: string;
-    addEventListener: () => void; scrollIntoView: () => void; removeAttribute: () => void; load: () => void;
+    value: string; textContent: string; hidden: boolean; disabled: boolean; src?: string; checked?: boolean; readOnly?: boolean;
+    addEventListener: () => void; scrollIntoView: () => void; removeAttribute: () => void; load: () => void; setAttribute: () => void; replaceChildren: () => void; append: () => void;
   }>();
   const element = (id: string) => {
     if (!elements.has(id)) {
       elements.set(id, { value: "", textContent: "", hidden: true, disabled: false,
-        addEventListener() {}, scrollIntoView() {}, removeAttribute() {}, load() {} });
+        addEventListener() {}, scrollIntoView() {}, removeAttribute() {}, load() {}, setAttribute() {}, replaceChildren() {}, append() {} });
     }
     return elements.get(id)!;
   };
-  const target = { name: "Camera label", serial: "dev2", model: "T8171", streamSupported: true };
+  const target = { name: "Camera label", serial: "dev2", model: "T8171", streamSupported: true, recommendedIssue: 1039 };
   let views = ["default"], calls = 0;
   const api = async () => ({ json: async () => ({ model: "T8171", firmware: "1.2.3", topology: "attached",
     parentModel: "T8030", parentFirmware: "3.4.5", views, extra: "unknown content" }) });
@@ -69,15 +69,33 @@ test("a live preview needs an explicit observation and never enters the report",
     calls++;
     return new Blob(["fixture-content"], { type: "video/mp4" });
   };
-  const run = new Function("el", "action", "api", "targets", "window", "readDiagnosticPreview",
-    guidedDiagnosticsScript() + "\nreturn { guidedSelect, guidedRun, guidedPictureObservation, guidedInvalidate };")(
-    element, () => undefined, api, [target], { addEventListener() {} }, readPreview,
+  const run = new Function("el", "action", "api", "targets", "window", "readDiagnosticPreview", "document",
+    guidedDiagnosticsScript() + "\nreturn { guidedSelect, guidedRun, guidedPictureObservation, guidedInvalidate, guidedSwitchMode };")(
+    element, () => undefined, api, [target], { addEventListener() {} }, readPreview, { createElement: () => element("synthetic-row") },
   ) as {
     guidedSelect: (selected: typeof target) => void; guidedRun: (skip: boolean) => Promise<void>;
-    guidedPictureObservation: (observation: string) => void; guidedInvalidate: () => void;
+    guidedPictureObservation: (observation: string) => void; guidedInvalidate: () => void; guidedSwitchMode: (mode: string) => void;
   };
   run.guidedSelect(target);
   assert.equal(calls, 0);
+  assert.equal(element("guided-test").hidden, false);
+  assert.equal(element("guided-issue").value, "#1039");
+  assert.match(element("guided-instructions").textContent, /screen stays blank/);
+  const otherCamera = { ...target, recommendedIssue: 0 };
+  run.guidedSelect(otherCamera);
+  assert.equal(element("guided-test").hidden, true);
+  await run.guidedRun(false);
+  assert.equal(calls, 0);
+  run.guidedSwitchMode("all");
+  run.guidedSelect(target);
+  await run.guidedRun(false);
+  assert.equal(calls, 0);
+  run.guidedSwitchMode("requested");
+  run.guidedSelect(otherCamera);
+  await run.guidedRun(false);
+  assert.equal(calls, 0);
+  element("guided-request-confirmed").checked = true;
+  run.guidedSelect(otherCamera);
   assert.equal(element("guided-test").hidden, false);
   element("guided-issue").value = "https://github.com/other-owner/eufy-mega-security/issues/78";
   await run.guidedRun(false);
