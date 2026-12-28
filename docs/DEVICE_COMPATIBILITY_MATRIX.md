@@ -30,7 +30,7 @@ serials, credentials, snapshots, and videos stay outside the repository.
 | Device | Eufy model and type | Discovery | Controls | Camera route | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | HomeBase 2 | T8010, type 0 | `confirmed` | `unsupported` | `implemented` | Read-only configured and effective mode checks are implemented for reporter testing. Writes remain disabled. |
-| HomeBase 3 S380 | T8030, type 18 | `confirmed` | `partial` | `confirmed` | Developer and community tests. eMMC and HDD capacity, free space and healthy status, guard mode, alarm panel, alarm tone, prompt volume 1 to 26, and siren start and stop are confirmed. Alarm-volume readback and readable siren state remain unconfirmed. |
+| HomeBase 3 S380 | T8030, type 18 | `confirmed` | `partial` | `confirmed` | Developer and community tests. eMMC and HDD capacity, free space and healthy status, guard mode, alarm panel, alarm tone, prompt volume 1 to 26, and siren start and stop are confirmed. A [community test](https://github.com/mscodemonkey/eufy-mega-security/issues/314#issuecomment-6873316890) on v0.1.268 confirmed alarm-volume changes from the Eufy app were reflected in Home Assistant about once a minute on that setup. Volume changes from Home Assistant, readable manual siren state, and siren stop from the Eufy app remain unconfirmed. |
 | HomeBase Professional S1 | T9000, type 27 | `confirmed` | `unsupported` | `partial` | Inventory works. Experimental model controls enables a read-only Guard mode sensor when the station reports its configured mode. Hardware reporting is unconfirmed. Alarm and mode writes remain unavailable. Child-camera PPCS discovery remains unresolved for some installations. |
 
 ## Cameras

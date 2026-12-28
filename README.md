@@ -72,7 +72,7 @@ Green ticks mark behaviour tested on real hardware. Amber marks features we have
 ### HomeBase
 
 - ✅ HomeBase 3 S380 / T8030: confirmed as the parent of working camera setups. Community hardware tests confirmed eMMC and HDD capacity, free space and healthy status, alarm-panel state, guard-mode switching, alarm-tone selection, prompt volume from 1 to 26, and siren start, timed stop and explicit stop.
-- 🟠 HomeBase 3 S380 / T8030 remaining controls: alarm-volume acknowledgement and readback, readable siren state, siren stop from the Eufy app, and Away and Schedule guard modes still need focused confirmation.
+- 🟠 HomeBase 3 S380 / T8030: a [community test](https://github.com/mscodemonkey/eufy-mega-security/issues/314#issuecomment-6873316890) on v0.1.268 confirmed that alarm-volume changes made in the Eufy app appeared in Home Assistant about once a minute on that setup. Volume changes made from Home Assistant, readable manual siren state, siren stop from the Eufy app, and Away and Schedule guard modes still need focused confirmation.
 - 🟠 HomeBase 2 T8010: discovered as a read-only HomeBase with firmware,
   inventory availability, and child-camera route readiness. HomeBase 3 alarm,
   guard-mode, storage, volume, and tone controls remain hidden until the T8010
