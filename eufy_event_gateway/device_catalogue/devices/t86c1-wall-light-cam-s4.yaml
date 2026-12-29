@@ -5,9 +5,41 @@ id: t86c1
 name: Wall Light Cam S4
 category: camera
 integration:
-  status: recognised
+  status: ready_to_test
+  handler: camera
 models:
   - T86C1
   - T86C1121
-device_type: null
-capabilities: {}
+device_type: 298
+notes: Confirmed for exact T86C1 attached to a HomeBase 3 (T8030). Standalone use and T86C1121 remain untested. Light on, off and brightness controls are not implemented.
+capabilities:
+  media:
+    live_view:
+      connections:
+        T8030:
+          status: tested
+          tested_on: 2026-12-29
+          tested_by: mikeaveli007
+          notes: Live view opened from the Home Assistant camera entity.
+    snapshot:
+      connections:
+        T8030:
+          status: tested
+          tested_on: 2026-12-29
+          tested_by: mikeaveli007
+          notes: The startup capture produced a clean 1920x1080 image over the HomeBase 3 route.
+  events:
+    person:
+      connections:
+        T8030:
+          status: tested
+          tested_on: 2026-12-29
+          tested_by: mikeaveli007
+          notes: Walking past the camera sent event 3102, turned on the Home Assistant person sensor and updated the event image.
+    pet:
+      connections:
+        T8030:
+          status: tested
+          tested_on: 2026-12-29
+          tested_by: mikeaveli007
+          notes: A pet in view sent event 3106 three times, and each one turned on the Home Assistant pet sensor.

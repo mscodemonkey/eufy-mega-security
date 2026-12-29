@@ -53,6 +53,7 @@ export function isSupportedCameraType(device: { readonly category: string | null
   if (megaDeviceRole(device.deviceType) !== "camera") return false;
 
   if (device.deviceType === 37) return device.model.toUpperCase() === "T8422";
+  if (device.deviceType === 298) return device.model.toUpperCase() === "T86C1";
   if (device.deviceType === 111) return device.model.toUpperCase() === "T86P2";
   if (device.deviceType === 10008) return device.model.toUpperCase() === "T8W11C";
 
