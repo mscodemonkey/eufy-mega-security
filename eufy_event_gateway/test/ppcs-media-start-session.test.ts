@@ -2,6 +2,7 @@
  * Exercises media-start repair and owned motion at the real UDP boundary.
  * Synthetic peer keys and sockets are test-owned. No account or camera is used.
  */
+import { ppcsStreamLogSummary } from "../src/provider/eufy-provider.js";
 import { QuickResponseListError } from "../src/provider/quick-responses.js";
 import { qualifiedLiveFrameClock, qualifiedS340LiveSource } from "../src/stream/live-frame-clock.js";
 import assert from "node:assert/strict";
@@ -1249,6 +1250,47 @@ test("a T8420X behind HomeBase 3 closes with one bare channel stop and nothing a
     assert.equal(f.sent.length, sent);
   } finally { f.session.close(); }
 });
+
+for (const { outcome, result, deltaOnly } of [
+  { outcome: "ACK without a start result", result: null, deltaOnly: false },
+  { outcome: "accepted start without video", result: 0, deltaOnly: false },
+  { outcome: "accepted start with delta-only video", result: 0, deltaOnly: true },
+]) {
+  test(`T8442 first-frame timeout summary after ${outcome}`, async context => {
+    const f = await peer(context, true, "T8442", "media", "T8030", undefined, 3, 46);
+    try {
+      await f.negotiate();
+      const start = f.sent.find(packet => packet.length >= 24 && packet[1] === 0xd0
+        && packet.readUInt16LE(12) === 1350 && packet[20] === 3);
+      assert.ok(start, "T8442 must send a media start on the selected child channel");
+      f.ack(start.readUInt16BE(6));
+      if (result !== null) {
+        const reply = Buffer.alloc(132);
+        reply.writeInt32LE(result);
+        f.frame(1350, reply, 3, true);
+      }
+      context.mock.timers.tick(3_000);
+      if (deltaOnly) {
+        f.video(3, { width: 1920, height: 1080, timestamp: 1, keyframe: false },
+          Buffer.from("00000001418884000000010940", "hex"));
+      }
+      context.mock.timers.tick(16_999);
+      assert.equal(f.session.stats.closeReason, "open");
+      context.mock.timers.tick(1);
+      assert.equal(f.session.stats.closeReason, "first_frame_timeout");
+
+      const summary = ppcsStreamLogSummary("T8442", null, f.session.stats);
+      assert.match(summary, /\bmedia_start_attempts=1\b/);
+      assert.match(summary, /\bmedia_start_acked=1\b/);
+      assert.match(summary, result === null ? /\bmedia_start_result=unknown\b/ : /\bmedia_start_result=0\b/);
+      assert.match(summary, deltaOnly
+        ? /\bvideo_frames=[1-9]\d* video_output_frames=[1-9]\d*\b/
+        : /\bvideo_frames=0 video_output_frames=0\b/);
+      assert.match(summary, /\bdecoder_ready=false\b/);
+      assert.match(summary, /\bclose_reason=first_frame_timeout\b/);
+    } finally { f.session.close(); }
+  });
+}
 
 for (const result of [0, -117, -118]) test(`T8442 first-start padded result ${result} survives acknowledgement without changing startup`, async context => {
   const f = await peer(context, true, "T8442", "media", "T8030", undefined, 3, 46);
