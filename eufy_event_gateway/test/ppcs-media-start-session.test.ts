@@ -11,9 +11,13 @@ import { Socket } from "node:dgram";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { CameraControlAcknowledgementTimeoutError, decodePpcsControlRecord, FirstPartyPpcsSession, type PpcsCameraOptions } from "../src/stream/first-party-ppcs.js";
+import { ppcsSourceDiagnostic } from "../src/diagnostics/ppcs-source-diagnostic.js";
 import { RawHistory, decodeRawSegment, setRawHistory } from "../src/diagnostics/raw-history.js";
+import { GatewayState } from "../src/domain/gateway-state.js";
+import { LiveStreamManager } from "../src/stream/live-stream-manager.js";
 
 /** Own an encrypted synthetic trace and retire its sink after the socket fixture. */
 async function stageHistory(context: TestContext) {
@@ -679,6 +683,145 @@ for (const [model, station] of [["T8210", "T8010"], ["T8113-Z", "T8030"], ["T821
       assert.equal(f.session.stats.gatewayInfoRetransmitted, 2);
       assert.equal(f.session.stats.mediaStartAttempts, 0);
     } finally { f.session.close(); }
+  });
+}
+
+for (const loss of ["gateway-info reply", "media-start ACK"] as const) {
+  test(`T8210/T8010 startup diagnostics with no ${loss}`, async context => {
+    const negotiated = loss === "media-start ACK";
+    const origin = 1_800_000_000_000;
+    context.mock.method(performance, "now", () => Date.now());
+
+    // End the fixture before the first heartbeat can trigger recovery.
+    const f = await peer(context, true, "T8210", "media", "T8010", origin + 4_000, 1, 7, { stationDeviceType: 0 });
+    const serial = "dev1";
+    const state = new GatewayState();
+    state.registerCamera({ serial, name: "Fixture", model: "T8210", stationSerial: "base1", streamSupported: true, doorbellSupported: true });
+    let starts = 0;
+    let stops = 0;
+    const manager: LiveStreamManager = new LiveStreamManager(state, {} as never, {
+      async startStream() {
+        starts++;
+        manager.attachSource(serial, f.session.output, () => f.session.videoCodec, f.session.audioOutput);
+      },
+      async stopStream() {
+        stops++;
+        f.session.close();
+      },
+    }, 1);
+    const viewer = Object.assign(new PassThrough(), {
+      headersSent: false,
+      writeHead: () => assert.fail("No video should be delivered to the viewer"),
+    });
+    const abort = new AbortController();
+    const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
+
+    try {
+      await manager.addClient(serial, viewer, "native");
+      const recording = manager.recordClip(serial, 1, 3_500, false, abort.signal);
+      let recordingSettled = false;
+      const markRecordingSettled = () => { recordingSettled = true; };
+      void recording.then(markRecordingSettled, markRecordingSettled);
+
+      const setup = f.sent.at(-1)!;
+      assert.equal(setup.readUInt16LE(12), 1100);
+      const setupPacketCount = f.sent.length;
+      f.ack(setup.readUInt16BE(6));
+
+      // Keep setup and media-start on different clocks so an expiry anchored to setup fails.
+      context.mock.timers.tick(250);
+      assert.equal(f.sent.length, setupPacketCount);
+      assert.equal(f.session.stats.mediaStartAttempts, 0);
+
+      let start: Buffer | undefined;
+      if (negotiated) {
+        await f.negotiate();
+        const [replyAck, startPacket] = f.sent.slice(setupPacketCount);
+        assert.equal(f.sent.length, setupPacketCount + 2);
+        assert.deepEqual(replyAck, Buffer.from([0xf1, 0xd1, 0, 6, 0xd1, 0, 0, 1, 0, 0]));
+        assert.ok(startPacket);
+        assert.equal(startPacket.readUInt16BE(0), 0xf1d0);
+        assert.equal(startPacket.readUInt16LE(12), 1350);
+        start = startPacket;
+      }
+
+      const checkProjection = async (expired: number, recordingActive: boolean) => {
+        const packetCount = f.sent.length;
+        const diagnostic = ppcsSourceDiagnostic(f.session.stats, 1);
+        await nextTurn();
+        assert.equal(f.sent.length, packetCount, "Collecting diagnostics sent a packet");
+        assert.equal(diagnostic.stage, "first-frame");
+        assert.equal(diagnostic.startupBoundary, negotiated ? "start-unacknowledged" : "start-not-sent");
+        const counters = diagnostic.counters;
+        assert.equal(counters.gatewayInfoAcknowledged, 1);
+        assert.equal(counters.gatewayInfoRetransmitted, 0);
+        assert.equal(counters.gatewayInfoExpired, 0);
+        assert.equal(counters.gatewayInfo, negotiated ? 1 : 0);
+        assert.equal(counters.level2, negotiated ? 1 : 0);
+        assert.equal(counters.mediaStartAttempts, negotiated ? 1 : 0);
+        assert.equal(counters.mediaStartAcknowledged, 0);
+        assert.equal(counters.mediaStartExpired, expired);
+        assert.equal(counters.videoFrames, 0);
+        assert.equal(counters.videoOutputFrames, 0);
+        assert.equal(counters.audioFrames, 0);
+        assert.equal(starts, 1);
+        assert.equal(stops, 0);
+        assert.equal(manager.hasActiveSession(serial), true);
+        assert.equal(manager.hasActiveViewer(serial), true);
+        assert.equal(manager.hasActiveRecording(serial), recordingActive);
+        assert.equal(recordingSettled, !recordingActive);
+        assert.equal(viewer.writableEnded, false);
+        assert.equal(f.session.stats.closeReason, "open");
+      };
+
+      await checkProjection(0, true);
+      const firstRetryIndex = f.sent.length;
+      for (let retry = 0; retry < 19; retry++) context.mock.timers.tick(150);
+      context.mock.timers.tick(149);
+      assert.equal(Date.now() - origin, 3_249);
+      assert.deepEqual(f.sent.slice(firstRetryIndex), start ? Array.from({ length: 19 }, () => start) : []);
+      const packetCount = f.sent.length;
+      await checkProjection(0, true);
+      context.mock.timers.tick(1);
+      assert.equal(Date.now() - origin, 3_250);
+      const expectedExpiry = negotiated ? 1 : 0;
+      await checkProjection(expectedExpiry, true);
+      assert.equal(f.sent.length, packetCount, "Delivery repair sent a packet at expiry");
+
+      context.mock.timers.tick(249);
+      await checkProjection(expectedExpiry, true);
+      context.mock.timers.tick(1);
+      assert.equal(Date.now() - origin, 3_500);
+      await nextTurn();
+      assert.equal(recordingSettled, true);
+      await assert.rejects(recording, { message: "Timed out waiting for camera video" });
+      await checkProjection(expectedExpiry, false);
+
+      context.mock.timers.tick(499);
+      await checkProjection(expectedExpiry, false);
+      assert.equal(f.sent.length, packetCount);
+      context.mock.timers.tick(1);
+      assert.equal(Date.now() - origin, 4_000);
+      await nextTurn();
+      assert.equal(f.session.stats.closeReason, "first_frame_timeout");
+      assert.equal(viewer.writableFinished, true);
+      assert.equal(manager.hasActiveViewer(serial), false);
+      assert.equal(manager.hasActiveRecording(serial), false);
+      assert.equal(manager.hasActiveSession(serial), false);
+      assert.equal(stops, 0);
+    } finally {
+      abort.abort();
+      viewer.destroy();
+      try {
+        await manager.close();
+      } finally {
+        f.session.close();
+
+        // The fake socket leaves END completion to the session's fallback timer.
+        context.mock.timers.tick(500);
+        await f.session.waitUntilClosed();
+      }
+    }
   });
 }
 
