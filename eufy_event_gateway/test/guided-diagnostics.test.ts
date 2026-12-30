@@ -46,6 +46,52 @@ test("inventory-only devices expose details without running a check or offering 
   assert.equal(calls, 0);
 });
 
+test("an E50 guide reads the reported motion setting and only exports allowlisted evidence", async () => {
+  const elements = new Map<string, { value: string; textContent: string; hidden: boolean; addEventListener: () => void; scrollIntoView: () => void }>();
+  const element = (id: string) => {
+    if (!elements.has(id)) elements.set(id, { value: "", textContent: "", hidden: true, addEventListener() {}, scrollIntoView() {} });
+    return elements.get(id)!;
+  };
+  const target = { name: "private-camera-label", serial: "private-camera-serial", model: "T8180", streamSupported: false, recommendedIssue: 839 };
+  let parentModel = "T8023";
+  const calls: string[] = [];
+  const api = async (path: string) => {
+    calls.push(path);
+    return { json: async () => ({ model: "T8180", deviceType: 315, topology: "attached", parentModel, motionDetectionEnabled: false, privateField: "fixture-payload" }) };
+  };
+  const run = new Function("el", "action", "api", "targets", "window",
+    guidedDiagnosticsScript() + "\nreturn { guidedSelect, guidedRun };")(
+    element, () => undefined, api, [target], { addEventListener() {} },
+  ) as { guidedSelect: (selected: typeof target) => void; guidedRun: (skip: boolean) => Promise<void> };
+
+  run.guidedSelect({ ...target, recommendedIssue: 0 });
+  assert.equal(element("guided-test").hidden, true);
+  run.guidedSelect(target);
+  assert.equal(element("guided-test").hidden, false);
+  assert.equal(element("guided-e50").hidden, false);
+  await run.guidedRun(false);
+  assert.equal(calls.length, 1);
+  assert.equal(element("guided-export").hidden, true);
+  element("guided-e50-recording").value = "visible_no_playback";
+  element("guided-e50-motion").value = "changed_and_restored";
+  await run.guidedRun(false);
+  assert.equal(element("guided-export").hidden, true);
+  parentModel = "T8030";
+  await run.guidedRun(false);
+  assert.equal(element("guided-export").hidden, false);
+  const text = element("guided-report").textContent;
+  const report = JSON.parse(text);
+  assert.equal(report.issue_number, 839);
+  assert.equal(report.device.homebase_model, "T8030");
+  assert.deepEqual(report.checks.slice(1), [
+    { check: "e50_motion_setting", evidence: "local_inventory", observation: "disabled", outcome: "passed" },
+    { check: "e50_recording_access", evidence: "eufy_app_observation", observation: "visible_no_playback", outcome: "failed" },
+    { check: "e50_motion_access", evidence: "eufy_app_observation", observation: "changed_and_restored", outcome: "passed" },
+  ]);
+  assert.doesNotMatch(text, /private-camera-|fixture-payload|live_picture/);
+  assert.deepEqual(calls, Array(3).fill("bundle/device-decisions"));
+});
+
 test("a live preview needs an explicit observation and never enters the report", async () => {
   const elements = new Map<string, {
     value: string; textContent: string; hidden: boolean; disabled: boolean; src?: string; checked?: boolean; readOnly?: boolean;

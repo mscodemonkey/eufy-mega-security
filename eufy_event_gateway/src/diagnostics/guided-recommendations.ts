@@ -21,4 +21,12 @@ export const guidedRecommendations = [
     title: "Check whether live video shows a picture",
     purpose: "A T8171 on HomeBase 3 can start streaming while the screen stays blank. Play the short preview and tell us whether a picture is visible.",
   },
+  {
+    issue: 839,
+    camera: "T8180",
+    deviceType: 315,
+    homeBase: "T8030",
+    purpose: "Check the last motion setting EMS received. You can also report whether your shared account can play a recording or change the setting in the Eufy app.",
+    title: "Check E50 recording and motion access",
+  },
 ] as const;

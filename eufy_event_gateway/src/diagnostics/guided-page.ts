@@ -42,6 +42,27 @@ export function guidedDiagnosticsPanel(): string {
 <input id="guided-issue" type="text" placeholder="Issue number or link" autocomplete="off"></label>
 <label for="guided-integration">EMS integration version (optional)
 <input id="guided-integration" type="text" placeholder="Installed version in Home Assistant" autocomplete="off"></label>
+<fieldset id="guided-e50" hidden>
+<legend>Optional checks in the Eufy app</legend>
+<p>EMS will check the last reported motion setting automatically when you review the report.</p>
+<p>Use the same account as EMS and the E50 you selected here. Find a recent clip from this camera in Events and try to play it.</p>
+<label for="guided-e50-recording">What happened with the recording?</label>
+<select id="guided-e50-recording">
+<option value="skipped">Skip this check</option>
+<option value="played">It appeared and played</option>
+<option value="visible_no_playback">It appeared but would not play</option>
+<option value="missing">I could not find a recent recording</option>
+</select>
+<p>If you're happy to test motion detection, note its current setting in the Eufy app. Change it briefly, reopen the setting to check the change stuck, then restore the original setting and check it. Motion alerts may pause briefly while it's off.</p>
+<label for="guided-e50-motion">What happened with motion detection?</label>
+<select id="guided-e50-motion">
+<option value="skipped">Skip this check</option>
+<option value="changed_and_restored">The change stuck and I restored the original setting</option>
+<option value="did_not_change">The setting was available but the change did not stick</option>
+<option value="unavailable">The setting was missing or disabled</option>
+<option value="restore_unverified">I could not confirm the original setting was restored</option>
+</select>
+</fieldset>
 <p id="guided-error" role="alert"></p>
 <button class="guided-primary" id="guided-run" type="button">Start live picture check</button>
 <button id="guided-skip" type="button">Skip this check</button>
@@ -124,8 +145,11 @@ function guidedIsC30(target) {
 function guidedRecommendation(target) {
   return guidedRecommendations.find(item => item.issue === target.recommendedIssue && item.camera === target.model);
 }
+function guidedIsE50(target) {
+  return target?.model === 'T8180' && guidedRecommendation(target)?.issue === 839;
+}
 function guidedCanRun(target) {
-  if(!target?.streamSupported) return false;
+  if(!target || (!target.streamSupported && !guidedIsE50(target))) return false;
   if(guidedMode === 'recommended') return Boolean(guidedRecommendation(target));
   return guidedMode === 'requested' && el('guided-request-confirmed').checked;
 }
@@ -140,12 +164,18 @@ function guidedSelect(target) {
   el('guided-selected').hidden = false;
   el('guided-title').textContent = target.name + ' (' + target.model + ')';
   const canRun = guidedCanRun(target);
-  const recommendation = guidedMode === 'recommended' ? guidedRecommendation(target) : undefined;
+  const e50 = guidedIsE50(target);
+  const recommendation = guidedMode === 'recommended' || e50 ? guidedRecommendation(target) : undefined;
   el('guided-test').hidden = !canRun;
+  el('guided-e50').hidden = !canRun || !e50;
+  el('guided-e50-recording').value = 'skipped';
+  el('guided-e50-motion').value = 'skipped';
+  el('guided-run').textContent = e50 ? 'Review diagnostic report' : 'Start live picture check';
+  el('guided-skip').hidden = e50;
   el('guided-issue').value = recommendation ? '#' + recommendation.issue : '';
   el('guided-issue').readOnly = Boolean(recommendation);
   el('guided-instructions').textContent = canRun
-    ? (recommendation ? recommendation.purpose + ' ' : '') +
+    ? e50 ? recommendation.purpose : (recommendation ? recommendation.purpose + ' ' : '') +
       'The check opens a short video preview and may briefly wake the camera. Close any other viewers first. The report includes the result and leaves the video in your browser.'
     : guidedIsC30(target) ? 'Lock position is unverified because a fresh read is unavailable.'
     : target.streamSupported ? 'Use Requested report if you’ve been asked to run a check on this camera.'
@@ -158,8 +188,9 @@ function guidedDeviceRow(target) {
   const name = document.createElement('strong');
   const description = document.createElement('p');
   const button = document.createElement('button');
-  const recommendation = guidedMode === 'recommended' ? guidedRecommendation(target) : undefined;
   const canRun = guidedCanRun(target);
+  const recommendation = guidedMode === 'recommended' || (canRun && guidedIsE50(target))
+    ? guidedRecommendation(target) : undefined;
   name.textContent = target.name;
   description.textContent = recommendation
     ? recommendation.title + ' · #' + recommendation.issue + '. ' + recommendation.purpose
@@ -173,7 +204,7 @@ function guidedDeviceRow(target) {
 }
 function guidedRenderDevices() {
   const list = el('guided-list');
-  const ready = targets.filter(target => target.streamSupported && guidedRecommendation(target));
+  const ready = targets.filter(target => guidedRecommendation(target) && (target.streamSupported || guidedIsE50(target)));
   const requested = guidedMode === 'requested';
   const confirmed = el('guided-request-confirmed').checked;
   list.replaceChildren();
@@ -182,7 +213,7 @@ function guidedRenderDevices() {
   for(const [id, mode] of [['guided-evidence', 'recommended'], ['guided-requested', 'requested'], ['guided-all', 'all']]) {
     el(id).setAttribute('aria-pressed', String(guidedMode === mode));
   }
-  const requestedDevices = confirmed ? targets.filter(target => target.streamSupported) : [];
+  const requestedDevices = confirmed ? targets.filter(target => target.streamSupported || guidedIsE50(target)) : [];
   const rows = guidedMode === 'all' ? targets : requested ? requestedDevices : ready;
   const intro = el('guided-intro');
   intro.hidden = Boolean(targets.length) && (guidedMode === 'all' || requested && rows.length > 0);
@@ -234,12 +265,28 @@ function guidedPictureObservation(observation) {
     : observation === 'not_visible' ? 'You could not see a picture in the preview.' : 'Picture quality could not be confirmed.';
   guidedShowReport();
 }
+function guidedE50Checks() {
+  const recording = el('guided-e50-recording').value;
+  const motion = el('guided-e50-motion').value;
+  const recordingOutcomes = { played: 'passed', visible_no_playback: 'failed', missing: 'inconclusive', skipped: 'skipped' };
+  const motionOutcomes = { changed_and_restored: 'passed', did_not_change: 'failed', unavailable: 'unavailable', restore_unverified: 'inconclusive', skipped: 'skipped' };
+  if(!Object.hasOwn(recordingOutcomes, recording) || !Object.hasOwn(motionOutcomes, motion)) {
+    throw Error('Choose a result or skip each check.');
+  }
+  return [
+    { check: 'e50_recording_access', evidence: 'eufy_app_observation', observation: recording, outcome: recordingOutcomes[recording] },
+    { check: 'e50_motion_access', evidence: 'eufy_app_observation', observation: motion, outcome: motionOutcomes[motion] },
+  ];
+}
 async function guidedRun(skip) {
   if(!guidedCanRun(guidedSelected) || guidedJob) return;
   guidedInvalidate();
-  let issue, integration;
+  const e50 = guidedIsE50(guidedSelected);
+  if(e50 && skip) return;
+  let issue, integration, e50Checks;
   try {
-    issue = guidedMode === 'recommended' ? guidedRecommendation(guidedSelected).issue
+    if(e50) e50Checks = guidedE50Checks();
+    issue = guidedMode === 'recommended' || e50 ? guidedRecommendation(guidedSelected).issue
       : guidedIssueNumber(el('guided-issue').value);
     integration = guidedVersion(el('guided-integration').value);
   } catch(error) { el('guided-error').textContent = error.message; return; }
@@ -259,6 +306,21 @@ async function guidedRun(skip) {
       } catch { outcome = 'unavailable'; }
     }
     if(guidedJob !== job) return;
+    if(e50) {
+      if(outcome !== 'passed' || result.deviceType !== 315 || result.topology !== 'attached' || result.parentModel !== 'T8030') {
+        el('guided-result').textContent = 'EMS could not confirm this E50 is connected through HomeBase 3. Reload your devices and try again.';
+        return;
+      }
+      guidedReport = guidedReportFor(target, result, outcome, issue, integration);
+      const motionState = result.motionDetectionEnabled === true ? 'enabled'
+        : result.motionDetectionEnabled === false ? 'disabled' : 'unavailable';
+      guidedReport.checks.push({ check: 'e50_motion_setting', evidence: 'local_inventory', observation: motionState,
+        outcome: motionState === 'unavailable' ? 'unavailable' : 'passed' }, ...e50Checks);
+      el('guided-result').textContent = motionState === 'unavailable' ? 'EMS has no reported motion setting for this device.'
+        : 'EMS last saw motion detection ' + motionState + '.';
+      guidedShowReport();
+      return;
+    }
     guidedReport = guidedReportFor(target, result, outcome, issue, integration);
     if(!skip && outcome === 'passed' && result.views?.includes('default')) {
       el('guided-result').textContent = 'Opening a short live preview…';
@@ -295,7 +357,7 @@ async function guidedRun(skip) {
     }
   }
 }
-for(const id of ['guided-issue','guided-integration','token','load']) {
+for(const id of ['guided-issue','guided-integration','guided-e50-recording','guided-e50-motion','token','load']) {
   el(id).addEventListener(id === 'load' ? 'click' : 'input', guidedInvalidate);
 }
 window.addEventListener('pagehide', guidedInvalidate);
