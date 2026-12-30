@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.333
+
+- Retry E340 (T8214) event-picture recovery once on an eligible HomeBase connection when the first history page is missing the event record (#626, #1190).
+- Add regression tests for T8410 pan and tilt diagnostic requests that are acknowledged, rejected, or time out (#318, #1192).
+- Add regression tests for the C35 spotlight state read. It waits through replies that fail the required protection checks, then accepts a later authenticated reply or times out (#547, #1193).
+- Keep the first-picture timeout active on standalone T8123 channel 0 until the video decoder is ready, so early delta frames can't leave startup hanging (#811, #1194).
+
 ## 0.1.332
 
 - Added regression tests for T8442 first-frame timeout diagnostics when stream startup returns no result, no video, or only frames that need a keyframe (#1178).
