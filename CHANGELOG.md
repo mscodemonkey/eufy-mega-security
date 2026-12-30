@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.333
+
+- Retry Last Event Image recovery once after five seconds for the Eufy E340 doorbell (T8214) on an eligible HomeBase setup when experimental event image recovery is enabled and the recording is missing from the first page. On-device confirmation is pending (#626, #1190).
+
 ## 0.1.332
 
 - Added regression tests for T8442 first-frame timeout diagnostics when stream startup returns no result, no video, or only frames that need a keyframe (#1178).
