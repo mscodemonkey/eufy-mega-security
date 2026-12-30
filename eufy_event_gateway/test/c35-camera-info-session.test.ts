@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { createCipheriv, createDecipheriv, createECDH, createHmac } from "node:crypto";
 import { Socket } from "node:dgram";
 import test, { type TestContext } from "node:test";
+import { CameraInfoReadError } from "../src/stream/camera-info-failure.js";
 import { FirstPartyPpcsSession, type PpcsCameraOptions } from "../src/stream/first-party-ppcs.js";
 
 /** Deliver a synthetic XZYH frame through the real session's socket listener. */
@@ -104,6 +105,50 @@ for (const mode of ["valid", "invalid-tag", "clear", "legacy", "short-gcm", "uns
         await next;
       }
     } finally { session.close(); await operation.catch(() => undefined); context.mock.timers.reset(); }
+  });
+}
+
+for (const authenticated of [false, true]) {
+  const expected = authenticated ? "accepts a later authenticated table" : "times out after mixed replies";
+  test(`one pending C35 spotlight state query ${expected}`, async context => {
+    const { session, socket, sent } = await peer(context);
+    const operation = session.readCameraInfo("c35-spotlight-state");
+    const outcome = operation.then(value => ({ value }), (error: unknown) => ({ error }));
+    const observe = () => Promise.race([
+      outcome,
+      new Promise<"pending">(resolve => setImmediate(() => resolve("pending"))),
+    ]);
+
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      const ineligible = Buffer.from('{"params":[{"param_type":1400,"param_value":"0"}]}');
+      deliver(socket, 1103, ineligible, 0, 1);
+      deliver(socket, 1103, ineligible, 1, 2);
+      assert.equal(session.stats.cameraInfoFrames, 2);
+
+      context.mock.timers.tick(9_999);
+      assert.equal(await observe(), "pending");
+
+      if (authenticated) {
+        const manualSpotlight = { param_type: 1400, param_value: "1" };
+        deliver(socket, 1103, response(JSON.stringify({ params: [manualSpotlight] })), 8, 3);
+        assert.deepEqual(await observe(), { value: [manualSpotlight] });
+      } else {
+        context.mock.timers.tick(1);
+        const result = await observe();
+        assert.ok(typeof result === "object" && "error" in result);
+        assert.ok(result.error instanceof CameraInfoReadError);
+        assert.equal(result.error.reason, "protection_mismatch");
+        assert.equal(result.error.protection, "mixed");
+      }
+
+      const cameraCommands = commands(sent).map(packet => packet.readUInt16LE(12));
+      assert.deepEqual(cameraCommands.filter(command => command !== 1100), [1103]);
+    } finally {
+      session.close();
+      await outcome;
+      context.mock.timers.reset();
+    }
   });
 }
 
