@@ -236,6 +236,35 @@ test("an acknowledged start with early delta frames keeps waiting for its first 
   } finally { f.session.close(); }
 });
 
+test("standalone T8123 delta-only video reaches the first-picture deadline", async context => {
+  const f = await peer(context, false, "T8123", "media", "T8123", undefined, 0, 61);
+  try {
+    context.mock.timers.tick(3_000);
+    const outputFrames = f.session.stats.videoOutputFrames;
+    f.video(0, { width: 1920, height: 1080, timestamp: 1, keyframe: false },
+      Buffer.from("00000001418884000000010940", "hex"));
+    assert.ok(f.session.stats.videoOutputFrames > outputFrames);
+    assert.equal(f.session.stats.videoDecoderReady, false);
+    context.mock.timers.tick(16_999);
+    assert.equal(f.session.stats.closeReason, "open");
+    context.mock.timers.tick(2);
+    assert.equal(f.session.stats.closeReason, "first_frame_timeout");
+  } finally { f.session.close(); }
+});
+
+test("standalone T8123 stays open when decoder startup completes before the deadline", async context => {
+  const f = await peer(context, false, "T8123", "media", "T8123", undefined, 0, 61);
+  try {
+    context.mock.timers.tick(19_000);
+    assert.equal(f.session.stats.videoDecoderReady, false);
+    f.video(0);
+    assert.ok(f.session.stats.videoOutputFrames > 0);
+    assert.equal(f.session.stats.videoDecoderReady, true);
+    context.mock.timers.tick(1_001);
+    assert.equal(f.session.stats.closeReason, "open");
+  } finally { f.session.close(); }
+});
+
 test("T8171 without a valid start ACK retains datagram repair and startup recovery", async context => {
   const f = await peer(context, true, "T8171", "media", "T8030");
   try {

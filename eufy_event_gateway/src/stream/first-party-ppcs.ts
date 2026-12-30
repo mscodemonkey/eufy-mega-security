@@ -4180,7 +4180,9 @@ export class FirstPartyPpcsSession {
       if (this.#writeVideo(payload, signCode)) {
         this.#mediaStart.mediaReceived();
         this.#lastDeliveredMediaFrameAt = performance.now();
-        if ((!this.#options.homeBaseAttached || this.stats.videoDecoderReady) && this.#firstFrameTimer) {
+        const requiresDecoderReady = this.#options.homeBaseAttached
+          || (this.#options.cameraModel === "T8123" && this.#options.channel === 0);
+        if ((!requiresDecoderReady || this.stats.videoDecoderReady) && this.#firstFrameTimer) {
           clearTimeout(this.#firstFrameTimer);
           this.#firstFrameTimer = null;
         }
