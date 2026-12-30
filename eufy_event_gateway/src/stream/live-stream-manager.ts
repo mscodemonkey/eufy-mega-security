@@ -1276,7 +1276,11 @@ export class LiveStreamManager extends EventEmitter {
     startTimeoutMilliseconds = 20_000,
     privateTrial = false,
     signal?: AbortSignal,
-    options?: { readonly maximumRecordingBytes?: number },
+    options?: {
+      readonly maximumRecordingBytes?: number;
+      /** Observe startup only while this call owns the exclusive source. */
+      readonly onPrivateTrial?: (active: boolean) => void;
+    },
   ): Promise<Buffer> {
     if (!Number.isInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 120) {
       throw new Error("Recording duration must be between 1 and 120 seconds");
@@ -1303,6 +1307,7 @@ export class LiveStreamManager extends EventEmitter {
       finally { try { this.markStopped(serial); } finally { session.privateTrial = false; } }
     };
     try {
+      if (privateTrial) options?.onPrivateTrial?.(true);
       this.#cancelStop(session);
       session.leases += 1; leased = true;
       this.#updateState(serial, session);
@@ -1332,6 +1337,7 @@ export class LiveStreamManager extends EventEmitter {
       recording?.cancel();
       if (leased) session.leases -= 1;
       if (privateTrial) {
+        options?.onPrivateTrial?.(false);
         if (!startSettled) abandoned = true;
         else session.privateTrial = false;
         await this.#stopNowIfUnused(serial, session);

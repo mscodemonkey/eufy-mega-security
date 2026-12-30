@@ -2193,15 +2193,43 @@ export class GatewayServer {
     const close = (): void => { if (!response.writableFinished) controller.abort(); };
     if (guided) response.on("close", close);
     const timeout = guided ? setTimeout(() => controller.abort(), 30_000) : undefined;
+    let startup: string | undefined;
+    let stopObserving: (() => void) | undefined;
+    const sample = (): void => {
+      try {
+        const evidence = this.provider.streamDiagnostic?.(cameraKey);
+        if (!evidence?.startupBoundary) return;
+        startup = evidence.stationWaitTimedOut && evidence.startupBoundary === "start-acknowledged-no-video"
+          ? "station-wait-timeout" : evidence.startupBoundary;
+      } catch {
+        // Reporting a local observation cannot change preview execution or teardown.
+      }
+    };
+    const onPrivateTrial = (active: boolean): void => {
+      if (active) {
+        stopObserving = observeLogEvents((component, event) => {
+          if (component === "provider" && ["camera_stream_start_failed", "camera_stream_closed", "camera_stream_peer_recovery"].includes(event)) {
+            sample();
+          }
+        });
+      } else {
+        sample();
+        stopObserving?.();
+        stopObserving = undefined;
+      }
+    };
     try {
       const clip = guided
-        ? await this.streams.recordClip(cameraKey, 3, 20_000, true, controller.signal, { maximumRecordingBytes: 8_000_000 })
+        ? await this.streams.recordClip(cameraKey, 3, 20_000, true, controller.signal, {
+          maximumRecordingBytes: 8_000_000, onPrivateTrial,
+        })
         : await this.streams.recordClip(cameraKey, duration as number);
       if (response.destroyed) return;
       response.writeHead(200, {
         "Content-Type": "video/mp4",
         "Content-Length": clip.length,
         "Cache-Control": "no-store",
+        ...(startup ? { "X-EMS-Startup-Boundary": startup } : {}),
       });
       response.end(clip);
     } catch (error) {
@@ -2209,12 +2237,14 @@ export class GatewayServer {
         if (response.destroyed) return;
         const stage = controller.signal.aborted ? "timeout" : "preview_unavailable";
         logger.warn("guided_picture_check_failed", `stage=${stage}`);
+        if (startup) response.setHeader("X-EMS-Startup-Boundary", startup);
         return json(response, stage === "timeout" ? 504 : 409, { stage });
       }
       logger.warn("clip_recording_failed", `Camera clip recording failed: ${safeError(error)}`);
       throw error;
     } finally {
       clearTimeout(timeout);
+      stopObserving?.();
       if (guided) response.removeListener("close", close);
     }
   }

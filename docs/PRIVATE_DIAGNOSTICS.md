@@ -29,8 +29,9 @@ checks for playback and motion-setting access using the same shared account.
 
 For a live picture check, close any other viewers, start the check, and play
 the short clip. Answer whether you could see a picture.
-This checks the start of a live view. Longer playback and audio need their own
-checks. Devices without an available check can be viewed, and reports are
+This checks the start of a live view. Where available, the report includes how
+far the same preview attempt got at the gateway, even if the preview timed out.
+Longer playback and audio need their own checks. Devices without an available check can be viewed, and reports are
 available from the guided checks. A C30 lock can show up in inventory
 while its lock position stays unverified.
 

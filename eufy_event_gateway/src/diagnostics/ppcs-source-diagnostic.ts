@@ -13,7 +13,7 @@ type SourceStats = Pick<FirstPartyPpcsSession["stats"], "camId" | "gatewayInfo" 
   | "dataDatagrams" | "frameHeaders" | "videoFrames" | "videoOutputFrames" | "sequenceGaps" | "sequenceRestarts"
   | "duplicateDatagrams" | "staleDatagrams" | "parserResyncs" | "pendingBytes" | "incompleteAccessUnits"
   | "incompleteAccessUnitBytes" | "frameShapes" | "audioFrames" | "audioClearFrames" | "audioAdtsFrames"
-  | "audioProtectedFrames" | "foreignAudioFrames"> & Partial<Pick<FirstPartyPpcsSession["stats"], "receiveTimeline">>;
+  | "audioProtectedFrames" | "foreignAudioFrames"> & Partial<Pick<FirstPartyPpcsSession["stats"], "receiveTimeline" | "mediaStartResult">>;
 
 /**
  * Snapshot the observed source boundary and complete frame kinds without copying raw stats.
@@ -59,7 +59,7 @@ export function ppcsSourceDiagnostic(stats: SourceStats, sourceAttempt: number):
   }
   return { stage: stats.camId === 0 ? "lookup" : stats.videoFrames === 0 ? "first-frame" : "media",
     ...(Number.isSafeInteger(sourceAttempt) && sourceAttempt > 0 ? { sourceAttempt } : {}),
-    startupBoundary, frameKinds, counters,
+    startupBoundary, stationWaitTimedOut: stats.mediaStartResult === -108, frameKinds, counters,
     ...(stats.receiveTimeline ? { receiveTimeline: stats.receiveTimeline.slice(-256)
       .map(projectPpcsReceiveObservation).filter(value => value !== null) } : {}) };
 }

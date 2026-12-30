@@ -28,7 +28,11 @@ for (const failure of ['start', 'timeout', 'ended', 'remux', 'state']) test(`pri
       const original = state.updateStream.bind(state); let fail = true;
       context.mock.method(state, 'updateStream', (...args: Parameters<typeof original>) => { if (fail) { fail = false; throw Error('Synthetic state failed'); } return original(...args); });
     }
-    await assert.rejects(manager.recordClip('synthetic', 1, 10, true));
+    const observations: boolean[] = [];
+    await assert.rejects(manager.recordClip('synthetic', 1, 10, true, undefined, {
+      onPrivateTrial: active => observations.push(active),
+    }));
+    assert.deepEqual(observations, [true, false]);
     assert.equal(manager.hasActiveSession('synthetic'), false); assert.equal(media, 0);
     recovering = true;
     assert.equal((await manager.recordClip('synthetic', 1, 100, true)).toString(), 'mp4');
