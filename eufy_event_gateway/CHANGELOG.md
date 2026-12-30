@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.332
+
+- Added regression tests for T8442 first-frame timeout diagnostics when stream startup returns no result, no video, or only frames that need a keyframe (#1178).
+- Added regression tests for T8210 doorbell startup diagnostics on HomeBase 1 when the base does not reply or acknowledge the stream-start request (#1180).
+- Added a recommended EMS Diagnostics check for the SoloCam E50 on HomeBase 3. The redacted report shows the last motion detection setting EMS received and can include optional observations about playing a recording or changing and restoring the setting in the Eufy app with the same shared account. Physical confirmation is pending (#1185).
+
 ## 0.1.331
 
 - Limit guided reports to devices with a diagnostic check (#1173)
