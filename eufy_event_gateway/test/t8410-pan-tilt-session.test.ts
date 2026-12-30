@@ -1,13 +1,25 @@
 /**
- * Tests negotiated HomeBase pan writes on isolated and borrowed media connections.
- * Synthetic sockets and keys exercise the real session without network access.
+ * Tests negotiated HomeBase pan writes on isolated and borrowed connections and through the diagnostic POST.
+ * Synthetic UDP sockets own camera traffic, and a loopback HTTP fixture exercises gateway responses.
  */
 import assert from "node:assert/strict";
 import { createCipheriv, createDecipheriv, createECDH, createHmac } from "node:crypto";
 import { Socket } from "node:dgram";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { loadConfig } from "../src/config.js";
+import { GatewayState } from "../src/domain/gateway-state.js";
+import {
+  modelControlTrialActions, runModelControlTrial, type ModelControlRoute, type ModelControlTrialFailureStage,
+} from "../src/provider/model-control-trials.js";
+import type { CameraProvider } from "../src/provider/provider.js";
+import { GatewayServer } from "../src/server.js";
+import { SnapshotStore } from "../src/storage/snapshot-store.js";
+import { CameraControlAcknowledgementTimeoutError, FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
+import type { LiveStreamManager } from "../src/stream/live-stream-manager.js";
 import { T8410 } from "../src/stream/t8410-pan-tilt.js";
-import { FirstPartyPpcsSession } from "../src/stream/first-party-ppcs.js";
 
 /** Deliver a synthetic XZYH frame through the real session's socket listener. */
 function deliver(socket:Socket,command:number,payload:Buffer,sign=0,sequence=0,channel=0,ack=false):void {
@@ -17,10 +29,17 @@ function deliver(socket:Socket,command:number,payload:Buffer,sign=0,sequence=0,c
 }
 
 /** Negotiate a real synthetic level-two key without network access or private-field hooks. */
-async function peer(context:TestContext, purpose: "media" | "control" | "passive" | undefined, channel = 2) {
+async function peer(
+  context: TestContext, purpose: "media" | "control" | "passive" | undefined, channel = 2, cameraModel = "T81A0",
+) {
   let socket!:Socket;const sent:Buffer[]=[];
   context.mock.method(Socket.prototype,"bind",function(this:Socket){socket=this;queueMicrotask(()=>this.emit("message",Buffer.from([0xf1,0x42,0,0]),{address:"127.0.0.1",port:12345}));return this;});
-  context.mock.method(Socket.prototype,"send",function(data:Buffer){sent.push(Buffer.from(data));});
+  context.mock.method(Socket.prototype, "send", function (
+    data: Buffer, _port: number, _address: string, callback?: (error: Error | null, bytes: number) => void,
+  ) {
+    sent.push(Buffer.from(data));
+    if (callback) queueMicrotask(() => callback(null, data.length));
+  });
   context.mock.method(Socket.prototype,"close",function(this:Socket){return this;});
   const recipient=createECDH("prime256v1");recipient.setPrivateKey(Buffer.alloc(32,1));
   const ephemeral=createECDH("prime256v1");ephemeral.setPrivateKey(Buffer.alloc(32,2));
@@ -33,11 +52,115 @@ async function peer(context:TestContext, purpose: "media" | "control" | "passive
   const wrap=createCipheriv("aes-128-cbc",derived.subarray(0,16),iv);Buffer.concat([wrap.update(key),wrap.final()]).copy(envelope,49);
   const plain=Buffer.alloc(144);plain.writeUInt16LE(1);envelope.copy(plain,4);
   const legacy=createCipheriv("aes-128-ecb",Buffer.from("1234567-12345678"),null);legacy.setAutoPadding(false);
-  const session=new FirstPartyPpcsSession({stationSerial:"SYNTHETIC1234567",p2pDid:"TEST-12345678-TEST",appConnection:"",dskKey:"synthetic",channel,homeBaseAttached:true,cameraModel:"T81A0",stationModel:"T8030",stationDeviceType:18,accountId:"synthetic-account",...(purpose ? {purpose} : {}),resolveCipherKey:async()=>recipient.getPrivateKey().toString("hex")});
+  const session=new FirstPartyPpcsSession({stationSerial:"SYNTHETIC1234567",p2pDid:"TEST-12345678-TEST",appConnection:"",dskKey:"synthetic",channel,homeBaseAttached:true,cameraModel,stationModel:"T8030",stationDeviceType:18,accountId:"synthetic-account",...(purpose ? {purpose} : {}),resolveCipherKey:async()=>recipient.getPrivateKey().toString("hex")});
   await session.start();deliver(socket,1100,Buffer.concat([legacy.update(plain),legacy.final()]),1);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(session.stats.level2,1);
   return {session,socket,sent};
+}
+
+for (const reply of ["zero", "negative", "long"] as const) {
+  test(`T8410 diagnostic PTZ POST handles the ${reply} child result`, async context => {
+    const channel = 2;
+    const route: ModelControlRoute = {
+      model: "T8410", deviceType: 31, peerModel: "T8030", peerDeviceType: 18,
+      homeBaseAttached: true, selfPeer: false, channel,
+    };
+    const directory = await mkdtemp(join(tmpdir(), "t8410-trial-http-"));
+    context.after(() => rm(directory, { recursive: true, force: true }));
+    const { session, socket, sent } = await peer(context, "control", channel, route.model);
+    const before = sent.length;
+    const movementPackets = () => sent.slice(before).filter(packet => {
+      const offset = packet.indexOf("XZYH");
+      return offset >= 0 && packet.readUInt16LE(offset + 4) === 1700;
+    });
+    const state = new GatewayState();
+    state.registerCamera({
+      serial: "dev1", name: "Test camera", model: route.model, stationSerial: "base1",
+      streamSupported: false, doorbellSupported: false,
+    });
+    let dispatched!: () => void;
+    const dispatch = new Promise<void>(resolve => { dispatched = resolve; });
+    let stage: ModelControlTrialFailureStage | undefined;
+    let failure: unknown;
+    let finished = false;
+    const provider: Pick<CameraProvider, "modelControlTrials" | "performModelControlTrial"> = {
+      modelControlTrials: () => modelControlTrialActions(route),
+      performModelControlTrial: async (_serial, trial) => {
+        try {
+          return await runModelControlTrial({
+            read: async () => assert.fail("A directional trial must not read back state"),
+            write: request => session.writeModelControlTrial(request, route, undefined, dispatched),
+          }, trial, () => {}, error => error instanceof CameraControlAcknowledgementTimeoutError,
+          current => { stage = current; });
+        } catch (error) {
+          failure = error;
+          throw error;
+        } finally {
+          finished = true;
+        }
+      },
+    };
+    const server = new GatewayServer({
+      ...loadConfig({}), host: "127.0.0.1", port: 0, apiToken: "fixture", experimentalModelControls: true,
+    }, state, new SnapshotStore(directory), {} as LiveStreamManager, provider as CameraProvider, null);
+    const client = new AbortController();
+    try {
+      await server.listen();
+      context.mock.timers.enable({ apis: ["setTimeout"] });
+      const response = fetch(`http://127.0.0.1:${server.port}/api/cameras/dev1/model-control-trial`, {
+        method: "POST",
+        headers: { authorization: "Bearer fixture", "content-type": "application/json" },
+        body: JSON.stringify({ action: "ptz", direction: "left" }),
+        signal: AbortSignal.any([client.signal, AbortSignal.timeout(5_000)]),
+      });
+      assert.equal(await Promise.race([dispatch.then(() => "dispatched"), response.then(result => result.status)]), "dispatched");
+      const packets = movementPackets();
+      assert.equal(packets.length, 1);
+      const packet = packets[0]!;
+      const offset = packet.indexOf("XZYH");
+      assert.equal(packet[offset + 12], channel);
+      assert.equal(packet[offset + 13], 8);
+      const body = packet.subarray(offset + 16);
+      const decipher = createDecipheriv("aes-256-gcm", Buffer.alloc(32, 9), body.subarray(16, 28));
+      decipher.setAAD(Buffer.from("eufy security"));
+      decipher.setAuthTag(body.subarray(0, 16));
+      const command = JSON.parse(Buffer.concat([decipher.update(body.subarray(32)), decipher.final()]).toString());
+      assert.equal(command.commandType, 6030);
+      assert.equal(command.data.rotate_type, 1);
+
+      const payload = Buffer.alloc(reply === "long" ? 132 : 4);
+      payload.writeInt32LE(reply === "negative" ? -1 : 0);
+      deliver(socket, 1700, payload, 0, 1, channel, true);
+      if (reply === "long") {
+        context.mock.timers.tick(9_999);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(finished, false);
+        context.mock.timers.tick(1);
+      }
+
+      // Scalar replies must settle without advancing the acknowledgement timer.
+      const result = await response;
+      assert.equal(result.status, reply === "zero" ? 200 : 500);
+      const resultBody = await result.json();
+      if (reply === "zero") {
+        assert.deepEqual(resultBody, { outcome: "acknowledged", physicalConfirmationRequired: true });
+      } else {
+        assert.equal(stage, "write");
+        if (reply === "negative") {
+          assert.match(String(failure), /rejected model control trial \(-1\)/);
+        } else {
+          assert.ok(failure instanceof CameraControlAcknowledgementTimeoutError);
+        }
+      }
+      assert.equal(movementPackets().length, 1);
+    } finally {
+      client.abort();
+      context.mock.timers.reset();
+      session.close();
+      await Promise.all([server.close(), session.waitUntilClosed()]);
+    }
+  });
 }
 
 test("T8410 uses negotiated encryption on its isolated child channel", async context => {
