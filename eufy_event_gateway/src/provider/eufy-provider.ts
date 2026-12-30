@@ -992,10 +992,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   /**
    * Borrow account configuration and own sessions until provider shutdown.
    *
-   * @param nameRecoveryWait Supply a cancellable scheduling clock. The default does not keep a closing process alive.
+   * @param eventRecoveryWait Schedule cancellable waits for recordings to become available. The default lets a closing process exit.
    */
   constructor(private readonly config: EufyProviderConfig,
-    private readonly nameRecoveryWait: (milliseconds: number, signal: AbortSignal) => Promise<void> =
+    private readonly eventRecoveryWait: (milliseconds: number, signal: AbortSignal) => Promise<void> =
       (milliseconds, signal) => cancellableDelay(milliseconds, undefined, { signal, ref: false })) {
     this.#client = new MegaClient({
       email: config.username,
@@ -8693,7 +8693,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       let reason: "no_name" | "peer_busy" | "query_failed" = "no_name";
       try {
         for (const offset of [10_000, 60_000, 540_000]) {
-          await this.nameRecoveryWait(Math.max(0, reference.triggerMilliseconds + offset - Date.now()), owner.controller.signal);
+          await this.eventRecoveryWait(Math.max(0, reference.triggerMilliseconds + offset - Date.now()), owner.controller.signal);
           if (!current()) return;
           if (this.#recordingPeerReserved(event.cameraSerial) || this.#stationHasActiveMedia(owner.parent.serial)) {
             busySkips++; reason = "peer_busy"; continue;
@@ -8745,13 +8745,39 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     let bytes: Buffer | undefined;
     let readerStarted = false;
     try {
-      bytes = await this.#recordingOperation(event.cameraSerial, owner.controller.signal, async session => {
+      const signal = owner.controller.signal;
+      const read = (): Promise<Buffer> => this.#recordingOperation(event.cameraSerial, signal, async session => {
         readerStarted = true;
-        const data = await session.recoverEventPicture(reference, owner.controller.signal);
+        const data = await session.recoverEventPicture(reference, signal);
         bytes = data;
         if (!this.#pictureOwnerCurrent(owner)) throw new EventNameHistoryError("cancelled");
         return data;
       }, "event_picture");
+      try {
+        bytes = await read();
+      } catch (error) {
+        if (owner.device.model !== "T8214" || owner.device.deviceType !== 94
+          || !(error instanceof EventPictureUnavailableError) || error.pictureStage !== "record_not_on_page") throw error;
+
+        // The recording operation drains the first session and releases its reservation before rejecting.
+        if (!this.#pictureOwnerCurrent(owner)) throw new EventNameHistoryError("cancelled");
+        try {
+          await this.eventRecoveryWait(5_000, signal);
+        } catch (waitError) {
+          if (signal.aborted) throw new EventNameHistoryError("cancelled");
+          throw waitError;
+        }
+        if (!this.#pictureOwnerCurrent(owner)) throw new EventNameHistoryError("cancelled");
+        const retryAge = Date.now() - reference.triggerMilliseconds;
+        const device = this.#devices.get(event.cameraSerial);
+        const route = device ? ppcsStreamRoute(device, this.#devices) : null;
+        if (retryAge < -5_000 || retryAge > 300_000 || !route?.homeBaseAttached || route.peer.serial !== owner.parent.serial
+          || this.#panControlOperations.has(event.cameraSerial) || this.#recordingPeerReserved(event.cameraSerial)
+          || this.#stationHasActiveMedia(owner.parent.serial)) throw error;
+
+        readerStarted = false;
+        bytes = await read();
+      }
       if (!this.#pictureOwnerCurrent(owner)) throw new EventNameHistoryError("cancelled");
       return bytes;
     } catch (error) {
