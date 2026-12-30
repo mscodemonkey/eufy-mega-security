@@ -7208,7 +7208,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       && settingRoute?.homeBaseAttached === true && settingRoute.peerModel === "T8030" && settingRoute.peerDeviceType === 18
       && device.channel !== null && device.channel >= 0 && device.channel <= 31
       && [...this.#devices.values()].filter(row => row.parentSerial === device.parentSerial && row.channel === device.channel).length === 1;
-    const supportedDetections = cameraDetectionKinds(device, route?.homeBaseAttached, eventProfile);
+    const supportedDetections = cameraDetectionKinds(device, route?.homeBaseAttached, eventProfile, route?.peer);
     const s220Quality = device.model === "T8134" && experimentalSettingsReady && settingRouteReady && this.config.apiAuthenticationConfigured === true
       && this.#client.authenticatedBinding() !== null && settingRoute !== null
       && cameraSettingProfile(settingRoute, "streamingQuality") !== null

@@ -29,6 +29,13 @@ capabilities:
           tested_by: mikeaveli007
           notes: The startup capture produced a clean 1920x1080 image over the HomeBase 3 route.
   events:
+    motion:
+      connections:
+        T8030:
+          status: tested
+          tested_on: 2026-12-29
+          tested_by: mikeaveli007
+          notes: The Home Assistant motion sensor turned on with every person and pet event. A motion-only event (3101) has not been seen.
     person:
       connections:
         T8030:
