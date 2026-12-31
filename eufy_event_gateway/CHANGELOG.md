@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.334
+
+- Add Wall Light Cam S4 (T86C1, type 298) support through HomeBase 3 (T8030), including snapshots, live view, person, pet and vehicle alerts, and an aggregate motion sensor. Add camera on/off, motion detection and Infrared and Spotlight night vision controls. Standalone use and motion-only alerts remain unverified. (#1182)
+- Create the camera’s detection sensors without reloading the integration when its HomeBase 3 connection resolves after discovery. (#1182)
+
 ## 0.1.333
 
 - Retry E340 (T8214) event-picture recovery once on an eligible HomeBase connection when the first history page is missing the event record (#626, #1190).
