@@ -36,6 +36,11 @@ export interface DeviceCapabilityOptions {
   readonly cameraStreamSupported: boolean;
 }
 
+/** Match both catalogued Wall Light Cam S4 names so neither falls through to a generic rule. */
+function isT86C1Family(model: string): boolean {
+  return ["T86C1", "T86C1121"].includes(model.toUpperCase());
+}
+
 /** Check the existing camera admission boundary before offering camera paths. */
 export function isSupportedCameraType(device: { readonly category: string | null; readonly model: string; readonly deviceType: number | null }): boolean {
   if (device.category !== "eufy_security") return false;
@@ -50,6 +55,11 @@ export function isSupportedCameraType(device: { readonly category: string | null
     return device.model.toUpperCase() === "T8404" && device.deviceType === 314;
   }
   if (device.model.toUpperCase() === "T8442" || device.deviceType === 46) return isT8442Camera(device);
+
+  // Neither the untested T86C1121 alias nor another numeric type may borrow the tested pair.
+  if (isT86C1Family(device.model) || device.deviceType === 298) {
+    return device.model.toUpperCase() === "T86C1" && device.deviceType === 298;
+  }
   if (megaDeviceRole(device.deviceType) !== "camera") return false;
 
   if (device.deviceType === 37) return device.model.toUpperCase() === "T8422";
@@ -88,19 +98,28 @@ export function resolveCameraEventProfile(
 /**
  * Limit detection entities to the reviewed model and route profiles.
  *
- * Unknown identities and unresolved routes retain the legacy list. The attached
- * S120 only removes its unsupported package sensors. Other detection kinds keep
- * their existing exposure and are not newly qualified by this profile.
+ * Unknown identities and unresolved routes retain the legacy list, except for
+ * the T86C1. It offers its confirmed kinds through a HomeBase 3 and none on any
+ * other route. The attached S120 only removes its unsupported package sensors.
+ * Other detection kinds keep their existing exposure and are not newly qualified
+ * by this profile.
  * These declarations describe available event kinds, not successful detections.
  */
 export function cameraDetectionKinds(
   device: Pick<CapabilityInventoryRow, "category" | "model" | "deviceType">,
   homeBaseAttached: boolean | null | undefined,
   eventProfile = resolveCameraEventProfile(device, homeBaseAttached),
+  peer?: Pick<CapabilityInventoryRow, "category" | "model" | "deviceType">,
 ): DetectionKind[] | undefined {
   if (eventProfile?.reason === "matched") return [...CAMERA_EVENT_PROFILES[eventProfile.profile]];
   if (device.category !== "eufy_security") return undefined;
   const model = device.model.toUpperCase();
+  if (isT86C1Family(model)) {
+    // An empty list creates no sensors. Leaving it out would create all of them.
+    // Motion stays listed because gateway state turns it on for person and pet.
+    return isSupportedCameraType(device) && homeBaseAttached === true && peer?.category === "eufy_security"
+      && peer.model === "T8030" && peer.deviceType === 18 ? ["motion", "person", "pet", "vehicle"] : [];
+  }
   if (isT8442Camera(device)) {
     if (homeBaseAttached === true) return ["motion", "person", "pet", "vehicle", "sound"];
     return ["motion", "person", "pet", "vehicle"];

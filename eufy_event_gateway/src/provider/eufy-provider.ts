@@ -319,6 +319,7 @@ export function supportsCameraSiren(
   device: Pick<MegaInventoryDevice, "paramTypes"> & Partial<Pick<MegaInventoryDevice, "serial" | "model" | "deviceType" | "channel" | "adminUserId">>,
   route: Pick<PpcsStreamRoute, "homeBaseAttached"> & Partial<Pick<PpcsStreamRoute, "peer">> | null,
 ): boolean {
+  if (device.model === "T86C1" && device.deviceType === 298) return false;
   if (route?.homeBaseAttached === true) return device.paramTypes.includes(1015);
   return route?.homeBaseAttached === false
     && ((device.model === "T817L" && device.deviceType === 10_031) || (device.model === "T8425" && device.deviceType === 47))
@@ -411,6 +412,9 @@ export function nightVisionModes(
       { value: 1, name: "Infrared" },
       { value: 0, name: "Off" },
     ];
+  }
+  if (device.model === "T86C1" && device.deviceType === 298) {
+    return [{ value: 1, name: "Infrared" }, { value: 2, name: "Spotlight" }];
   }
   const modeZeroName = COLOUR_NIGHT_VISION_MODELS.has(device.model) ? "Colour" : "Off";
   return [
@@ -992,10 +996,10 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   /**
    * Borrow account configuration and own sessions until provider shutdown.
    *
-   * @param nameRecoveryWait Supply a cancellable scheduling clock. The default does not keep a closing process alive.
+   * @param eventRecoveryWait Schedule cancellable waits for recordings to become available. The default lets a closing process exit.
    */
   constructor(private readonly config: EufyProviderConfig,
-    private readonly nameRecoveryWait: (milliseconds: number, signal: AbortSignal) => Promise<void> =
+    private readonly eventRecoveryWait: (milliseconds: number, signal: AbortSignal) => Promise<void> =
       (milliseconds, signal) => cancellableDelay(milliseconds, undefined, { signal, ref: false })) {
     this.#client = new MegaClient({
       email: config.username,
@@ -5397,6 +5401,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         }
       };
       assertDispatchBinding();
+      if (device.model === "T86C1" && device.deviceType === 298 && device.reads.motionDetectionEnabled === undefined) {
+        throw new Error("Wall Light Cam S4 motion control requires a reported setting");
+      }
       if (device.model === "T8171" && !soloCam && !supportsAttachedT8171MotionDetection(
         device, route, isPpcsRouteReady(device, this.#devices, new Set(this.#dskKeys.keys())),
       )) throw new Error("Attached T8171 motion control requires a known HomeBase 3 motion setting");
@@ -5925,10 +5932,18 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       } finally {
         session.close();
       }
-      if (supportsStandaloneC31Presets(device, route, true)) {
+      const wallLightS4 = device.model === "T86C1" && device.deviceType === 298;
+      if (wallLightS4 || supportsStandaloneC31Presets(device, route, true)) {
         this.#invalidateLiveReads(serial, ["nightVisionMode", "autoNightVisionEnabled"]);
       }
       for (let attempt = 0; attempt < 12; attempt += 1) {
+        if (wallLightS4) {
+          const observed = await this.#refreshInventoryReads(true, false, "observed");
+          const refreshed = this.#confirmedCameraInventoryRead(observed, device, peer, "nightVisionMode", mode);
+          if (refreshed) return this.#cameraIdentity(refreshed);
+          await delay(2_000);
+          continue;
+        }
         if (autoNightVision) await this.refreshStation(peer.serial);
         else await this.#refreshInventoryReads();
         const refreshed = this.#devices.get(serial);
@@ -6867,7 +6882,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    */
   #confirmedCameraInventoryRead(
     observed: readonly MegaInventoryDevice[], device: MegaInventoryDevice, peer: MegaInventoryDevice,
-    field: "enabled" | "motionDetectionEnabled", value: boolean,
+    field: "enabled" | "motionDetectionEnabled" | "nightVisionMode", value: boolean | number,
   ): MegaInventoryDevice | undefined {
     const current = this.#devices.get(device.serial);
     const currentPeer = this.#devices.get(peer.serial);
@@ -7208,7 +7223,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       && settingRoute?.homeBaseAttached === true && settingRoute.peerModel === "T8030" && settingRoute.peerDeviceType === 18
       && device.channel !== null && device.channel >= 0 && device.channel <= 31
       && [...this.#devices.values()].filter(row => row.parentSerial === device.parentSerial && row.channel === device.channel).length === 1;
-    const supportedDetections = cameraDetectionKinds(device, route?.homeBaseAttached, eventProfile);
+    const supportedDetections = cameraDetectionKinds(device, route?.homeBaseAttached, eventProfile, route?.peer);
     const s220Quality = device.model === "T8134" && experimentalSettingsReady && settingRouteReady && this.config.apiAuthenticationConfigured === true
       && this.#client.authenticatedBinding() !== null && settingRoute !== null
       && cameraSettingProfile(settingRoute, "streamingQuality") !== null
@@ -8693,7 +8708,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       let reason: "no_name" | "peer_busy" | "query_failed" = "no_name";
       try {
         for (const offset of [10_000, 60_000, 540_000]) {
-          await this.nameRecoveryWait(Math.max(0, reference.triggerMilliseconds + offset - Date.now()), owner.controller.signal);
+          await this.eventRecoveryWait(Math.max(0, reference.triggerMilliseconds + offset - Date.now()), owner.controller.signal);
           if (!current()) return;
           if (this.#recordingPeerReserved(event.cameraSerial) || this.#stationHasActiveMedia(owner.parent.serial)) {
             busySkips++; reason = "peer_busy"; continue;
@@ -8745,13 +8760,39 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     let bytes: Buffer | undefined;
     let readerStarted = false;
     try {
-      bytes = await this.#recordingOperation(event.cameraSerial, owner.controller.signal, async session => {
+      const signal = owner.controller.signal;
+      const read = (): Promise<Buffer> => this.#recordingOperation(event.cameraSerial, signal, async session => {
         readerStarted = true;
-        const data = await session.recoverEventPicture(reference, owner.controller.signal);
+        const data = await session.recoverEventPicture(reference, signal);
         bytes = data;
         if (!this.#pictureOwnerCurrent(owner)) throw new EventNameHistoryError("cancelled");
         return data;
       }, "event_picture");
+      try {
+        bytes = await read();
+      } catch (error) {
+        if (owner.device.model !== "T8214" || owner.device.deviceType !== 94
+          || !(error instanceof EventPictureUnavailableError) || error.pictureStage !== "record_not_on_page") throw error;
+
+        // The recording operation drains the first session and releases its reservation before rejecting.
+        if (!this.#pictureOwnerCurrent(owner)) throw new EventNameHistoryError("cancelled");
+        try {
+          await this.eventRecoveryWait(5_000, signal);
+        } catch (waitError) {
+          if (signal.aborted) throw new EventNameHistoryError("cancelled");
+          throw waitError;
+        }
+        if (!this.#pictureOwnerCurrent(owner)) throw new EventNameHistoryError("cancelled");
+        const retryAge = Date.now() - reference.triggerMilliseconds;
+        const device = this.#devices.get(event.cameraSerial);
+        const route = device ? ppcsStreamRoute(device, this.#devices) : null;
+        if (retryAge < -5_000 || retryAge > 300_000 || !route?.homeBaseAttached || route.peer.serial !== owner.parent.serial
+          || this.#panControlOperations.has(event.cameraSerial) || this.#recordingPeerReserved(event.cameraSerial)
+          || this.#stationHasActiveMedia(owner.parent.serial)) throw error;
+
+        readerStarted = false;
+        bytes = await read();
+      }
       if (!this.#pictureOwnerCurrent(owner)) throw new EventNameHistoryError("cancelled");
       return bytes;
     } catch (error) {
@@ -9303,7 +9344,7 @@ function compareFirmware(value: string, minimum: readonly number[]): number {
 
 /** Explain camera filtering decisions without exposing raw cloud payloads. */
 export function inventoryDiagnostics(devices: readonly MegaInventoryDevice[]): InventoryDiagnostic[] {
-  const models = new Map(devices.map(device => [device.serial, device.model]));
+  const parents = new Map(devices.map(device => [device.serial, device]));
   return devices.map((device) => ({
     serial: device.serial,
     name: device.name,
@@ -9311,7 +9352,10 @@ export function inventoryDiagnostics(devices: readonly MegaInventoryDevice[]): I
     ...(device.sensorInventory ? { sensorInventory: device.sensorInventory } : {}),
     decisionTopology: !device.parentSerial ? "unknown" : device.parentSerial === device.serial ? "direct" : "attached",
     ...(device.parentSerial && device.parentSerial !== device.serial
-      ? { decisionParentModel: safeCameraModel(models.get(device.parentSerial) ?? "") } : {}),
+      ? {
+          decisionParentModel: safeCameraModel(parents.get(device.parentSerial)?.model ?? ""),
+          decisionParentType: parents.get(device.parentSerial)?.deviceType ?? null,
+        } : {}),
     ...(device.firmware && /^\d+(?:\.\d+){1,4}$/.test(device.firmware) ? { decisionFirmware: device.firmware } : {}),
     ...(device.referenceParentFirmware ? { decisionParentFirmware: device.referenceParentFirmware } : {}),
     ...(device.referenceStartRequest ? { referenceStartRequest: device.referenceStartRequest } : {}),
@@ -9381,6 +9425,7 @@ export function isSupportedMegaCamera(device: Pick<MegaInventoryDevice, "categor
  * connection. An unresolved parent leaves the route unavailable. The T8420X
  * cannot use a storage association as its live peer. Its HomeBase 3 route also
  * requires an uncontested channel, including claims from devices without streaming support.
+ * The Wall Light Cam S4 also requires an uncontested child channel on HomeBase 3.
  */
 export function ppcsStreamRoute(
   device: MegaInventoryDevice,
@@ -9390,6 +9435,10 @@ export function ppcsStreamRoute(
   if (isE21(device) && (device.parentSerial !== device.serial || device.channel !== 0)) return null;
   const route = resolveDeviceRoute(device, devicesBySerial);
   if (usesT8420XHomeBase3Route(device, route) && hasOtherHomeBaseChannelClaim(device, devicesBySerial)) return null;
+  if (device.model === "T86C1" && device.deviceType === 298 && (!route?.homeBaseAttached
+    || route.peer.model !== "T8030" || route.peer.deviceType !== 18 || route.peer.category !== "eufy_security"
+    || device.channel === null || !Number.isInteger(device.channel) || device.channel < 0 || device.channel > 31
+    || hasOtherHomeBaseChannelClaim(device, devicesBySerial))) return null;
   if (isT8442Camera(device) && (!route?.homeBaseAttached || route.peer.model !== "T8030" || route.peer.deviceType !== 18
     || route.peer.category !== "eufy_security" || !device.adminUserId || route.peer.adminUserId !== device.adminUserId
     || device.channel === null || !Number.isInteger(device.channel) || device.channel < 0 || device.channel > 31)) return null;

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.335
+
+- Add guided diagnostics for T8E00 pan and tilt on HomeBase S1 (T9000). The report captures whether the EMS account owns both devices and whether a live picture appeared in Home Assistant. Owners who have been asked to test and already have direction buttons can also report whether the camera moved. (#635, #1200)
+- Extend HomeBase S1 regression tests to cover configured guard mode reporting from inventory and rejection of a guard-mode write through the gateway API before contacting the HomeBase. (#628, #1201)
+
+## 0.1.334
+
+- Add HomeBase 3 support for the Wall Light Cam S4 (T86C1), including live view, snapshots, person, pet and vehicle alerts, aggregate motion, and controls for camera power, motion detection and night vision. Standalone use and motion-only alerts remain unverified (#1182).
+- Add a guided Home Assistant HLS report for the T8160-C on HomeBase 3. It records whether the first picture appears, whether video freezes or disappears afterward, and whether audio continues during the gap (#1181, #1198).
+
+## 0.1.333
+
+- Retry E340 (T8214) event-picture recovery once on an eligible HomeBase connection when the first history page is missing the event record (#626, #1190).
+- Add regression tests for T8410 pan and tilt diagnostic requests that are acknowledged, rejected, or time out (#318, #1192).
+- Add regression tests for the C35 spotlight state read. It waits through replies that fail the required protection checks, then accepts a later authenticated reply or times out (#547, #1193).
+- Keep the first-picture timeout active on standalone T8123 channel 0 until the video decoder is ready, so early delta frames can't leave startup hanging (#811, #1194).
+
+## 0.1.332
+
+- Added regression tests for T8442 first-frame timeout diagnostics when stream startup returns no result, no video, or only frames that need a keyframe (#1178).
+- Added regression tests for T8210 doorbell startup diagnostics on HomeBase 1 when the base does not reply or acknowledge the stream-start request (#1180).
+- Added a recommended EMS Diagnostics check for the SoloCam E50 on HomeBase 3. The redacted report shows the last motion detection setting EMS received and can include optional observations about playing a recording or changing and restoring the setting in the Eufy app with the same shared account. Physical confirmation is pending (#1185).
+
 ## 0.1.331
 
 - Limit guided reports to devices with a diagnostic check (#1173)

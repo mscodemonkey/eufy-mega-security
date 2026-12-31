@@ -871,6 +871,9 @@ export interface InventoryDiagnostic {
   readonly decisionTopology?: "direct" | "attached" | "unknown";
   readonly decisionParentModel?: string;
 
+  /** Type reported by the inventory row linked as this device's parent. */
+  readonly decisionParentType?: number | null;
+
   /** Parent-station firmware tied to the exact inventory binding for this device. */
   readonly decisionParentFirmware?: string;
   readonly decisionFirmware?: string;

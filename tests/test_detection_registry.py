@@ -190,6 +190,20 @@ class DetectionRegistryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.registry.updates), 2)
 
 
+    async def test_resolved_camera_profile_creates_each_missing_sensor_once(self) -> None:
+        """Adding the HomeBase later creates the confirmed detections without a reload."""
+        camera = {"supportedDetections": []}
+        listeners, entities, _ = await self.setup_camera(camera)
+        self.assertEqual(entities, [])
+        camera["supportedDetections"] = ["motion", "person", "pet", "vehicle"]
+        listeners[0]()
+        listeners[0]()
+        camera["supportedDetections"] = []
+        listeners[0]()
+        camera["supportedDetections"] = ["motion", "person", "pet", "vehicle"]
+        listeners[0]()
+        self.assertEqual([entity.kind for entity in entities], ["motion", "person", "pet", "vehicle"])
+
     async def test_care_shared_ids_keep_real_sensor_constructor_and_registry_state(self) -> None:
         """Preserve all four overlapping care IDs during setup and updates."""
         kinds = ["motion", "crying", "sound", "pet", "babyLeft", "babyEntered", "temperatureHigh", "temperatureLow", "careAreaLeft", "careAreaEntered", "babyActivity"]

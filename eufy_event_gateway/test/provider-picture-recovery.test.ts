@@ -28,7 +28,8 @@ async function settle(): Promise<void> {
 }
 
 /** Build an isolated provider whose only device effects are captured test callbacks. */
-async function fixture(context: TestContext, mode = "success", recoveryEnabled = true, route: "homebase3" | "homebase2" | "standalone" = "homebase3", e340 = false) {
+async function fixture(context: TestContext, mode = "success", recoveryEnabled = true, route: "homebase3" | "homebase2" | "standalone" = "homebase3", e340 = false,
+  recoveryWait: (milliseconds: number, signal: AbortSignal) => Promise<void> = async () => undefined) {
   const directory = await mkdtemp(join(tmpdir(), "picture-recovery-"));
   context.after(() => rm(directory, { recursive: true, force: true }));
   const network = context.mock.method(globalThis, "fetch", async () => { throw Error("Network forbidden"); });
@@ -39,8 +40,9 @@ async function fixture(context: TestContext, mode = "success", recoveryEnabled =
     device_type: e340 ? (mode === "wrong-type" ? 7 : 94) : route === "standalone" ? 89 : route === "homebase2" ? 7 : 8,
     device_channel: route === "standalone" ? 0 : 2, parent_sn: route === "standalone" ? "invented-child" : parent.device_sn, category: "eufy_security", member: { admin_user_id: "invented-owner" }, params: [] };
   let inventories = 0;
-  context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [...(route === "standalone" ? [] : [parent]),
-    { ...child, ...(mode === "changed-inventory" && ++inventories > 1 ? { device_channel: 3 } : {}) }] }));
+  let channel = child.device_channel;
+  const inventory = context.mock.method(MegaClient.prototype, "inventory", async () => ({ devices: [...(route === "standalone" ? [] : [parent]),
+    { ...child, device_channel: mode === "changed-inventory" && ++inventories > 1 ? 3 : channel }] }));
   context.mock.method(MegaClient.prototype, "dskKeys", async () => ({ "invented-parent": { key: "invented", expiresAt: null } }));
   context.mock.method(HomeBasePpcsSession.prototype, "connect", async () => undefined);
   context.mock.method(HomeBasePpcsSession.prototype, "readState", async () => ({ childParams: [] }));
@@ -73,8 +75,11 @@ async function fixture(context: TestContext, mode = "success", recoveryEnabled =
   let release: (() => void) | undefined, signal: AbortSignal | undefined, returned: Buffer | undefined;
   const recovery = context.mock.method(FirstPartyPpcsSession.prototype, "recoverEventPicture", async (reference: PushRecordingReference, operationSignal: AbortSignal) => {
     assert.equal(reference.id, "42"); assert.equal(reference.storagePath, path); signal = operationSignal;
+    if (mode === "recovery-page" || (mode.startsWith("retry-") && recovery.mock.callCount() === 0)) {
+      throw new EventPictureUnavailableError("record_not_on_page", { size: "full", target: "above" });
+    }
+    if (mode === "retry-thumbnail-failure") throw new EventPictureResponseError("image_schema");
     if (mode.startsWith("recovery-")) {
-      if (mode === "recovery-page") throw new EventPictureUnavailableError("record_not_on_page", { size: "full", target: "above" });
       if (mode === "recovery-timeout") throw new EventNameHistoryError("timeout");
       if (mode === "recovery-stage") throw new EventPictureResponseError("image_schema");
       if (mode === "recovery-invalid") throw new EventNameHistoryError("invalid_response");
@@ -86,7 +91,7 @@ async function fixture(context: TestContext, mode = "success", recoveryEnabled =
     return returned;
   });
   const provider = new EufyProvider({ username: "invented", password: "invented", country: "AU", persistentDirectory: directory,
-    maxStreamSeconds: 120, apiAuthenticationConfigured: mode !== "unauthenticated", experimentalHomeBaseEventImages: recoveryEnabled && !["off", "cloud-restarted-off"].includes(mode) });
+    maxStreamSeconds: 120, apiAuthenticationConfigured: mode !== "unauthenticated", experimentalHomeBaseEventImages: recoveryEnabled && !["off", "cloud-restarted-off"].includes(mode) }, recoveryWait);
   const pictures: Buffer[] = [];
   let motions = 0;
   const events = new Proxy({ motion: (_serial: string, active: boolean) => { if (active) motions++; },
@@ -97,7 +102,8 @@ async function fixture(context: TestContext, mode = "success", recoveryEnabled =
     payload: { event_type: e340 ? 3103 : 1, ...(e340 ? { message_type: 18 } : {}), unique_id: id, ...(picture ? { pic_url: "https://example.invalid/picture" } : {}),
       ...(mode === "no-reference" ? {} : { record_id: 42, file_path: path,
         trigger_time: Date.now() + (mode === "stale" ? -301_000 : mode === "future" ? 10_000 : 0) }) } })!;
-  return { provider, events, network, cloud, recovery, drained, stationStarts, pictures, event, send: (value: MegaPushEvent) => deliver(value),
+  return { provider, events, network, cloud, inventory, recovery, drained, stationStarts, pictures, event,
+    changeChannel: (value: number) => { channel = value; }, send: (value: MegaPushEvent) => deliver(value),
     releaseCloud: () => releaseCloud?.(), cloudBytes: () => cloudBytes, cloudRequestSignal: () => cloudRequestSignal,
     motions: () => motions, signal: () => signal, returned: () => returned, release: () => release?.() };
 }
@@ -310,6 +316,106 @@ for (const picture of [false, true]) {
 }
 
 
+for (const outcome of ["match", "thumbnail-failure", "cancelled", "live-view", "expired", "changed-binding"] as const) {
+  test(`E340 page-zero retry after session drain: ${outcome}`, { timeout: 10_000 }, async context => {
+    if (outcome === "expired") context.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    let refreshInventory: (() => void) | undefined;
+    if (outcome === "changed-binding") {
+      context.mock.method(globalThis, "setInterval", ((callback: () => void, delay: number) => {
+        if (delay === 60_000) refreshInventory = callback;
+        return { unref() {} };
+      }) as unknown as typeof setInterval);
+      context.mock.method(globalThis, "clearInterval", (() => {}) as typeof clearInterval);
+    }
+    const drain = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const wait = context.mock.fn(async (_milliseconds: number, signal: AbortSignal) => {
+      signal.throwIfAborted();
+      const aborted = Promise.withResolvers<never>();
+      const abort = () => aborted.reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        await Promise.race([resume.promise, aborted.promise]);
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    });
+    const f = await fixture(context, `retry-${outcome}`, true, "homebase3", true, wait);
+    f.drained.mock.mockImplementationOnce(() => drain.promise);
+    try {
+      const event = f.event("evt1", false);
+      f.send(event);
+      await settle();
+      assert.equal(f.recovery.mock.callCount(), 1);
+      assert.equal(f.drained.mock.callCount(), 1);
+      assert.equal(wait.mock.callCount(), 0);
+      assert.equal(f.pictures.length, 0);
+
+      drain.resolve();
+      await settle();
+      assert.equal(wait.mock.callCount(), 1);
+      const scheduled = wait.mock.calls[0]!;
+      assert.equal(scheduled.arguments[0], 5_000);
+      assert.equal(scheduled.arguments[1], f.signal());
+      assert.equal(f.stationStarts.mock.callCount(), 1);
+
+      if (outcome === "cancelled") {
+        const closing = f.provider.close();
+        await assert.rejects(scheduled.result!);
+        assert.equal(scheduled.arguments[1].aborted, true);
+        await closing;
+      } else if (outcome === "live-view") {
+        await f.provider.startStream(event.cameraSerial);
+        assert.equal(f.stationStarts.mock.callCount(), 2);
+      } else if (outcome === "expired") {
+        context.mock.timers.tick(301_000);
+        assert.ok(Date.now() - event.recording!.triggerMilliseconds > 300_000);
+      } else if (outcome === "changed-binding") {
+        const reads = f.inventory.mock.callCount();
+        assert.ok(refreshInventory);
+        f.changeChannel(3);
+        refreshInventory();
+        await settle();
+        assert.equal(f.inventory.mock.callCount(), reads + 1);
+      }
+
+      resume.resolve();
+      await settle();
+      const retried = outcome === "match" || outcome === "thumbnail-failure";
+      assert.equal(wait.mock.callCount(), 1);
+      assert.equal(f.recovery.mock.callCount(), retried ? 2 : 1);
+      assert.equal(f.drained.mock.callCount(), retried ? 2 : 1);
+      assert.equal(f.stationStarts.mock.callCount(), retried || outcome === "live-view" ? 2 : 1);
+      if (retried) {
+        assert.notEqual(f.stationStarts.mock.calls[0]!.this, f.stationStarts.mock.calls[1]!.this);
+        assert.deepEqual(f.recovery.mock.calls[1]!.arguments[0], event.recording);
+      }
+      assert.deepEqual(f.pictures, outcome === "match" ? [jpeg] : []);
+      assert.equal(f.cloud.mock.callCount(), 0);
+      assert.equal(f.network.mock.callCount(), 0);
+    } finally {
+      drain.resolve();
+      resume.resolve();
+      await f.provider.close();
+    }
+  });
+}
+
+test("the type-8 picture route stops at its first page miss", async context => {
+  const wait = context.mock.fn(async () => undefined);
+  const f = await fixture(context, "recovery-page", true, "homebase3", false, wait);
+  try {
+    f.send(f.event());
+    await settle();
+    assert.equal(f.recovery.mock.callCount(), 1);
+    assert.equal(f.drained.mock.callCount(), 1);
+    assert.equal(wait.mock.callCount(), 0);
+    assert.equal(f.pictures.length, 0);
+  } finally {
+    await f.provider.close();
+  }
+});
+
 for (const picture of [false, true]) for (const [mode, result] of [
   ["recovery-timeout", "timeout"], ["recovery-invalid", "invalid_response"], ["recovery-stage", "invalid_response"],
   ["recovery-page", "unavailable"],
@@ -328,9 +434,10 @@ for (const picture of [false, true]) for (const [mode, result] of [
       if (mode === "recovery-page") assert.match(line, /history_page=full history_target=above/);
       else assert.doesNotMatch(line, /history_page=|history_target=/);
       assert.doesNotMatch(line, /private-exception-content|private-visit-value|invented-child|invented-parent|example.invalid/);
-      assert.equal(f.recovery.mock.callCount(), 1);
-      assert.equal(f.stationStarts.mock.callCount(), 1);
-      assert.equal(f.drained.mock.callCount(), 1);
+      const attempts = mode === "recovery-page" ? 2 : 1;
+      assert.equal(f.recovery.mock.callCount(), attempts);
+      assert.equal(f.stationStarts.mock.callCount(), attempts);
+      assert.equal(f.drained.mock.callCount(), attempts);
       assert.equal(f.cloud.mock.callCount(), picture ? 1 : 0);
       assert.equal(f.pictures.length, 0);
       assert.equal(f.network.mock.callCount(), 0);

@@ -22,11 +22,27 @@ export const guidedRecommendations = [
     purpose: "A T8171 on HomeBase 3 can start streaming while the screen stays blank. Play the short preview and tell us whether a picture is visible.",
   },
   {
+    issue: 1181,
+    camera: "T8160-C",
+    homeBase: "T8030",
+    title: "Check for a video gap in Home Assistant",
+    purpose: "Check whether video freezes or disappears after the first live picture and whether audio continues during the gap.",
+  },
+  {
     issue: 839,
     camera: "T8180",
     deviceType: 315,
     homeBase: "T8030",
     purpose: "Check the last motion setting EMS received. You can also report whether your shared account can play a recording or change the setting in the Eufy app.",
     title: "Check E50 recording and motion access",
+  },
+  {
+    issue: 635,
+    camera: "T8E00",
+    deviceType: 301,
+    homeBase: "T9000",
+    homeBaseType: 27,
+    title: "Check pan and tilt on HomeBase S1",
+    purpose: "Use the existing EMS account and the usual live view in Home Assistant. Report whether that account owns both devices and whether the live picture appears.",
   },
 ] as const;
