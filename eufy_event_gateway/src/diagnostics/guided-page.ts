@@ -87,6 +87,53 @@ export function guidedDiagnosticsPanel(): string {
 <option value="unknown">Audio was muted, inaudible, or I can't tell</option>
 </select>
 </fieldset>
+<fieldset id="guided-pan" hidden>
+<legend>Pan and tilt observations in Home Assistant</legend>
+<p>Keep the current account and settings. If either device is shared with you, including as an administrator, only check whether live video appears.</p>
+<label for="guided-pan-account">Does the EMS account own both the camera and HomeBase?</label>
+<select id="guided-pan-account">
+<option value="">Choose an observation</option>
+<option value="owner">Yes, it owns both</option>
+<option value="shared">At least one device is shared with the account</option>
+<option value="unknown">I can't confirm ownership of both</option>
+</select>
+<label for="guided-pan-picture">Did the camera's usual live view show a picture?</label>
+<select id="guided-pan-picture">
+<option value="">Choose an observation</option>
+<option value="visible">Yes</option>
+<option value="not_visible">No</option>
+<option value="unknown">I didn't check or couldn't tell</option>
+</select>
+<div id="guided-pan-owner" hidden>
+<p>Keep live video playing. Only run a movement test if you've been asked to do it and the direction buttons are already available on the camera's device page under Settings &gt; Devices &amp; services &gt; Eufy Mega Security. Note the original framing, then press one direction button once. If the click fails, check the camera in Eufy before any further movement. If the view changed, restore the original framing in Eufy and check it.</p>
+<label for="guided-pan-direction">What happened with the direction test?</label>
+<select id="guided-pan-direction">
+<option value="">Choose an observation</option>
+<option value="unavailable">The direction buttons were unavailable</option>
+<option value="skipped">I didn't press a button</option>
+<option value="pressed">I pressed one button and saw no error</option>
+<option value="error">I pressed one button and saw an error</option>
+</select>
+<div id="guided-pan-attempt" hidden>
+<label for="guided-pan-movement">Did the camera move after the click?</label>
+<select id="guided-pan-movement">
+<option value="">Choose an observation</option>
+<option value="moved">Yes</option>
+<option value="did_not_move">No</option>
+<option value="unknown">I couldn't tell</option>
+</select>
+<div id="guided-pan-restore" hidden>
+<label for="guided-pan-restoration">Was the original framing restored?</label>
+<select id="guided-pan-restoration">
+<option value="">Choose an observation</option>
+<option value="restored">Yes, I verified it</option>
+<option value="not_restored">No</option>
+<option value="unknown">I couldn't verify it</option>
+</select>
+</div>
+</div>
+</div>
+</fieldset>
 <p id="guided-error" role="alert"></p>
 <button class="guided-primary" id="guided-run" type="button">Start live picture check</button>
 <button id="guided-skip" type="button">Skip this check</button>
@@ -172,10 +219,26 @@ function guidedRecommendation(target) {
 function guidedIsE50(target) {
   return target?.model === 'T8180' && guidedRecommendation(target)?.issue === 839;
 }
+function guidedRecommendedCheck(target) {
+  const recommendation = guidedRecommendation(target);
+  return recommendation && (target.streamSupported || guidedIsE50(target) || recommendation.issue === 635);
+}
+function guidedUpdatePanFields() {
+  const owner = el('guided-pan-account').value === 'owner' && el('guided-pan-picture').value === 'visible';
+  el('guided-pan-owner').hidden = !owner;
+  if(!owner) el('guided-pan-direction').value = '';
+  const attempted = ['pressed', 'error'].includes(el('guided-pan-direction').value);
+  el('guided-pan-attempt').hidden = !attempted;
+  if(!attempted) el('guided-pan-movement').value = '';
+  const needsRestoration = ['moved', 'unknown'].includes(el('guided-pan-movement').value);
+  el('guided-pan-restore').hidden = !needsRestoration;
+  if(!needsRestoration) el('guided-pan-restoration').value = '';
+}
 function guidedCanRun(target) {
-  if(!target || (!target.streamSupported && !guidedIsE50(target))) return false;
-  if(guidedMode === 'recommended') return Boolean(guidedRecommendation(target));
-  return guidedMode === 'requested' && el('guided-request-confirmed').checked;
+  if(!target) return false;
+  if(guidedMode === 'recommended') return Boolean(guidedRecommendedCheck(target));
+  return guidedMode === 'requested' && el('guided-request-confirmed').checked
+    && (target.streamSupported || guidedIsE50(target));
 }
 function guidedClearSelection() {
   guidedInvalidate();
@@ -191,6 +254,11 @@ function guidedSelect(target) {
   const e50 = guidedIsE50(target);
   const recommendation = guidedMode === 'recommended' || e50 ? guidedRecommendation(target) : undefined;
   const hls = recommendation?.issue === 1181;
+  const pan = recommendation?.issue === 635;
+  el('guided-pan').hidden = !canRun || !pan;
+  el('guided-pan-account').value = '';
+  el('guided-pan-picture').value = '';
+  guidedUpdatePanFields();
   el('guided-test').hidden = !canRun;
   el('guided-hls').hidden = !canRun || !hls;
   for(const id of ['guided-hls-picture', 'guided-hls-gap', 'guided-hls-audio']) el(id).value = '';
@@ -198,13 +266,13 @@ function guidedSelect(target) {
   el('guided-e50-recording').value = 'skipped';
   el('guided-e50-motion').value = 'skipped';
   el('guided-run').textContent = hls ? 'Review Home Assistant live view report'
-    : e50 ? 'Review diagnostic report' : 'Start live picture check';
-  el('guided-skip').hidden = e50 || hls;
+    : e50 || pan ? 'Review diagnostic report' : 'Start live picture check';
+  el('guided-skip').hidden = e50 || hls || pan;
   el('guided-issue').value = recommendation ? '#' + recommendation.issue : '';
   el('guided-issue').readOnly = Boolean(recommendation);
   el('guided-instructions').textContent = canRun
     ? hls ? recommendation.purpose + ' In a separate Home Assistant tab, open this camera’s usual HLS live view with your existing settings. Check for the first live picture, then watch for at least 15 seconds after it appears. Fill in what you saw and heard below.'
-    : e50 ? recommendation.purpose : (recommendation ? recommendation.purpose + ' ' : '') +
+    : e50 || pan ? recommendation.purpose : (recommendation ? recommendation.purpose + ' ' : '') +
       'The check opens a short video preview and may briefly wake the camera. Close any other viewers first. The report includes the result and leaves the video in your browser.'
     : guidedIsC30(target) ? 'Lock position is unverified because a fresh read is unavailable.'
     : target.streamSupported ? 'Use Requested report if you’ve been asked to run a check on this camera.'
@@ -233,7 +301,7 @@ function guidedDeviceRow(target) {
 }
 function guidedRenderDevices() {
   const list = el('guided-list');
-  const ready = targets.filter(target => guidedRecommendation(target) && (target.streamSupported || guidedIsE50(target)));
+  const ready = targets.filter(guidedRecommendedCheck);
   const requested = guidedMode === 'requested';
   const confirmed = el('guided-request-confirmed').checked;
   list.replaceChildren();
@@ -325,17 +393,43 @@ function guidedHlsChecks() {
     { check: 'hls_audio_during_gap', evidence: 'home_assistant_hls_observation', observation: audio, outcome: audio === 'not_applicable' ? 'skipped' : audioOutcomes[audio] },
   ];
 }
+function guidedPanChecks() {
+  const account = el('guided-pan-account').value;
+  const picture = el('guided-pan-picture').value;
+  const direction = account === 'owner' && picture === 'visible' ? el('guided-pan-direction').value : null;
+  const attempted = direction === 'pressed' || direction === 'error';
+  const movement = attempted ? el('guided-pan-movement').value : null;
+  const restoration = movement === 'moved' || movement === 'unknown'
+    ? el('guided-pan-restoration').value : null;
+  const checks = [
+    ['pan_ownership', account, { owner: 'passed', shared: 'unavailable', unknown: 'inconclusive' }],
+    ['pan_live_picture', picture, { visible: 'passed', not_visible: 'failed', unknown: 'inconclusive' }],
+    ['pan_direction_test', direction, { pressed: 'passed', error: 'failed', unavailable: 'unavailable', skipped: 'skipped' }],
+    ['pan_movement', movement, { moved: 'passed', did_not_move: 'failed', unknown: 'inconclusive' }],
+    ['pan_view_restoration', restoration, { restored: 'passed', not_restored: 'failed', unknown: 'inconclusive' }],
+  ];
+  return checks.map(([check, observation, outcomes]) => {
+    if(observation !== null && !Object.hasOwn(outcomes, observation)) {
+      throw Error('Choose a result for each visible pan and tilt question.');
+    }
+    return { check, evidence: 'home_assistant_user_observation', observation: observation ?? 'not_applicable',
+      outcome: observation === null ? 'skipped' : outcomes[observation] };
+  });
+}
 async function guidedRun(skip) {
   if(!guidedCanRun(guidedSelected) || guidedJob) return;
   guidedInvalidate();
   const e50 = guidedIsE50(guidedSelected);
-  const hls = guidedMode === 'recommended' && guidedRecommendation(guidedSelected)?.issue === 1181;
-  if((e50 || hls) && skip) return;
-  let issue, integration, e50Checks, hlsChecks;
+  const recommendation = guidedMode === 'recommended' || e50 ? guidedRecommendation(guidedSelected) : undefined;
+  const hls = recommendation?.issue === 1181;
+  const pan = recommendation?.issue === 635 ? recommendation : null;
+  if((e50 || hls || pan) && skip) return;
+  let issue, integration, e50Checks, hlsChecks, panChecks;
   try {
     if(e50) e50Checks = guidedE50Checks();
     if(hls) hlsChecks = guidedHlsChecks();
-    issue = guidedMode === 'recommended' || e50 ? guidedRecommendation(guidedSelected).issue
+    if(pan) panChecks = guidedPanChecks();
+    issue = recommendation ? recommendation.issue
       : guidedIssueNumber(el('guided-issue').value);
     integration = guidedVersion(el('guided-integration').value);
   } catch(error) { el('guided-error').textContent = error.message; return; }
@@ -367,6 +461,18 @@ async function guidedRun(skip) {
         outcome: motionState === 'unavailable' ? 'unavailable' : 'passed' }, ...e50Checks);
       el('guided-result').textContent = motionState === 'unavailable' ? 'EMS has no reported motion setting for this device.'
         : 'EMS last saw motion detection ' + motionState + '.';
+      guidedShowReport();
+      return;
+    }
+    if(pan) {
+      if(outcome !== 'passed' || result.deviceType !== pan.deviceType || result.topology !== 'attached'
+        || result.parentModel !== pan.homeBase || result.parentDeviceType !== pan.homeBaseType) {
+        el('guided-result').textContent = 'EMS could not confirm this T8E00 is connected through HomeBase S1. Reload your devices and try again.';
+        return;
+      }
+      guidedReport = guidedReportFor(target, result, outcome, issue, integration);
+      guidedReport.checks.push(...panChecks);
+      el('guided-result').textContent = 'Your pan and tilt observations are ready to review.';
       guidedShowReport();
       return;
     }
@@ -420,6 +526,12 @@ async function guidedRun(skip) {
 for(const id of ['guided-issue','guided-integration','guided-e50-recording','guided-e50-motion',
   'guided-hls-picture','guided-hls-gap','guided-hls-audio','token','load']) {
   el(id).addEventListener(id === 'load' ? 'click' : 'input', guidedInvalidate);
+}
+for(const id of ['guided-pan-account', 'guided-pan-picture', 'guided-pan-direction', 'guided-pan-movement', 'guided-pan-restoration']) {
+  el(id).addEventListener('input', () => {
+    guidedUpdatePanFields();
+    guidedInvalidate();
+  });
 }
 window.addEventListener('pagehide', guidedInvalidate);
 el('guided-evidence').onclick = () => guidedSwitchMode('recommended');

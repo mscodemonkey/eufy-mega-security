@@ -56,12 +56,23 @@ export function diagnosticTargets(state: GatewayState) {
   const stations = state.listStations();
   const stationModels = new Map(stations.map(station => [station.serial, station.model]));
   const devices = new Map<string, Pick<CameraState, "serial" | "name" | "model" | "streamSupported"> & { recommendedIssue?: number }>();
-  for (const device of [...state.listInventoryDiagnostics(), ...stations, ...state.listSensors(), ...state.listCameras()]) {
+  const inventory = state.listInventoryDiagnostics();
+  const inventoryBySerial = new Map(inventory.map(device => [device.serial, device]));
+  for (const device of [...inventory, ...stations, ...state.listSensors(), ...state.listCameras()]) {
     const streamSupported = "streamSupported" in device && device.streamSupported === true;
     const station = "stationSerial" in device && device.stationSerial !== device.serial
       ? stationModels.get(device.stationSerial) : undefined;
-    const recommendation = station ? guidedRecommendations.find(item => item.camera === device.model && item.homeBase === station
-      && ("deviceType" in item ? "deviceType" in device && device.deviceType === item.deviceType : streamSupported)) : undefined;
+    const raw = inventoryBySerial.get(device.serial);
+    const recommendation = guidedRecommendations.find(item => {
+      if (item.camera !== device.model) return false;
+      if ("homeBaseType" in item) {
+        return raw?.model === item.camera && raw.megaDeviceType === item.deviceType
+          && raw.decisionTopology === "attached" && raw.decisionParentModel === item.homeBase
+          && raw.decisionParentType === item.homeBaseType;
+      }
+      return item.homeBase === station
+        && ("deviceType" in item ? "deviceType" in device && device.deviceType === item.deviceType : streamSupported);
+    });
     devices.set(device.serial, { serial: device.serial, name: device.name, model: safeCameraModel(device.model),
       streamSupported, ...(recommendation ? { recommendedIssue: recommendation.issue } : {}) });
   }
