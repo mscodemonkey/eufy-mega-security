@@ -63,6 +63,30 @@ export function guidedDiagnosticsPanel(): string {
 <option value="restore_unverified">I could not confirm the original setting was restored</option>
 </select>
 </fieldset>
+<fieldset id="guided-hls" hidden>
+<legend>What you saw in Home Assistant</legend>
+<label for="guided-hls-picture">Did the first live picture appear?</label>
+<select id="guided-hls-picture">
+<option value="">Choose an observation</option>
+<option value="visible">Yes</option>
+<option value="not_visible">No</option>
+<option value="unknown">I can't tell</option>
+</select>
+<label for="guided-hls-gap">After the first picture, did video freeze or disappear?</label>
+<select id="guided-hls-gap">
+<option value="">Choose if a picture appeared</option>
+<option value="observed">Yes</option>
+<option value="not_observed">No, I watched for at least 15 seconds after the first picture</option>
+<option value="unknown">I can't tell</option>
+</select>
+<label for="guided-hls-audio">If there was a video gap, what happened to the audio during it?</label>
+<select id="guided-hls-audio">
+<option value="">Choose if there was a video gap</option>
+<option value="continued">I heard audio continue</option>
+<option value="interrupted">Audible sound dropped out</option>
+<option value="unknown">Audio was muted, inaudible, or I can't tell</option>
+</select>
+</fieldset>
 <p id="guided-error" role="alert"></p>
 <button class="guided-primary" id="guided-run" type="button">Start live picture check</button>
 <button id="guided-skip" type="button">Skip this check</button>
@@ -166,16 +190,21 @@ function guidedSelect(target) {
   const canRun = guidedCanRun(target);
   const e50 = guidedIsE50(target);
   const recommendation = guidedMode === 'recommended' || e50 ? guidedRecommendation(target) : undefined;
+  const hls = recommendation?.issue === 1181;
   el('guided-test').hidden = !canRun;
+  el('guided-hls').hidden = !canRun || !hls;
+  for(const id of ['guided-hls-picture', 'guided-hls-gap', 'guided-hls-audio']) el(id).value = '';
   el('guided-e50').hidden = !canRun || !e50;
   el('guided-e50-recording').value = 'skipped';
   el('guided-e50-motion').value = 'skipped';
-  el('guided-run').textContent = e50 ? 'Review diagnostic report' : 'Start live picture check';
-  el('guided-skip').hidden = e50;
+  el('guided-run').textContent = hls ? 'Review Home Assistant live view report'
+    : e50 ? 'Review diagnostic report' : 'Start live picture check';
+  el('guided-skip').hidden = e50 || hls;
   el('guided-issue').value = recommendation ? '#' + recommendation.issue : '';
   el('guided-issue').readOnly = Boolean(recommendation);
   el('guided-instructions').textContent = canRun
-    ? e50 ? recommendation.purpose : (recommendation ? recommendation.purpose + ' ' : '') +
+    ? hls ? recommendation.purpose + ' In a separate Home Assistant tab, open this camera’s usual HLS live view with your existing settings. Check for the first live picture, then watch for at least 15 seconds after it appears. Fill in what you saw and heard below.'
+    : e50 ? recommendation.purpose : (recommendation ? recommendation.purpose + ' ' : '') +
       'The check opens a short video preview and may briefly wake the camera. Close any other viewers first. The report includes the result and leaves the video in your browser.'
     : guidedIsC30(target) ? 'Lock position is unverified because a fresh read is unavailable.'
     : target.streamSupported ? 'Use Requested report if you’ve been asked to run a check on this camera.'
@@ -278,14 +307,34 @@ function guidedE50Checks() {
     { check: 'e50_motion_access', evidence: 'eufy_app_observation', observation: motion, outcome: motionOutcomes[motion] },
   ];
 }
+function guidedHlsChecks() {
+  const picture = el('guided-hls-picture').value;
+  const gap = picture === 'visible' ? el('guided-hls-gap').value : 'not_applicable';
+  const audio = gap === 'observed' ? el('guided-hls-audio').value : 'not_applicable';
+  const pictureOutcomes = { visible: 'passed', not_visible: 'failed', unknown: 'inconclusive' };
+  const gapOutcomes = { observed: 'failed', not_observed: 'passed', unknown: 'inconclusive' };
+  const audioOutcomes = { continued: 'passed', interrupted: 'failed', unknown: 'inconclusive' };
+  if(!Object.hasOwn(pictureOutcomes, picture)
+    || (picture === 'visible' && !Object.hasOwn(gapOutcomes, gap))
+    || (gap === 'observed' && !Object.hasOwn(audioOutcomes, audio))) {
+    throw Error('Choose an observation for the first picture and, if applicable, the video gap and audio.');
+  }
+  return [
+    { check: 'hls_first_picture', evidence: 'home_assistant_hls_observation', observation: picture, outcome: pictureOutcomes[picture] },
+    { check: 'hls_video_gap', evidence: 'home_assistant_hls_observation', observation: gap, outcome: gap === 'not_applicable' ? 'skipped' : gapOutcomes[gap] },
+    { check: 'hls_audio_during_gap', evidence: 'home_assistant_hls_observation', observation: audio, outcome: audio === 'not_applicable' ? 'skipped' : audioOutcomes[audio] },
+  ];
+}
 async function guidedRun(skip) {
   if(!guidedCanRun(guidedSelected) || guidedJob) return;
   guidedInvalidate();
   const e50 = guidedIsE50(guidedSelected);
-  if(e50 && skip) return;
-  let issue, integration, e50Checks;
+  const hls = guidedMode === 'recommended' && guidedRecommendation(guidedSelected)?.issue === 1181;
+  if((e50 || hls) && skip) return;
+  let issue, integration, e50Checks, hlsChecks;
   try {
     if(e50) e50Checks = guidedE50Checks();
+    if(hls) hlsChecks = guidedHlsChecks();
     issue = guidedMode === 'recommended' || e50 ? guidedRecommendation(guidedSelected).issue
       : guidedIssueNumber(el('guided-issue').value);
     integration = guidedVersion(el('guided-integration').value);
@@ -318,6 +367,17 @@ async function guidedRun(skip) {
         outcome: motionState === 'unavailable' ? 'unavailable' : 'passed' }, ...e50Checks);
       el('guided-result').textContent = motionState === 'unavailable' ? 'EMS has no reported motion setting for this device.'
         : 'EMS last saw motion detection ' + motionState + '.';
+      guidedShowReport();
+      return;
+    }
+    if(hls) {
+      if(outcome !== 'passed' || result.topology !== 'attached' || result.parentModel !== 'T8030' || result.streamAvailable !== true) {
+        el('guided-result').textContent = 'EMS could not confirm this camera is available for live view through HomeBase 3. Reload your devices and try again.';
+        return;
+      }
+      guidedReport = guidedReportFor(target, result, outcome, issue, integration);
+      guidedReport.checks.push(...hlsChecks);
+      el('guided-result').textContent = 'Your Home Assistant live view observations are ready to review.';
       guidedShowReport();
       return;
     }
@@ -357,7 +417,8 @@ async function guidedRun(skip) {
     }
   }
 }
-for(const id of ['guided-issue','guided-integration','guided-e50-recording','guided-e50-motion','token','load']) {
+for(const id of ['guided-issue','guided-integration','guided-e50-recording','guided-e50-motion',
+  'guided-hls-picture','guided-hls-gap','guided-hls-audio','token','load']) {
   el(id).addEventListener(id === 'load' ? 'click' : 'input', guidedInvalidate);
 }
 window.addEventListener('pagehide', guidedInvalidate);

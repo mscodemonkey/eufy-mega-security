@@ -16,7 +16,7 @@ import { GatewayServer, isSupervisorIngress } from "../src/server.js";
 import { Server, type IncomingMessage } from "node:http";
 import { SnapshotStore } from "../src/storage/snapshot-store.js";
 import type { LiveStreamManager } from "../src/stream/live-stream-manager.js";
-import { guidedDiagnosticsScript } from "../src/diagnostics/guided-page.js";
+import { guidedDiagnosticsPanel, guidedDiagnosticsScript } from "../src/diagnostics/guided-page.js";
 
 test("inventory-only devices expose details without running a check or offering a report", async () => {
   const elements = new Map<string, { value: string; textContent: string; hidden: boolean; disabled: boolean; addEventListener: () => void; scrollIntoView: () => void }>();
@@ -175,6 +175,122 @@ test("a live preview needs an explicit observation and never enters the report",
   await run.guidedRun(true);
   assert.equal(calls, 1);
   assert.equal(JSON.parse(element("guided-report").textContent).checks[1].outcome, "skipped");
+});
+
+test("the T8160-C guide records ordinary HLS observations without requesting playback", async () => {
+  const panel = guidedDiagnosticsPanel();
+  const hlsPanel = /<fieldset id="guided-hls" hidden>([\s\S]*?)<\/fieldset>/.exec(panel);
+  assert.ok(hlsPanel, "The HLS observation fieldset must start hidden");
+  const selects = new Map(Array.from(hlsPanel[1]!.matchAll(/<select id="([^"]+)">([\s\S]*?)<\/select>/g),
+    ([, id, options]) => [id!, Array.from(options!.matchAll(/<option value="([^"]*)">/g), option => option[1]!)] as const));
+  assert.deepEqual([...selects], [
+    ["guided-hls-picture", ["", "visible", "not_visible", "unknown"]],
+    ["guided-hls-gap", ["", "observed", "not_observed", "unknown"]],
+    ["guided-hls-audio", ["", "continued", "interrupted", "unknown"]],
+  ]);
+
+  const elements = new Map<string, {
+    value: string; textContent: string; hidden: boolean; disabled: boolean;
+    onInput?: () => void; addEventListener: (event: string, listener: () => void) => void; scrollIntoView: () => void;
+  }>();
+  const tags = Array.from(panel.matchAll(/<[a-z][\w-]*\b[^<>]*\bid="([^"]+)"[^<>]*>/g));
+  for (const [tag, id] of [...tags, ['<input id="token">', "token"], ['<button id="load">', "load"]]) {
+    elements.set(id!, {
+      value: selects.get(id!)?.[0] ?? "", textContent: "", hidden: /\shidden\b/.test(tag!), disabled: false,
+      addEventListener(event, listener) { if (event === "input") this.onInput = listener; }, scrollIntoView() {},
+    });
+  }
+  const element = (id: string) => {
+    const control = elements.get(id);
+    assert.ok(control, "Missing rendered control " + id);
+    return control;
+  };
+  const choose = (id: string, value: string) => {
+    assert.ok(selects.get(id)?.includes(value), "Missing rendered option " + value + " for " + id);
+    const control = element(id);
+    control.value = value;
+    assert.ok(control.onInput, "Missing input listener for " + id);
+    control.onInput();
+  };
+
+  const target = { name: "Cam A", serial: "dev1", model: "T8160-C", streamSupported: true, recommendedIssue: 1181 };
+  const inventory = { model: target.model, topology: "attached", parentModel: "T8030",
+    firmware: "1.2.3", parentFirmware: "4.5.6", streamAvailable: true, views: ["default"], extra: "fixture field" };
+  const calls: unknown[] = [];
+  const api = async (path: string, method: string, body: unknown, signal: AbortSignal, guided: boolean) => {
+    calls.push({ path, method, body, aborted: signal.aborted, guided });
+    return { json: async () => inventory };
+  };
+  let previewCalls = 0;
+  const noPreview = () => { previewCalls++; throw Error("Unexpected preview"); };
+  const run = new Function("el", "action", "api", "window", "readDiagnosticPreview",
+    guidedDiagnosticsScript() + "\nreturn { guidedSelect, guidedRun };")(
+    element, () => undefined, api, { addEventListener() {} }, noPreview,
+  ) as { guidedSelect: (selected: typeof target) => void; guidedRun: (skip: boolean) => Promise<void> };
+
+  run.guidedSelect({ ...target, recommendedIssue: 0 });
+  assert.equal(element("guided-hls").hidden, true);
+  await run.guidedRun(false);
+  run.guidedSelect(target);
+  assert.equal(element("guided-hls").hidden, false);
+  assert.equal(element("guided-issue").value, "#1181");
+  assert.equal(element("guided-skip").hidden, true);
+  assert.match(element("guided-instructions").textContent, /usual HLS live view/);
+  await run.guidedRun(true);
+  await run.guidedRun(false);
+  assert.equal(calls.length, 0);
+  assert.equal(element("guided-export").hidden, true);
+
+  choose("guided-hls-picture", "visible");
+  choose("guided-hls-gap", "observed");
+  await run.guidedRun(false);
+  assert.equal(calls.length, 0);
+  assert.equal(element("guided-export").hidden, true);
+
+  choose("guided-hls-audio", "continued");
+  await run.guidedRun(false);
+  assert.deepEqual(calls, [{ path: "bundle/device-decisions", method: "POST", body: { target: "dev1" }, aborted: false, guided: true }]);
+  assert.equal(element("guided-export").hidden, false);
+  assert.equal(element("guided-video").hidden, true);
+  const preview = element("guided-report").textContent;
+  const report = JSON.parse(preview);
+  assert.equal(report.issue_number, 1181);
+  assert.equal(report.device.homebase_model, "T8030");
+  assert.deepEqual(report.checks.slice(1), [
+    { check: "hls_first_picture", evidence: "home_assistant_hls_observation", observation: "visible", outcome: "passed" },
+    { check: "hls_video_gap", evidence: "home_assistant_hls_observation", observation: "observed", outcome: "failed" },
+    { check: "hls_audio_during_gap", evidence: "home_assistant_hls_observation", observation: "continued", outcome: "passed" },
+  ]);
+  assert.doesNotMatch(preview, /dev1|Cam A|fixture field|preview_wait_ms/);
+
+  choose("guided-hls-audio", "unknown");
+  assert.equal(element("guided-export").hidden, true);
+  await run.guidedRun(false);
+  assert.equal(JSON.parse(element("guided-report").textContent).checks[3].outcome, "inconclusive");
+
+  choose("guided-hls-gap", "not_observed");
+  await run.guidedRun(false);
+  assert.deepEqual(JSON.parse(element("guided-report").textContent).checks.slice(2).map(
+    ({ observation }: { observation: string }) => observation,
+  ), ["not_observed", "not_applicable"]);
+
+  choose("guided-hls-picture", "not_visible");
+  await run.guidedRun(false);
+  assert.deepEqual(JSON.parse(element("guided-report").textContent).checks.slice(1).map(
+    ({ observation }: { observation: string }) => observation,
+  ), ["not_visible", "not_applicable", "not_applicable"]);
+
+  for (const mismatch of [{ parentModel: "T8023" }, { topology: "direct" }, { streamAvailable: false }, { model: "T8160" }]) {
+    const original = { ...inventory };
+    Object.assign(inventory, mismatch);
+    await run.guidedRun(false);
+    assert.equal(element("guided-export").hidden, true);
+    assert.match(element("guided-result").textContent, /could not confirm/);
+    Object.assign(inventory, original);
+  }
+  assert.equal(previewCalls, 0);
+  run.guidedSelect(target);
+  for (const id of selects.keys()) assert.equal(element(id).value, "");
 });
 
 test("Supervisor ingress requires the actual proxy peer and routing marker", () => {
