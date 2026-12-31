@@ -22,11 +22,16 @@ A direct gateway connection uses the gateway API token.
   number if your request included one.
 - **All devices** shows the inventory and any known gaps.
 
-Choose **Test this device** on a camera. Close any other viewers, start the live
-picture check, and play the short clip. Answer whether you could see a picture.
+Choose **Test this device** and follow the instructions for the selected check.
+For the SoloCam E50 on HomeBase 3, EMS checks the last reported motion
+setting without changing it. The guide also lets you record optional Eufy app
+checks for playback and motion-setting access using the same shared account.
+
+For a live picture check, close any other viewers, start the check, and play
+the short clip. Answer whether you could see a picture.
 This checks the start of a live view. Longer playback and audio need their own
 checks. Devices without an available check can be viewed, and reports are
-available from the guided camera check. A C30 lock can show up in inventory
+available from the guided checks. A C30 lock can show up in inventory
 while its lock position stays unverified.
 
 You can also enter the EMS integration version from Home Assistant. Review the report
@@ -146,8 +151,8 @@ After Python is available, copy and run this block once:
 
 ```sh
 mkdir -p /config/eufy-diagnostics-tools
-curl -fL https://raw.githubusercontent.com/mscodemonkey/eufy-mega-security/v0.1.331/eufy_event_gateway/scripts/diagnostic-bundle.py -o /config/eufy-diagnostics-tools/diagnostic-bundle.py
-curl -fL https://raw.githubusercontent.com/mscodemonkey/eufy-mega-security/v0.1.331/eufy_event_gateway/scripts/export-event-image-capture.py -o /config/eufy-diagnostics-tools/export-event-image-capture.py
+curl -fL https://raw.githubusercontent.com/mscodemonkey/eufy-mega-security/v0.1.333/eufy_event_gateway/scripts/diagnostic-bundle.py -o /config/eufy-diagnostics-tools/diagnostic-bundle.py
+curl -fL https://raw.githubusercontent.com/mscodemonkey/eufy-mega-security/v0.1.333/eufy_event_gateway/scripts/export-event-image-capture.py -o /config/eufy-diagnostics-tools/export-event-image-capture.py
 python3 /config/eufy-diagnostics-tools/diagnostic-bundle.py list
 ```
 

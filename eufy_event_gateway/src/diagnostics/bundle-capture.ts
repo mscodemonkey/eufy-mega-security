@@ -58,8 +58,10 @@ export function diagnosticTargets(state: GatewayState) {
   const devices = new Map<string, Pick<CameraState, "serial" | "name" | "model" | "streamSupported"> & { recommendedIssue?: number }>();
   for (const device of [...state.listInventoryDiagnostics(), ...stations, ...state.listSensors(), ...state.listCameras()]) {
     const streamSupported = "streamSupported" in device && device.streamSupported === true;
-    const station = streamSupported && device.stationSerial !== device.serial ? stationModels.get(device.stationSerial) : undefined;
-    const recommendation = station ? guidedRecommendations.find(item => item.camera === device.model && item.homeBase === station) : undefined;
+    const station = "stationSerial" in device && device.stationSerial !== device.serial
+      ? stationModels.get(device.stationSerial) : undefined;
+    const recommendation = station ? guidedRecommendations.find(item => item.camera === device.model && item.homeBase === station
+      && ("deviceType" in item ? "deviceType" in device && device.deviceType === item.deviceType : streamSupported)) : undefined;
     devices.set(device.serial, { serial: device.serial, name: device.name, model: safeCameraModel(device.model),
       streamSupported, ...(recommendation ? { recommendedIssue: recommendation.issue } : {}) });
   }

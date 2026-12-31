@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { GatewayState } from "../src/domain/gateway-state.js";
+import { diagnosticTargets } from "../src/diagnostics/bundle-capture.js";
+import { deviceDecisions } from "../src/diagnostics/device-decisions.js";
 import { MegaClient } from "../src/mega/client.js";
 import { MegaPushReceiver, parsePushEvent, type MegaPushEvent } from "../src/mega/push.js";
 import { PushClient } from "../src/mega/android-push/push-client.js";
@@ -757,6 +759,9 @@ test("shared SoloCam E50 publishes inventory and only station-attributed person 
     assert.equal(identity.battery?.level, 54);
     assert.equal(identity.streamSupported, false);
     assert.equal(identity.motionDetectionEnabled, true);
+    assert.equal(deviceDecisions(f.state, "e50")?.motionDetectionEnabled, true);
+    assert.equal(diagnosticTargets(f.state).find(row => row.serial === "e50")?.recommendedIssue, 839);
+    assert.equal(diagnosticTargets(f.state).find(row => row.serial === "wrong-type")?.recommendedIssue, undefined);
     assert.equal(identity.motionDetectionControlSupported, false);
     assert.deepEqual(identity.supportedDetections, ["person"]);
     assert.equal(f.state.hasCamera("wrong-model"), false);
@@ -785,6 +790,7 @@ test("shared SoloCam E50 publishes inventory and only station-attributed person 
     pollDiscovery(f);
     await settleDiscovery();
     assert.equal(f.state.getCamera("e50").motionDetectionEnabled, null);
+    assert.equal(deviceDecisions(f.state, "e50")?.motionDetectionEnabled, null);
     assert.equal(f.state.getCamera("e50").motionDetectionControlSupported, false);
   } finally { await f.provider.close(); f.state.close(); }
 });

@@ -34,6 +34,9 @@ export function deviceDecisions(state: GatewayState, serial: string) {
       ? "If the platform V2 player opens this device, portrait starts stacked and landscape starts picture-in-picture."
       : sensors.status === "empty" ? "For a non-sensor device, platform V2 starts with a single view." : "unknown",
     streamAvailable: camera?.streamSupported === true,
+    ...(model === "T8180" && type === 315 && topology === "attached" && inventory?.decisionParentModel === "T8030" ? {
+      motionDetectionEnabled: camera?.motionDetectionEnabled ?? null,
+    } : {}),
     operations: capabilities.flatMap(row => row.matrix.map(({ id, family, kind, gatewaySupport, offerable, deviceEvidence }) =>
       ({ id, family, kind, gatewaySupport, offerable, deviceEvidence }))),
   };
