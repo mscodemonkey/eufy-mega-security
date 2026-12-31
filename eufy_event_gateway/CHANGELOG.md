@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.336
+
+- Report the gateway startup point in guided video checks (#1186)
+
 ## 0.1.335
 
 - Add guided diagnostics for T8E00 pan and tilt on HomeBase S1 (T9000). The report captures whether the EMS account owns both devices and whether a live picture appeared in Home Assistant. Owners who have been asked to test and already have direction buttons can also report whether the camera moved. (#635, #1200)
