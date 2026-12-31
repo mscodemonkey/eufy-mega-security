@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.334
+
+- Add HomeBase 3 support for the Wall Light Cam S4 (T86C1), including live view, snapshots, person, pet and vehicle alerts, aggregate motion, and controls for camera power, motion detection and night vision. Standalone use and motion-only alerts remain unverified (#1182).
+- Add a guided Home Assistant HLS report for the T8160-C on HomeBase 3. It records whether the first picture appears, whether video freezes or disappears afterward, and whether audio continues during the gap (#1181, #1198).
+
 ## 0.1.333
 
 - Retry E340 (T8214) event-picture recovery once on an eligible HomeBase connection when the first history page is missing the event record (#626, #1190).
