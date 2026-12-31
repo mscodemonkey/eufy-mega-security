@@ -22,6 +22,13 @@ export const guidedRecommendations = [
     purpose: "A T8171 on HomeBase 3 can start streaming while the screen stays blank. Play the short preview and tell us whether a picture is visible.",
   },
   {
+    issue: 1181,
+    camera: "T8160-C",
+    homeBase: "T8030",
+    title: "Check for a video gap in Home Assistant",
+    purpose: "Check whether video freezes or disappears after the first live picture and whether audio continues during the gap.",
+  },
+  {
     issue: 839,
     camera: "T8180",
     deviceType: 315,

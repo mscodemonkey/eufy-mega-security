@@ -56,6 +56,24 @@ test("evidence recommendations apply to the affected camera and HomeBase pair", 
   assert.equal(targets.find(row => row.model === "T8900")?.recommendedIssue, undefined);
 });
 
+test("the Home Assistant HLS recommendation requires a streaming T8160-C on HomeBase 3", () => {
+  const state = new GatewayState();
+  for (const [serial, model, deviceType] of [["base1", "T8030", 18], ["base2", "T8023", 14]] as const) {
+    state.registerStation(initialHomeBaseState({ serial, name: "Base", model, deviceType, paramTypes: [], reads: {} } as never, false));
+  }
+  for (const [serial, model, stationSerial, streamSupported] of [
+    ["dev1", "T8160-C", "base1", true],
+    ["dev2", "T8160-C", "dev2", true],
+    ["dev3", "T8160-C", "base2", true],
+    ["dev4", "T8160-C", "base1", false],
+    ["dev5", "T8160", "base1", true],
+    ["dev6", "T8160-C", "base3", true],
+  ] as const) {
+    state.registerCamera({ serial, name: "Cam", model, stationSerial, streamSupported, doorbellSupported: false });
+  }
+  assert.deepEqual(diagnosticTargets(state).filter(row => row.recommendedIssue === 1181).map(row => row.serial), ["dev1"]);
+});
+
 test("one metadata projection covers attached and standalone cameras, stations, NVR and sensors without identities", () => {
   const state = fixture();
   assert.equal(diagnosticTargets(state).length, 5);
