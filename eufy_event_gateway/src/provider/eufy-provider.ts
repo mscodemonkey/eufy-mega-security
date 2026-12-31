@@ -319,6 +319,7 @@ export function supportsCameraSiren(
   device: Pick<MegaInventoryDevice, "paramTypes"> & Partial<Pick<MegaInventoryDevice, "serial" | "model" | "deviceType" | "channel" | "adminUserId">>,
   route: Pick<PpcsStreamRoute, "homeBaseAttached"> & Partial<Pick<PpcsStreamRoute, "peer">> | null,
 ): boolean {
+  if (device.model === "T86C1" && device.deviceType === 298) return false;
   if (route?.homeBaseAttached === true) return device.paramTypes.includes(1015);
   return route?.homeBaseAttached === false
     && ((device.model === "T817L" && device.deviceType === 10_031) || (device.model === "T8425" && device.deviceType === 47))
@@ -411,6 +412,9 @@ export function nightVisionModes(
       { value: 1, name: "Infrared" },
       { value: 0, name: "Off" },
     ];
+  }
+  if (device.model === "T86C1" && device.deviceType === 298) {
+    return [{ value: 1, name: "Infrared" }, { value: 2, name: "Spotlight" }];
   }
   const modeZeroName = COLOUR_NIGHT_VISION_MODELS.has(device.model) ? "Colour" : "Off";
   return [
@@ -5397,6 +5401,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         }
       };
       assertDispatchBinding();
+      if (device.model === "T86C1" && device.deviceType === 298 && device.reads.motionDetectionEnabled === undefined) {
+        throw new Error("Wall Light Cam S4 motion control requires a reported setting");
+      }
       if (device.model === "T8171" && !soloCam && !supportsAttachedT8171MotionDetection(
         device, route, isPpcsRouteReady(device, this.#devices, new Set(this.#dskKeys.keys())),
       )) throw new Error("Attached T8171 motion control requires a known HomeBase 3 motion setting");
@@ -5925,10 +5932,18 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       } finally {
         session.close();
       }
-      if (supportsStandaloneC31Presets(device, route, true)) {
+      const wallLightS4 = device.model === "T86C1" && device.deviceType === 298;
+      if (wallLightS4 || supportsStandaloneC31Presets(device, route, true)) {
         this.#invalidateLiveReads(serial, ["nightVisionMode", "autoNightVisionEnabled"]);
       }
       for (let attempt = 0; attempt < 12; attempt += 1) {
+        if (wallLightS4) {
+          const observed = await this.#refreshInventoryReads(true, false, "observed");
+          const refreshed = this.#confirmedCameraInventoryRead(observed, device, peer, "nightVisionMode", mode);
+          if (refreshed) return this.#cameraIdentity(refreshed);
+          await delay(2_000);
+          continue;
+        }
         if (autoNightVision) await this.refreshStation(peer.serial);
         else await this.#refreshInventoryReads();
         const refreshed = this.#devices.get(serial);
@@ -6867,7 +6882,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
    */
   #confirmedCameraInventoryRead(
     observed: readonly MegaInventoryDevice[], device: MegaInventoryDevice, peer: MegaInventoryDevice,
-    field: "enabled" | "motionDetectionEnabled", value: boolean,
+    field: "enabled" | "motionDetectionEnabled" | "nightVisionMode", value: boolean | number,
   ): MegaInventoryDevice | undefined {
     const current = this.#devices.get(device.serial);
     const currentPeer = this.#devices.get(peer.serial);
@@ -9407,6 +9422,7 @@ export function isSupportedMegaCamera(device: Pick<MegaInventoryDevice, "categor
  * connection. An unresolved parent leaves the route unavailable. The T8420X
  * cannot use a storage association as its live peer. Its HomeBase 3 route also
  * requires an uncontested channel, including claims from devices without streaming support.
+ * The Wall Light Cam S4 also requires an uncontested child channel on HomeBase 3.
  */
 export function ppcsStreamRoute(
   device: MegaInventoryDevice,
@@ -9416,6 +9432,10 @@ export function ppcsStreamRoute(
   if (isE21(device) && (device.parentSerial !== device.serial || device.channel !== 0)) return null;
   const route = resolveDeviceRoute(device, devicesBySerial);
   if (usesT8420XHomeBase3Route(device, route) && hasOtherHomeBaseChannelClaim(device, devicesBySerial)) return null;
+  if (device.model === "T86C1" && device.deviceType === 298 && (!route?.homeBaseAttached
+    || route.peer.model !== "T8030" || route.peer.deviceType !== 18 || route.peer.category !== "eufy_security"
+    || device.channel === null || !Number.isInteger(device.channel) || device.channel < 0 || device.channel > 31
+    || hasOtherHomeBaseChannelClaim(device, devicesBySerial))) return null;
   if (isT8442Camera(device) && (!route?.homeBaseAttached || route.peer.model !== "T8030" || route.peer.deviceType !== 18
     || route.peer.category !== "eufy_security" || !device.adminUserId || route.peer.adminUserId !== device.adminUserId
     || device.channel === null || !Number.isInteger(device.channel) || device.channel < 0 || device.channel > 31)) return null;

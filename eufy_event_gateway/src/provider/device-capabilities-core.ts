@@ -118,7 +118,7 @@ export function cameraDetectionKinds(
     // An empty list creates no sensors. Leaving it out would create all of them.
     // Motion stays listed because gateway state turns it on for person and pet.
     return isSupportedCameraType(device) && homeBaseAttached === true && peer?.category === "eufy_security"
-      && peer.model === "T8030" && peer.deviceType === 18 ? ["motion", "person", "pet"] : [];
+      && peer.model === "T8030" && peer.deviceType === 18 ? ["motion", "person", "pet", "vehicle"] : [];
   }
   if (isT8442Camera(device)) {
     if (homeBaseAttached === true) return ["motion", "person", "pet", "vehicle", "sound"];

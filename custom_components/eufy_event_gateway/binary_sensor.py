@@ -71,6 +71,7 @@ async def async_setup_entry(
     coordinator = entry.runtime_data.coordinator
     registry = er.async_get(hass)
     known_cameras: set[str] = set()
+    added_detections: dict[str, set[str]] = {}
     known_stations: set[str] = set()
     known_sensors: set[str] = set()
     known_read_only_locks: set[str] = set()
@@ -94,7 +95,8 @@ async def async_setup_entry(
                 EufyReportedLockState(coordinator, serial)
                 for serial in sorted(read_only_locks)
             ])
-        for serial, camera in coordinator.cameras.items():
+        entities = []
+        for serial, camera in sorted(coordinator.cameras.items()):
             if camera.get("careMonitor") is True:
                 continue
             supported = camera.get("supportedDetections")
@@ -102,10 +104,15 @@ async def async_setup_entry(
             if serial not in applied_profiles or applied_profiles[serial] != profile:
                 sync_detection_registry(registry, entry.entry_id, serial, supported)
                 applied_profiles[serial] = profile
+            added = added_detections.setdefault(serial, set())
+            for kind in DETECTION_KINDS:
+                if kind not in added and (profile is None or kind in profile):
+                    added.add(kind)
+                    entities.append(EufyDetectionSensor(coordinator, serial, kind))
+
         serials = set(coordinator.cameras) - known_cameras
         if serials:
             known_cameras.update(serials)
-            entities = []
             for serial in sorted(serials):
                 if not coordinator.cameras[serial].get("doorbellSupported"):
                     stale_entity_id = registry.async_get_entity_id(
@@ -113,12 +120,6 @@ async def async_setup_entry(
                     )
                     if stale_entity_id:
                         registry.async_remove(stale_entity_id)
-                supported = coordinator.cameras[serial].get("supportedDetections")
-                kinds = DETECTION_KINDS
-                entities.extend(
-                    EufyDetectionSensor(coordinator, serial, kind)
-                    for kind in kinds if not isinstance(supported, list) or kind in supported
-                )
                 if coordinator.cameras[serial].get("doorbellSupported"):
                     entities.append(
                         EufyDetectionSensor(coordinator, serial, "doorbell")
@@ -126,6 +127,7 @@ async def async_setup_entry(
                 battery = coordinator.cameras[serial].get("battery") or {}
                 if "charging" in battery.get("supported", []):
                     entities.append(EufyCameraChargingSensor(coordinator, serial))
+        if entities:
             async_add_entities(entities)
 
         station_serials = set(coordinator.stations) - known_stations

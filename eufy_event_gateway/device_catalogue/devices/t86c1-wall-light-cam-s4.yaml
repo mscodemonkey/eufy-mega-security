@@ -50,3 +50,44 @@ capabilities:
           tested_on: 2026-12-29
           tested_by: mikeaveli007
           notes: A pet in view sent event 3106 three times, and each one turned on the Home Assistant pet sensor.
+    vehicle:
+      connections:
+        T8030:
+          status: tested
+          tested_on: 2026-12-31
+          tested_by: mikeaveli007
+          notes: A real vehicle alert activated the Home Assistant Vehicle sensor and produced a matching event picture and HomeBase record.
+  controls:
+    enabled:
+      read:
+        parameter: 1035
+      write:
+        command: 1035
+      connections:
+        T8030:
+          status: reported
+          tested_by: mikeaveli007
+          notes: Turning the camera off and back on in Home Assistant matched the Eufy app.
+    motion_detection:
+      read:
+        parameter: 1011
+      write:
+        command: 1011
+      connections:
+        T8030:
+          status: reported
+          tested_by: mikeaveli007
+          notes: Off and on matched the Eufy app. Fresh inventory confirmed each change after the acknowledgement timed out.
+    night_vision:
+      read:
+        parameter: 1277
+      write:
+        command: 1277
+      connections:
+        T8030:
+          status: reported
+          tested_by: mikeaveli007
+          notes: Infrared and Spotlight matched the Eufy app.
+      values:
+        "1": "Infrared"
+        "2": "Spotlight"
