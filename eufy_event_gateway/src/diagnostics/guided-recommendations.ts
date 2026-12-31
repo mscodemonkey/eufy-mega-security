@@ -36,4 +36,13 @@ export const guidedRecommendations = [
     purpose: "Check the last motion setting EMS received. You can also report whether your shared account can play a recording or change the setting in the Eufy app.",
     title: "Check E50 recording and motion access",
   },
+  {
+    issue: 635,
+    camera: "T8E00",
+    deviceType: 301,
+    homeBase: "T9000",
+    homeBaseType: 27,
+    title: "Check pan and tilt on HomeBase S1",
+    purpose: "Use the existing EMS account and the usual live view in Home Assistant. Report whether that account owns both devices and whether the live picture appears.",
+  },
 ] as const;

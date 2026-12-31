@@ -26,6 +26,7 @@ export function deviceDecisions(state: GatewayState, serial: string) {
     topology, predictedStartRequest: liveHandler ? inventory?.referenceStartRequest ?? "unresolved" : "unresolved", parentModel: inventory?.decisionParentModel ?? null,
     firmware: inventory?.decisionFirmware ?? null,
     parentFirmware: inventory?.decisionParentFirmware ?? null,
+    parentDeviceType: inventory?.decisionParentType ?? null,
     referenceSnapshot: "2026-11-19", androidReference: reference ?? null,
     referenceOperations: referenceOperations(reference?.resolvedOperations ?? []),
     liveHandler: liveHandler ?? "unresolved", sensorInventory: sensors,

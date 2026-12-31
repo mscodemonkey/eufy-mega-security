@@ -9344,7 +9344,7 @@ function compareFirmware(value: string, minimum: readonly number[]): number {
 
 /** Explain camera filtering decisions without exposing raw cloud payloads. */
 export function inventoryDiagnostics(devices: readonly MegaInventoryDevice[]): InventoryDiagnostic[] {
-  const models = new Map(devices.map(device => [device.serial, device.model]));
+  const parents = new Map(devices.map(device => [device.serial, device]));
   return devices.map((device) => ({
     serial: device.serial,
     name: device.name,
@@ -9352,7 +9352,10 @@ export function inventoryDiagnostics(devices: readonly MegaInventoryDevice[]): I
     ...(device.sensorInventory ? { sensorInventory: device.sensorInventory } : {}),
     decisionTopology: !device.parentSerial ? "unknown" : device.parentSerial === device.serial ? "direct" : "attached",
     ...(device.parentSerial && device.parentSerial !== device.serial
-      ? { decisionParentModel: safeCameraModel(models.get(device.parentSerial) ?? "") } : {}),
+      ? {
+          decisionParentModel: safeCameraModel(parents.get(device.parentSerial)?.model ?? ""),
+          decisionParentType: parents.get(device.parentSerial)?.deviceType ?? null,
+        } : {}),
     ...(device.firmware && /^\d+(?:\.\d+){1,4}$/.test(device.firmware) ? { decisionFirmware: device.firmware } : {}),
     ...(device.referenceParentFirmware ? { decisionParentFirmware: device.referenceParentFirmware } : {}),
     ...(device.referenceStartRequest ? { referenceStartRequest: device.referenceStartRequest } : {}),
