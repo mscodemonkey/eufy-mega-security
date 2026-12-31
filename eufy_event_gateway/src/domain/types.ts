@@ -938,6 +938,9 @@ export interface StreamDiagnostic {
   /** Transient provider source identity, renumbered within each private capture. */
   readonly sourceAttempt?: number;
   readonly startupBoundary?: StreamStartupBoundary;
+
+  /** A known station-side wait expiry, without inferring which camera-side step timed out. */
+  readonly stationWaitTimedOut?: boolean;
   readonly frameKinds?: readonly StreamFrameKind[];
 
   /** Exact S330 source-local observations, sampled through the consented private capture. */

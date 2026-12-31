@@ -19,6 +19,7 @@ import type { LiveStreamManager } from "../src/stream/live-stream-manager.js";
 import { guidedDiagnosticsPanel, guidedDiagnosticsScript } from "../src/diagnostics/guided-page.js";
 import { diagnosticTargets } from "../src/diagnostics/bundle-capture.js";
 import { deviceDecisions } from "../src/diagnostics/device-decisions.js";
+import { createLogger } from "../src/logging.js";
 import { inventoryDiagnostics } from "../src/provider/eufy-provider.js";
 import { parseMegaInventory } from "../src/provider/inventory-normalization.js";
 
@@ -110,6 +111,7 @@ test("a live preview needs an explicit observation and never enters the report",
   };
   const target = { name: "Camera label", serial: "dev2", model: "T8171", streamSupported: true, recommendedIssue: 1039 };
   let views = ["default"], calls = 0;
+  let startupFailure: string | null = null;
   const api = async () => ({ json: async () => ({ model: "T8171", firmware: "1.2.3", topology: "attached",
     parentModel: "T8030", parentFirmware: "3.4.5", views, extra: "unknown content" }) });
   const readPreview = async (selection: string, signal: AbortSignal, guided: boolean) => {
@@ -117,7 +119,8 @@ test("a live preview needs an explicit observation and never enters the report",
     assert.equal(signal.aborted, false);
     assert.equal(guided, true);
     calls++;
-    return new Blob(["fixture-content"], { type: "video/mp4" });
+    if (startupFailure) throw Object.assign(Error("preview failed"), { startup: startupFailure });
+    return { clip: new Blob(["fixture-content"], { type: "video/mp4" }), startup: "output" };
   };
   const run = new Function("el", "action", "api", "targets", "window", "readDiagnosticPreview", "document",
     guidedDiagnosticsScript() + "\nreturn { guidedSelect, guidedRun, guidedPictureObservation, guidedInvalidate, guidedSwitchMode };")(
@@ -167,7 +170,8 @@ test("a live preview needs an explicit observation and never enters the report",
   assert.equal(report.device.homebase_model, "T8030");
   const { preview_wait_ms: wait, ...finding } = report.checks[1];
   assert.ok(Number.isInteger(wait) && wait >= 0);
-  assert.deepEqual(finding, { check: "live_picture", evidence: "live_preview", observation: "unknown", outcome: "inconclusive" });
+  assert.deepEqual(finding, { check: "live_picture", evidence: "live_preview", observation: "unknown",
+    outcome: "inconclusive", gateway_startup_boundary: "output" });
   assert.doesNotMatch(preview, /dev2|Camera label|fixture-content|blob:|unknown content/);
   run.guidedInvalidate();
   assert.equal(element("guided-video").hidden, true);
@@ -179,6 +183,13 @@ test("a live preview needs an explicit observation and never enters the report",
   await run.guidedRun(true);
   assert.equal(calls, 1);
   assert.equal(JSON.parse(element("guided-report").textContent).checks[1].outcome, "skipped");
+  views = ["default"];
+  startupFailure = "station-wait-timeout";
+  await run.guidedRun(false);
+  assert.equal(JSON.parse(element("guided-report").textContent).checks[1].gateway_startup_boundary, startupFailure);
+  startupFailure = "fixture-private-value";
+  await run.guidedRun(false);
+  assert.doesNotMatch(element("guided-report").textContent, /fixture-private-value|gateway_startup_boundary/);
 });
 
 test("the S1 guide requires the exact inventory pairing, even without a live route", () => {
@@ -383,7 +394,7 @@ test("the S1 guide records pan and tilt in Recommended and keeps Requested live 
     assert.equal(signal.aborted, false);
     assert.equal(guided, true);
     previews++;
-    return new Blob(["fixture preview"], { type: "video/mp4" });
+    return { clip: new Blob(["fixture preview"], { type: "video/mp4" }), startup: "output" };
   };
   const bind = (id: string, handler: Handler) => { el(id).onclick = handler; };
   new Function("el", "action", "api", "targets", "window", "readDiagnosticPreview", "document",
@@ -482,6 +493,7 @@ test("the S1 guide records pan and tilt in Recommended and keeps Requested live 
   assert.equal(live.checks.length, 2);
   assert.equal(live.checks[1].check, "live_picture");
   assert.equal(live.checks[1].observation, "visible");
+  assert.equal(live.checks[1].gateway_startup_boundary, "output");
   await el("guided-download").onclick!();
   assert.deepEqual(downloads, ["ems-device-diagnostics-issue-308.json"]);
   el("guided-evidence").onclick!();
@@ -578,12 +590,61 @@ test("the guided endpoint requires auth and aborts a private three-second record
     void pending.catch(() => undefined);
     await opened;
     assert.deepEqual(captures[0]?.slice(0, 4), ["dev3", 3, 20_000, true]);
-    assert.deepEqual(captures[0]?.[5], { maximumRecordingBytes: 8_000_000 });
+    assert.equal(captures[0]?.[5]?.maximumRecordingBytes, 8_000_000);
     client.abort();
     await assert.rejects(pending);
     await closed;
   } finally {
     client.abort();
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+
+test("a failed guided preview exports only the local startup boundary of its exclusive attempt", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ems-guided-boundary-"));
+  const state = new GatewayState();
+  state.registerCamera({ serial: "dev5", name: "Fixture", model: "T8210", stationSerial: "base",
+    streamSupported: true, doorbellSupported: false });
+  let active = false;
+  let accepted = true;
+  const streams = {
+    async recordClip(...parameters: Parameters<LiveStreamManager["recordClip"]>) {
+      const observe = parameters[5]?.onPrivateTrial;
+      if (accepted) {
+        observe?.(true);
+        active = true;
+        createLogger("provider").warn("camera_stream_start_failed", "Synthetic failure");
+        active = false;
+        observe?.(false);
+      }
+      throw Error("Synthetic failure");
+    },
+  } as unknown as LiveStreamManager;
+  const provider = {
+    streamDiagnostic(serial: string) {
+      assert.equal(serial, "dev5");
+      return active ? { startupBoundary: "start-acknowledged-no-video", stationWaitTimedOut: true,
+        privateField: "private-fixture-value" } : null;
+    },
+  } as unknown as CameraProvider;
+  const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture" },
+    state, new SnapshotStore(directory), streams, provider, null);
+  try {
+    await server.listen();
+    const url = `http://127.0.0.1:${server.port}/api/cameras/dev5/record.mp4`;
+    const request = { method: "POST", headers: { authorization: "Bearer fixture", "content-type": "application/json" },
+      body: JSON.stringify({ duration: 3, diagnostic: true }) };
+    const observed = await fetch(url, request);
+    assert.equal(observed.status, 409);
+    assert.equal(observed.headers.get("X-EMS-Startup-Boundary"), "station-wait-timeout");
+    assert.deepEqual(await observed.json(), { stage: "preview_unavailable" });
+    accepted = false;
+    const refused = await fetch(url, request);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.headers.has("X-EMS-Startup-Boundary"), false);
+  } finally {
     await server.close();
     await rm(directory, { recursive: true, force: true });
   }

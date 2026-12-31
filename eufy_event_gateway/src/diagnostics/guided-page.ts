@@ -164,7 +164,7 @@ export function guidedDiagnosticsScript(): string {
 const guidedGatewayVersion = ${JSON.stringify(version)};
 const guidedRecommendations = ${JSON.stringify(guidedRecommendations)};
 let guidedSelected = null, guidedReport = null, guidedMode = 'recommended';
-let guidedJob = null, guidedPreview = null, guidedPreviewWait = null;
+let guidedJob = null, guidedPreview = null, guidedPreviewWait = null, guidedStartup = null;
 function guidedIssueNumber(raw) {
   const text = raw.trim();
   if(!text) return null;
@@ -186,6 +186,7 @@ function guidedVersion(raw) {
 function guidedClearVideo() {
   const video = el('guided-video');
   guidedPreviewWait = null;
+  guidedStartup = null;
   video.hidden = true;
   el('guided-observation').hidden = true;
   if(guidedPreview) {
@@ -352,10 +353,15 @@ function guidedShowReport() {
   el('guided-subject').textContent = issue ? 'EMS diagnostics for #' + issue : 'EMS diagnostics';
   el('guided-export').hidden = false;
 }
+function guidedStartupEvidence(value) {
+  return ['lookup', 'start-not-sent', 'start-unacknowledged', 'start-acknowledged-no-video',
+    'station-wait-timeout', 'start-rejected-low-power', 'video-without-output', 'output', 'unknown'].includes(value)
+    ? { gateway_startup_boundary: value } : {};
+}
 function guidedPictureObservation(observation) {
   if(!guidedReport || !guidedPreview || el('guided-observation').hidden) return;
   guidedReport.checks.push({ check: 'live_picture', evidence: 'live_preview', observation,
-    preview_wait_ms: guidedPreviewWait,
+    preview_wait_ms: guidedPreviewWait, ...guidedStartupEvidence(guidedStartup),
     outcome: observation === 'visible' ? 'passed' : observation === 'not_visible' ? 'failed' : 'inconclusive' });
   el('guided-observation').hidden = true;
   el('guided-result').textContent = observation === 'visible' ? 'You confirmed a picture in the short preview.'
@@ -492,10 +498,11 @@ async function guidedRun(skip) {
       el('guided-result').textContent = 'Opening a short live preview…';
       const started = performance.now();
       try {
-        const clip = await readDiagnosticPreview(target.serial, job.signal, true);
+        const { clip, startup } = await readDiagnosticPreview(target.serial, job.signal, true);
         if(guidedJob !== job) return;
         if(!clip.size || clip.type !== 'video/mp4') throw Error('Missing preview');
         guidedPreviewWait = Math.round(performance.now() - started);
+        guidedStartup = startup;
         guidedPreview = URL.createObjectURL(clip);
         const video = el('guided-video');
         video.src = guidedPreview;
@@ -507,7 +514,7 @@ async function guidedRun(skip) {
         if(guidedJob !== job) return;
         guidedReport.checks.push({ check: 'live_picture', outcome: 'unavailable',
           evidence: job.signal.aborted || error?.name === 'TimeoutError' ? 'timeout' : 'preview_unavailable',
-          preview_wait_ms: Math.round(performance.now() - started) });
+          preview_wait_ms: Math.round(performance.now() - started), ...guidedStartupEvidence(error?.startup) });
       }
     } else {
       guidedReport.checks.push({ check: 'live_picture', outcome: skip ? 'skipped' : 'unavailable',

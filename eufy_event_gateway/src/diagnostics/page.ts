@@ -219,9 +219,13 @@ async function readDiagnosticPreview(target, signal, guided = false) {
     method: 'POST', body: JSON.stringify(guided ? { duration: 3, diagnostic: true } : { duration: 3 }),
     signal, cache: 'no-store'
   });
-  if(guided && result.status === 504) throw new DOMException('Preview timed out', 'TimeoutError');
-  if(!result.ok) throw Error('Preview returned HTTP ' + result.status);
-  return await result.blob();
+  const startup = result.headers.get('X-EMS-Startup-Boundary');
+  if(guided && result.status === 504) {
+    throw Object.assign(new DOMException('Preview timed out', 'TimeoutError'), { startup });
+  }
+  if(!result.ok) throw Object.assign(Error('Preview returned HTTP ' + result.status), { startup });
+  const clip = await result.blob();
+  return guided ? { clip, startup } : clip;
 }
 el('raw-history-status').onclick = async () => {
   try { el('raw-history-result').textContent = JSON.stringify(await (await api('raw-history')).json(), null, 2); }
