@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.335
+
+- Add guided diagnostics for T8E00 pan and tilt on HomeBase S1 (T9000). The report captures whether the EMS account owns both devices and whether a live picture appeared in Home Assistant. Owners who have been asked to test and already have direction buttons can also report whether the camera moved. (#635, #1200)
+- Extend HomeBase S1 regression tests to cover configured guard mode reporting from inventory and rejection of a guard-mode write through the gateway API before contacting the HomeBase. (#628, #1201)
+
 ## 0.1.334
 
 - Add HomeBase 3 support for the Wall Light Cam S4 (T86C1), including live view, snapshots, person, pet and vehicle alerts, aggregate motion, and controls for camera power, motion detection and night vision. Standalone use and motion-only alerts remain unverified (#1182).
