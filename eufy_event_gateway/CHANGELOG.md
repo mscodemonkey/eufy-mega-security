@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.336
+
+- Report how far the gateway got when opening a guided live preview, including timeouts where startup details are available (#1186).
+- Use the same standalone live-view request for cameras reported as `t8422` or `T8422` (#1205).
+- Strengthen the cloud recording regression test to verify that every frame decodes at 1280×720 when the source resolution changes (#1206).
+
 ## 0.1.335
 
 - Add guided diagnostics for T8E00 pan and tilt on HomeBase S1 (T9000). The report captures whether the EMS account owns both devices and whether a live picture appeared in Home Assistant. Owners who have been asked to test and already have direction buttons can also report whether the camera moved. (#635, #1200)
