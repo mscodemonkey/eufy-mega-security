@@ -1,8 +1,7 @@
 /**
- * Verifies attached-camera media restart boundaries for the PPCS transport.
- *
- * The session owns the UDP protocol; this test guards the time-based policy
- * that prevents a healthy HomeBase stream being reset by its own heartbeat.
+ * Verifies PPCS request bodies and media restart boundaries with synthetic inputs.
+ * The provider supplies inventory and routing facts, and the PPCS session owns
+ * UDP delivery. These checks exercise request shapes and policy without a live peer.
  */
 import assert from "node:assert/strict";
 import { createCipheriv, createDecipheriv, createECDH, createHmac } from "node:crypto";
@@ -63,6 +62,7 @@ import {
   ppcsCandidatePorts,
   ppcsLocalLookupTargets,
 } from "../src/stream/ppcs-lookup.js";
+import { isSupportedMegaCamera, parseMegaInventory, ppcsStreamRoute } from "../src/provider/eufy-provider.js";
 
 test("builds the two PPCS cloud lookup variants", () => {
   const did = "EUPRCAM-000000-XXXXX";
@@ -277,11 +277,30 @@ test("omits the optional extension only from the exact standalone T8422 and T842
   for (const model of ["T8422", "T8423"]) {
     assert.deepEqual(JSON.parse(buildStandaloneLiveStartValue(model, 4, "test-account", "test-modulus", timestamp)), expected);
   }
-  for (const model of ["T817L", "T8171", "T8410", "T8422X", "T8423X", ""]) {
+  for (const model of ["T817L", "T8171", "T8410", "T8422X", "t8422x", "T8422S", "t8422s", "T8423X", "t8423", ""]) {
     assert.deepEqual(JSON.parse(buildStandaloneLiveStartValue(model, 4, "test-account", "test-modulus", timestamp)), {
       ...expected, data: { ...expected.data, extValue: 1000 },
     });
   }
+});
+
+test("lowercase type-37 inventory produces the same standalone live request as uppercase T8422", () => {
+  const values = ["t8422", "T8422"].map(model => {
+    const [device] = parseMegaInventory({ devices: [{
+      device_sn: "cam1", device_model: model,
+      device_type: 37, category: "eufy_security", device_channel: 0,
+    }] });
+    assert.ok(device);
+    assert.equal(device.model, model);
+    assert.equal(isSupportedMegaCamera(device), true);
+    assert.deepEqual(ppcsStreamRoute(device, new Map([[device.serial, device]])), {
+      peer: device, homeBaseAttached: false,
+    });
+    assert.ok(device.channel === 0);
+    return buildStandaloneLiveStartValue(device.model, device.channel, "test-account", "test-modulus", 1_791_644_400_000);
+  });
+
+  assert.equal(values[0], values[1]);
 });
 
 test("the T8420X live start matches the app's single_no_ext recipe exactly", () => {
@@ -522,6 +541,14 @@ test("builds distinct HomeBase start and stop media envelopes", () => {
       streamtype: 2,
     },
   });
+  for (const cameraModel of ["T8422", "t8422"]) {
+    const route = { cameraModel, cameraDeviceType: 37, stationModel: "T8030", stationDeviceType: 18, homeBaseAttached: true };
+    assert.equal(usesT8420XAttachedMediaProfile(route), false);
+    assert.deepEqual(
+      buildAttachedMediaControlValue(1003, 4, "account-owner", "public-key", route),
+      buildAttachedMediaControlValue(1003, 4, "account-owner", "public-key"),
+    );
+  }
   assert.deepEqual(JSON.parse(buildAttachedMediaControlValue(1004, 4, "account-owner").toString()), {
     account_id: "account-owner",
     cmd: 1004,
