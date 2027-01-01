@@ -212,6 +212,18 @@ export class GatewayServer {
       const serial = typeof body.target === "string" ? body.target : "";
       const report = deviceDecisions(this.state, serial);
       if (!report) return json(response, 404, { error: "Select a discovered device" });
+      if (body.check === "s340-inventory") {
+        const { model, deviceType, topology, parentModel, parentDeviceType, viewMode, sensorInventory } = report;
+        if (model !== "T8170" || deviceType !== 48 || topology !== "attached"
+          || parentModel !== "T8030" || parentDeviceType !== 18) {
+          return json(response, 409, { error: "Select a SoloCam S340 attached to HomeBase 3" });
+        }
+        const viewModeStatus = viewMode === "single" || viewMode === "dual" ? "valid"
+          : viewMode === "missing" || viewMode === "unknown" ? "absent" : "unusable";
+        const sensorStatus = sensorInventory.status === "reported" ? "valid"
+          : sensorInventory.status === "missing" ? "absent" : "unusable";
+        return json(response, 200, { model, deviceType, topology, parentModel, parentDeviceType, viewModeStatus, sensorStatus });
+      }
       return json(response, 200, { ...report, views: [
         ...(report.streamAvailable ? ["default"] : []),
         ...(this.provider.mainLensViewAdmitted?.(serial) ? ["main"] : []),
