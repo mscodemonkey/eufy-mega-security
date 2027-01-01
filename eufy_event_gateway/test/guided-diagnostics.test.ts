@@ -192,6 +192,125 @@ test("a live preview needs an explicit observation and never enters the report",
   assert.doesNotMatch(element("guided-report").textContent, /fixture-private-value|gateway_startup_boundary/);
 });
 
+test("the S340 guide classifies cached metadata only for the exact HomeBase 3 pairing", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ems-s340-guide-"));
+  const state = new GatewayState();
+  const camera = { device_sn: "cam1", device_name: "Fixture camera label",
+    device_model: "T8170", device_type: 48, parent_sn: "hb1" };
+  const base = { device_sn: "hb1", device_model: "T8030", device_type: 18 };
+  const setInventory = (devices: object[]) => state.updateInventoryDiagnostics(inventoryDiagnostics(parseMegaInventory({ devices })));
+  const recommended = () => diagnosticTargets(state).filter(row => row.recommendedIssue === 719);
+  const elements = new Map<string, {
+    value: string; textContent: string; hidden: boolean; addEventListener: () => void; scrollIntoView: () => void;
+  }>();
+  const el = (id: string) => {
+    if (!elements.has(id)) elements.set(id, { value: "", textContent: "", hidden: true, addEventListener() {}, scrollIntoView() {} });
+    return elements.get(id)!;
+  };
+  const view = (param_value: unknown) => ({ param_type: 6243, param_value });
+  const sensors = (param_value: unknown) => ({ param_type: "9240", param_value });
+  const provider = {
+    mainLensViewAdmitted() { assert.fail("Inventory check queried lens admission"); },
+    nvrSharedLensViewsAdmitted() { assert.fail("Inventory check queried lens admission"); },
+  } as unknown as CameraProvider;
+  const server = new GatewayServer({ ...loadConfig({}), port: 0, apiToken: "fixture" },
+    state, new SnapshotStore(directory), {} as LiveStreamManager, provider, null);
+  try {
+    await server.listen();
+    const url = `http://127.0.0.1:${server.port}/api/diagnostics/`;
+    const body = { target: camera.device_sn, check: "s340-inventory" };
+    const request = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+    const authorized = { ...request, headers: { ...request.headers, authorization: "Bearer fixture" } };
+    setInventory([camera, base]);
+    assert.equal((await fetch(url + "bundle/device-decisions", request)).status, 401);
+    const [target] = recommended();
+    assert.ok(target);
+    assert.equal(target.serial, camera.device_sn);
+    assert.equal(target.streamSupported, false);
+    const responses: unknown[] = [];
+    const api = async (path: string, method: string, selection: unknown, signal: AbortSignal, guided: boolean) => {
+      assert.equal(path, "bundle/device-decisions");
+      assert.equal(method, "POST");
+      assert.deepEqual(selection, body);
+      assert.equal(guided, true);
+      const response = await fetch(url + path, { ...authorized, signal });
+      if (!response.ok) throw Error(`Unexpected HTTP ${response.status}`);
+      const data: unknown = await response.json();
+      responses.push(data);
+      return { json: async () => data };
+    };
+    let previews = 0;
+    const preview = () => { previews++; throw Error("Unexpected preview"); };
+    const actions = new Map<string, () => void>();
+    const downloads: Blob[] = [];
+    const ui = new Function("el", "action", "api", "window", "readDiagnosticPreview", "URL", "document",
+      guidedDiagnosticsScript() + "\nreturn { guidedSelect, guidedRun };")(
+      el, (id: string, handler: () => void) => actions.set(id, handler), api, { addEventListener() {} }, preview,
+      { createObjectURL(blob: Blob) { downloads.push(blob); return "blob:fixture"; }, revokeObjectURL() {} },
+      { createElement: () => ({ click() {} }) },
+    ) as { guidedSelect: (selected: typeof target) => void; guidedRun: (skip: boolean) => Promise<void> };
+    ui.guidedSelect(target);
+    assert.equal(el("guided-test").hidden, false);
+    assert.equal(el("guided-skip").hidden, true);
+    assert.equal(el("guided-issue").value, "#719");
+    await ui.guidedRun(true);
+    assert.equal(responses.length, 0);
+    assert.equal(el("guided-export").hidden, true);
+
+    const cases = [
+      [[], "absent", "absent", "unavailable", "unavailable"],
+      [[view(0), sensors("[]")], "valid", "unusable", "passed", "failed"],
+      [[view(0), sensors([{}])], "valid", "unusable", "passed", "failed"],
+      [[view("fixture raw mode"), sensors([{ id: 201, type: 202 }])], "unusable", "valid", "failed", "passed"],
+      [[view("12"), view(12), sensors("fixture raw descriptors")], "unusable", "unusable", "failed", "failed"],
+      [[view("12")], "valid", "absent", "passed", "unavailable"],
+    ] as const;
+    for (const [params, viewModeStatus, sensorStatus, viewOutcome, sensorOutcome] of cases) {
+      setInventory([{ ...camera, params }, base]);
+      await ui.guidedRun(false);
+      assert.deepEqual(responses.at(-1), { model: "T8170", deviceType: 48, topology: "attached",
+        parentModel: "T8030", parentDeviceType: 18, viewModeStatus, sensorStatus });
+      assert.equal(el("guided-export").hidden, false);
+      assert.equal(el("guided-video").hidden, true);
+      actions.get("guided-download")!();
+      const download = downloads.pop();
+      assert.ok(download);
+      const text = await download.text();
+      assert.equal(text, el("guided-report").textContent);
+      const report = JSON.parse(text);
+      assert.equal(report.issue_number, 719);
+      assert.deepEqual(report.device, { model: "T8170", firmware: null, topology: "attached",
+        homebase_model: "T8030", homebase_firmware: null });
+      assert.deepEqual(report.checks, [
+        { check: "gateway_inventory", outcome: "passed", evidence: "local_inventory" },
+        { check: "s340_view_mode", evidence: "local_inventory", observation: viewModeStatus, outcome: viewOutcome },
+        { check: "s340_sensor_metadata", evidence: "local_inventory", observation: sensorStatus, outcome: sensorOutcome },
+      ]);
+      assert.ok(!text.includes(camera.device_sn) && !text.includes(base.device_sn));
+      assert.doesNotMatch(text, /Fixture camera label|fixture raw/);
+    }
+    assert.equal(responses.length, cases.length);
+    for (const devices of [
+      [camera, { ...base, device_sn: "hb2" }],
+      [camera, { ...base, device_model: "T9000" }],
+      [camera, { ...base, device_type: 27 }],
+      [{ ...camera, device_model: "T8170E" }, base],
+      [{ ...camera, device_type: 49 }, base],
+      [{ ...camera, parent_sn: camera.device_sn }, base],
+    ]) {
+      setInventory(devices);
+      assert.deepEqual(recommended(), []);
+      assert.equal((await fetch(url + "bundle/device-decisions", authorized)).status, 409);
+    }
+    await ui.guidedRun(false);
+    assert.equal(el("guided-export").hidden, true);
+    assert.equal(previews, 0);
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("the S1 guide requires the exact inventory pairing, even without a live route", () => {
   const state = new GatewayState();
   const cam = { device_sn: "cam1", device_model: "T8E00",

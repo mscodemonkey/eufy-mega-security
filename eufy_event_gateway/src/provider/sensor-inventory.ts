@@ -23,6 +23,7 @@ export function sensorInventory(params: unknown): SensorInventory {
   const sensors = [];
   for (const entry of value) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) return { status: "invalid" };
+    if (!Object.hasOwn(entry, "id") && !Object.hasOwn(entry, "type")) return { status: "invalid" };
     const { id = 0, type = 0 } = entry;
     if (![id, type].every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return { status: "invalid" };
     sensors.push({ id, type });

@@ -222,7 +222,8 @@ function guidedIsE50(target) {
 }
 function guidedRecommendedCheck(target) {
   const recommendation = guidedRecommendation(target);
-  return recommendation && (target.streamSupported || guidedIsE50(target) || recommendation.issue === 635);
+  return recommendation && (target.streamSupported || guidedIsE50(target)
+    || recommendation.issue === 635 || recommendation.issue === 719);
 }
 function guidedUpdatePanFields() {
   const owner = el('guided-pan-account').value === 'owner' && el('guided-pan-picture').value === 'visible';
@@ -256,6 +257,7 @@ function guidedSelect(target) {
   const recommendation = guidedMode === 'recommended' || e50 ? guidedRecommendation(target) : undefined;
   const hls = recommendation?.issue === 1181;
   const pan = recommendation?.issue === 635;
+  const s340 = recommendation?.issue === 719;
   el('guided-pan').hidden = !canRun || !pan;
   el('guided-pan-account').value = '';
   el('guided-pan-picture').value = '';
@@ -267,13 +269,14 @@ function guidedSelect(target) {
   el('guided-e50-recording').value = 'skipped';
   el('guided-e50-motion').value = 'skipped';
   el('guided-run').textContent = hls ? 'Review Home Assistant live view report'
+    : s340 ? 'Check inventory metadata'
     : e50 || pan ? 'Review diagnostic report' : 'Start live picture check';
-  el('guided-skip').hidden = e50 || hls || pan;
+  el('guided-skip').hidden = e50 || hls || pan || s340;
   el('guided-issue').value = recommendation ? '#' + recommendation.issue : '';
   el('guided-issue').readOnly = Boolean(recommendation);
   el('guided-instructions').textContent = canRun
     ? hls ? recommendation.purpose + ' In a separate Home Assistant tab, open this camera’s usual HLS live view with your existing settings. Check for the first live picture, then watch for at least 15 seconds after it appears. Fill in what you saw and heard below.'
-    : e50 || pan ? recommendation.purpose : (recommendation ? recommendation.purpose + ' ' : '') +
+    : e50 || pan || s340 ? recommendation.purpose : (recommendation ? recommendation.purpose + ' ' : '') +
       'The check opens a short video preview and may briefly wake the camera. Close any other viewers first. The report includes the result and leaves the video in your browser.'
     : guidedIsC30(target) ? 'Lock position is unverified because a fresh read is unavailable.'
     : target.streamSupported ? 'Use Requested report if you’ve been asked to run a check on this camera.'
@@ -429,7 +432,8 @@ async function guidedRun(skip) {
   const recommendation = guidedMode === 'recommended' || e50 ? guidedRecommendation(guidedSelected) : undefined;
   const hls = recommendation?.issue === 1181;
   const pan = recommendation?.issue === 635 ? recommendation : null;
-  if((e50 || hls || pan) && skip) return;
+  const s340 = recommendation?.issue === 719 ? recommendation : null;
+  if((e50 || hls || pan || s340) && skip) return;
   let issue, integration, e50Checks, hlsChecks, panChecks;
   try {
     if(e50) e50Checks = guidedE50Checks();
@@ -450,11 +454,30 @@ async function guidedRun(skip) {
     if(!skip) {
       el('guided-result').textContent = 'Checking whether EMS discovered this device…';
       try {
-        result = await (await api('bundle/device-decisions', 'POST', { target: target.serial }, job.signal, true)).json();
+        const selection = s340 ? { target: target.serial, check: 's340-inventory' } : { target: target.serial };
+        result = await (await api('bundle/device-decisions', 'POST', selection, job.signal, true)).json();
         outcome = result?.model === target.model && result.model !== 'unknown' ? 'passed' : 'inconclusive';
       } catch { outcome = 'unavailable'; }
     }
     if(guidedJob !== job) return;
+    if(s340) {
+      const statuses = [result?.viewModeStatus, result?.sensorStatus];
+      if(outcome !== 'passed' || result.deviceType !== s340.deviceType || result.topology !== 'attached'
+        || result.parentModel !== s340.homeBase || result.parentDeviceType !== s340.homeBaseType
+        || !statuses.every(value => ['absent', 'unusable', 'valid'].includes(value))) {
+        el('guided-result').textContent = 'EMS could not check inventory metadata for this SoloCam S340 on HomeBase 3. Reload your devices and try again.';
+        return;
+      }
+      guidedReport = guidedReportFor(target, result, outcome, issue, integration);
+      guidedReport.checks.push(...['s340_view_mode', 's340_sensor_metadata'].map((check, index) => {
+        const observation = statuses[index];
+        return { check, evidence: 'local_inventory', observation,
+          outcome: observation === 'valid' ? 'passed' : observation === 'absent' ? 'unavailable' : 'failed' };
+      }));
+      el('guided-result').textContent = 'Your inventory metadata report is ready to review.';
+      guidedShowReport();
+      return;
+    }
     if(e50) {
       if(outcome !== 'passed' || result.deviceType !== 315 || result.topology !== 'attached' || result.parentModel !== 'T8030') {
         el('guided-result').textContent = 'EMS could not confirm this E50 is connected through HomeBase 3. Reload your devices and try again.';

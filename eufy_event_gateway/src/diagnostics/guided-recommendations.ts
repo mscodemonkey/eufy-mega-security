@@ -8,6 +8,15 @@
 /** Open issues matched to the exact camera and HomeBase in the affected setup. */
 export const guidedRecommendations = [
   {
+    issue: 719,
+    camera: "T8170",
+    deviceType: 48,
+    homeBase: "T8030",
+    homeBaseType: 18,
+    title: "Check SoloCam S340 view metadata",
+    purpose: "Check whether EMS received usable view-mode and sensor information for this camera. The report uses the last device list. You can leave your account and camera settings as they are.",
+  },
+  {
     issue: 878,
     camera: "T8210",
     homeBase: "T8030",
