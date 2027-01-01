@@ -86,11 +86,18 @@ test("cloud v8 resolution changes yield a fully decoded fixed-size MP4", { timeo
     timestamp: BigInt(index * 100), width: index < 5 ? 320 : 640, height: index < 5 ? 180 : 360,
   })));
   const clip = await prepareCloudRecording(media, key, new AbortController().signal);
-  const decoded = spawnSync("ffprobe", ["-v", "error", "-show_streams", "-of", "json", "pipe:0"], { input: clip });
-  assert.equal(decoded.status, 0);
-  const streams = JSON.parse(decoded.stdout.toString()).streams;
+  const decoded = spawnSync("ffprobe", ["-v", "error", "-show_streams", "-show_frames",
+    "-show_entries", "stream=codec_name,width,height:frame=width,height", "-of", "json", "pipe:0"], { input: clip });
+  const errors = decoded.stderr.toString();
+  assert.equal(decoded.status, 0, errors);
+  assert.equal(errors, "");
+  const { streams, frames } = JSON.parse(decoded.stdout.toString());
   assert.equal(streams.length, 1); assert.equal(streams[0].codec_name, "h264");
   assert.equal(streams[0].width, 1280); assert.equal(streams[0].height, 720);
+  assert.equal(frames.length, 10);
+  for (const [index, frame] of frames.entries()) {
+    assert.deepEqual([frame.width, frame.height], [1280, 720], `decoded frame ${index + 1}`);
+  }
 });
 
 test("plain cloud MP4 drops audio and cancellation fails with a fixed stage", { timeout: 15_000 }, async () => {
