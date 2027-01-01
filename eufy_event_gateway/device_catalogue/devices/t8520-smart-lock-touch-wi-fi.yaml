@@ -19,7 +19,7 @@ capabilities:
     battery_level:
       connections:
         direct:
-          status: declared
+          status: tested
       read:
         parameter: 6001
     lock_event_origin:
@@ -40,7 +40,7 @@ capabilities:
     lock_status:
       connections:
         direct:
-          status: declared
+          status: tested
       read:
         parameter: 6000
       values:
@@ -70,6 +70,20 @@ capabilities:
       read:
         field: "person_name"
   controls:
+    lock:
+      connections:
+        direct:
+          status: declared
+      write:
+        action: lock
+      notes: "One T8520 type 51 moved on this command during development. Control stays off because its answers cannot be authenticated."
+    unlock:
+      connections:
+        direct:
+          status: declared
+      write:
+        action: unlock
+      notes: "One T8520 type 51 moved on this command during development. Control stays off because its answers cannot be authenticated."
     add_user:
       connections:
         direct:

@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from typing import Any
 import unittest
 from unittest.mock import AsyncMock
-from urllib.parse import quote
 
 from tests.test_e30_locks import method
 
@@ -75,12 +74,12 @@ class ClassicLockEntitiesTests(unittest.IsolatedAsyncioTestCase):
         namespace = {"EufySmartLock": lambda coordinator, serial: constructed.append(serial) or serial}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "lock.py", "exec"), namespace)
         callbacks = []
-        coordinator = SimpleNamespace(locks={"classic": {"readOnly": True}, "e30": {}}, async_add_listener=lambda cb: callbacks.append(cb) or (lambda: None))
+        coordinator = SimpleNamespace(locks={"classic": {"readOnly": True}, "e30": {}, "ours": {"readOnly": True, "controlSupported": True}}, async_add_listener=lambda cb: callbacks.append(cb) or (lambda: None))
         entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=coordinator), async_on_unload=lambda cb: None)
         await namespace["async_setup_entry"](None, entry, lambda entities: None)
-        self.assertEqual(constructed, ["e30"])
+        self.assertEqual(constructed, ["e30", "ours"])
         callbacks[0]()
-        self.assertEqual(constructed, ["e30"])
+        self.assertEqual(constructed, ["e30", "ours"])
 
     def test_preexisting_motor_entity_is_unavailable_when_profile_becomes_read_only(self) -> None:
         """A later profile change cannot leave a former lock service entity enabled."""
@@ -97,8 +96,37 @@ class ClassicLockEntitiesTests(unittest.IsolatedAsyncioTestCase):
         cls = load_class("lock.py", "EufySmartLock", {"EufyLockEntity": Base, "LockEntity": Motor})
         entity = object.__new__(cls)
         self.assertFalse(entity.available)
-        Base.lock_state = {}
-        self.assertTrue(entity.available)
+        for state in ({}, {"readOnly": True, "controlSupported": True}):
+            Base.lock_state = state
+            self.assertTrue(entity.available)
+
+    async def test_moving_state_shows_only_while_the_gateway_works(self) -> None:
+        """A failed command also stops the locking or unlocking display."""
+
+        for locked, attribute in ((True, "_attr_is_locking"), (False, "_attr_is_unlocking")):
+            for error in (None, RuntimeError("synthetic")):
+                operate = method("lock.py", "EufySmartLock", "_operate", {})
+                shown = []
+                entity = SimpleNamespace(_set_locked=AsyncMock(side_effect=error), _attr_is_locking=None, _attr_is_unlocking=None)
+                entity.async_write_ha_state = lambda: shown.append(getattr(entity, attribute))
+                if error:
+                    with self.assertRaises(RuntimeError):
+                        await operate(entity, locked)
+                else:
+                    await operate(entity, locked)
+                self.assertEqual(shown, [True, False])
+                entity._set_locked.assert_awaited_once_with(locked)
+
+    def test_client_keeps_control_support_only_for_supported_reported_models(self) -> None:
+        """An unproven model or an ambiguous flag stays status only."""
+
+        project = method("client.py", "GatewayClient", "_lock_state", {"GatewayClientError": ValueError})
+        for model, flag, expected in (("T8520", True, True), ("T8502", True, True), ("T8506", True, False),
+                                      ("T8520", "true", False), ("T8520", None, False)):
+            with self.subTest(model=model, flag=flag):
+                result = project({"serial": "fixture", "model": model, "state": "locked", "available": True, "batteryPercent": 80,
+                                  "stateObservedAt": None, "readOnly": True, "observationSource": "cloud_inventory", "controlSupported": flag})
+                self.assertEqual("controlSupported" in result, expected)
 
     def test_client_requires_explicit_read_only_profile_and_drops_settings(self) -> None:
         """A classic row cannot masquerade as an actuating E30 or expose settings."""
@@ -198,11 +226,3 @@ class ClassicLockEntitiesTests(unittest.IsolatedAsyncioTestCase):
                               (None, None), ("bad", None)):
             type(entity).lock_state = property(lambda self, raw=raw: {} if raw is None else {"keypadLockoutAt": raw})
             self.assertEqual(entity.native_value, expected)
-
-    async def test_client_rejects_read_only_observation_as_motor_confirmation(self) -> None:
-        """Even an incorrectly successful gateway reply cannot confirm lock actuation."""
-
-        command = method("client.py", "GatewayClient", "set_lock_state", {"GatewayClientError": ValueError, "quote": quote})
-        client = SimpleNamespace(_json=AsyncMock(return_value={"lock": {}}), _lock_state=lambda value: {"readOnly": True})
-        with self.assertRaises(ValueError):
-            await command(client, "fixture", True)

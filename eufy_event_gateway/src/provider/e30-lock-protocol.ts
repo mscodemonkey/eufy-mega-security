@@ -214,7 +214,7 @@ export class E30SettingsObservation {
 }
 
 /** Fixed failure categories shared by transport and the local HTTP boundary. */
-export type E30LockFailure = "unavailable" | "busy" | "rate_limited" | "outcome_unknown";
+export type E30LockFailure = "unavailable" | "busy" | "rate_limited" | "outcome_unknown" | "refused";
 
 /**
  * A privacy-safe lock failure. The owning operation converts vendor exceptions
@@ -223,6 +223,7 @@ export type E30LockFailure = "unavailable" | "busy" | "rate_limited" | "outcome_
 export class E30LockError extends Error {
   constructor(readonly code: E30LockFailure) {
     super(code === "outcome_unknown" ? "Lock outcome is unknown; check the Eufy app before retrying"
+      : code === "refused" ? "The lock refused the command and did not change"
       : code === "busy" ? "A lock operation is already in progress"
       : code === "rate_limited" ? "Wait before requesting another lock operation"
       : "Lock operation unavailable");

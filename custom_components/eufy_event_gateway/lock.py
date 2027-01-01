@@ -1,4 +1,4 @@
-"""Expose opt-in E30 state and absolute lock actions through the gateway.
+"""Expose opt-in lock state and absolute lock actions through the gateway.
 
 The coordinator owns cached inventory and SSE updates. These entities own no
 vendor connection, never infer motor completion from an accepted request, and
@@ -7,7 +7,8 @@ publish command results only after the gateway's independent device readback.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import asyncio
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.lock import LockEntity
@@ -18,7 +19,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .client import GatewayClientError
+from .client import GatewayClientError, lock_reading_is_current, lock_setting_is_current
 from .const import DOMAIN
 from .coordinator import EufyGatewayCoordinator
 
@@ -31,7 +32,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
     def add_new() -> None:
         serials = {
             serial for serial, state in coordinator.locks.items()
-            if state.get("readOnly") is not True
+            if state.get("readOnly") is not True or state.get("controlSupported") is True
         } - known
         known.update(serials)
         async_add_entities([EufySmartLock(coordinator, serial) for serial in sorted(serials)])
@@ -63,12 +64,7 @@ class EufyLockEntity(CoordinatorEntity[EufyGatewayCoordinator]):
     def available(self) -> bool:
         """Reject missing, explicitly unavailable or older-than-six-minute facts."""
         state = self.lock_state
-        try:
-            observed = datetime.fromisoformat(state["stateObservedAt"].replace("Z", "+00:00"))
-            age = (datetime.now(timezone.utc) - observed).total_seconds()
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return False
-        return super().available and state.get("available") is True and 0 <= age <= 360
+        return super().available and state.get("available") is True and lock_reading_is_current(state.get("stateObservedAt"))
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -109,7 +105,8 @@ class EufySmartLock(EufyLockEntity, LockEntity):
     @property
     def available(self) -> bool:
         """Never retain motor controls after a profile becomes read-only."""
-        return super().available and self.lock_state.get("readOnly") is not True
+        state = self.lock_state
+        return super().available and (state.get("readOnly") is not True or state.get("controlSupported") is True)
 
     def __init__(self, coordinator: EufyGatewayCoordinator, serial: str) -> None:
         """Assign a stable lock entity identifier."""
@@ -124,21 +121,43 @@ class EufySmartLock(EufyLockEntity, LockEntity):
 
     async def async_lock(self, **kwargs: Any) -> None:
         """Request an absolute lock and publish its confirmed device state."""
-        await self._set_locked(True)
+        await self._operate(True)
 
     async def async_unlock(self, **kwargs: Any) -> None:
         """Request an absolute unlock and publish its confirmed device state."""
-        await self._set_locked(False)
+        await self._operate(False)
+
+    async def _operate(self, locked: bool) -> None:
+        """Run one command at a time, showing the action only while the gateway works.
+
+        A further request fails before it can change the display or reach the
+        gateway, so it cannot end the running command's indicator.
+        """
+        if self._attr_is_locking or self._attr_is_unlocking:
+            raise HomeAssistantError("A lock or unlock command is already running")
+        action = "_attr_is_locking" if locked else "_attr_is_unlocking"
+        setattr(self, action, True)
+        try:
+            self.async_write_ha_state()
+            await self._set_locked(locked)
+        finally:
+            setattr(self, action, False)
+            self.async_write_ha_state()
 
     async def _set_locked(self, locked: bool) -> None:
+        before, doubts = self.lock_state, self.coordinator.lock_doubt_counts(self.serial)
         try:
-            state = await self.coordinator.client.set_lock_state(self.serial, locked)
-        except GatewayClientError as error:
-            if getattr(error, "code", None) not in ("busy", "rate_limited", "unavailable", "disabled"):
-                self.coordinator.async_set_lock({**self.lock_state, "serial": self.serial,
-                                                 "state": "unknown", "available": False})
+            state = await self.coordinator.client.set_lock_state(self.serial, locked, before.get("model"))
+        except (GatewayClientError, asyncio.CancelledError) as error:
+
+            # Unless the gateway says that nothing moved, the bolt may have, also after a cancelled request.
+            # The bolt stays unknown until a reading newer than the last one from before.
+            if getattr(error, "code", None) not in ("busy", "rate_limited", "unavailable", "disabled", "refused", "rejected"):
+                self.coordinator.async_doubt_lock(self.serial, before, "stateObservedAt")
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise HomeAssistantError(str(error)) from error
-        self.coordinator.async_set_lock(state)
+        self.coordinator.async_confirm_lock(self.serial, before, doubts, state)
 
 
 class EufyLockBattery(EufyLockEntity, SensorEntity):
@@ -219,23 +238,22 @@ class EufyLockSettingEntity(EufyLockEntity):
     @property
     def available(self) -> bool:
         """Expire device settings independently from cloud notification settings."""
-        key = "observedAt" if self.setting in ("volume", "autoLock", "autoLockDelaySeconds") else "notificationsObservedAt"
-        try:
-            stamp = self.lock_state["settings"][key]
-            observed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            age = (datetime.now(timezone.utc) - observed).total_seconds()
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return False
-        return super().available and self.setting_value is not None and 0 <= age <= 360
+        settings = self.lock_state.get("settings")
+        return (super().available and isinstance(settings, dict) and self.setting_value is not None
+                and lock_setting_is_current(settings, self.setting))
 
     async def async_set_setting(self, value: bool | int) -> None:
-        """Publish confirmed facts; ambiguous failures clear settings alone."""
+        """Publish confirmed facts; ambiguous failures and cancellation clear settings alone."""
+        before, doubts = self.lock_state, self.coordinator.lock_doubt_counts(self.serial)
         try:
             state = await self.coordinator.client.set_lock_setting(self.serial, self.setting, value)
-        except GatewayClientError as error:
-            if error.code in (None, "outcome_unknown") and getattr(error, "status", None) != 400:
-                state = {**self.lock_state, "serial": self.serial}
-                state.pop("settings", None)
-                self.coordinator.async_set_lock(state)
+        except (GatewayClientError, asyncio.CancelledError) as error:
+            cancelled = isinstance(error, asyncio.CancelledError)
+
+            # The gateway may still apply a cancelled change, so the old settings must not stay.
+            if cancelled or error.code in (None, "outcome_unknown"):
+                self.coordinator.async_doubt_lock(self.serial, before, "observedAt", "notificationsObservedAt")
+            if cancelled:
+                raise
             raise HomeAssistantError(str(error)) from error
-        self.coordinator.async_set_lock(state)
+        self.coordinator.async_confirm_lock(self.serial, before, doubts, state)

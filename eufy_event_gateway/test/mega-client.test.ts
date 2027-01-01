@@ -13,7 +13,7 @@ import { join } from "node:path";
 import test, { beforeEach, afterEach } from "node:test";
 
 import { MegaClient, megaOperation } from "../src/mega/client.js";
-import { decryptEnvelope, encryptEnvelope, credentialVerifier, presetKey, sharedAesKey } from "../src/mega/crypto.js";
+import { decryptEnvelope, encryptEnvelope, credentialVerifier, presetKey, sharedAesKey, requestSignature, sharedSigningKey } from "../src/mega/crypto.js";
 
 const unhandled: unknown[] = [];
 const onUnhandled = (error: unknown): void => { unhandled.push(error); };
@@ -646,6 +646,40 @@ test("fetches PPCS cipher keys through the regional eufy security API", async ()
     assert.equal(requests.at(-1)?.headers.get("content-type"), "text/plain");
     assert.equal(requests.at(-1)?.headers.get("app-tab"), "eufy_security");
     assert.equal(requests.at(-1)?.headers.get("app-name"), "eufy_mega");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("fetches one lock key with a signed read that has no body", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "mega-lock-key-"));
+  const sharedKey = "00112233445566778899aabbccddeeffffeeddccbbaa99887766554433221100";
+  const host = "app-openapi-eu-pr.eufy.com";
+  const securityHost = "security-app-eu.eufylife.com";
+  try {
+    await writeFile(join(directory, "mega-session.json"), JSON.stringify({
+      version: 2, country: "au", openUdid: "device", credentialVerifier: credentialVerifier("device", "user@example.invalid", "password"),
+      authToken: "token", tokenExpiresAt: 2_000_000_000, userId: "user", megaDomain: "mega-eu-pr.eufy.com",
+      domains: { eufy_security: "security-app.eufylife.com" }, identities: {
+        [host]: { keyIdent: "identity", sharedKey, clientPublicKey: "public" },
+        [securityHost]: { keyIdent: "security-identity", sharedKey, clientPublicKey: "public" },
+      },
+    }));
+    const requests: { url: string; init: RequestInit }[] = []; let key: unknown = `04${"ab".repeat(64)}`;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      requests.push({ url: String(input), init: init! });
+      return new Response(JSON.stringify({ code: 0, data: encryptEnvelope(JSON.stringify({ public_key: key }), sharedAesKey(sharedKey), Buffer.alloc(16, 4)) }), { status: 200 });
+    };
+    const client = new MegaClient({ email: "user@example.invalid", password: "password", country: "AU", persistentDirectory: directory, minimumRequestIntervalMs: 0, now: () => 1_700_000_000_000, fetch: fakeFetch });
+    await client.connect();
+    const signal = new AbortController().signal;
+    assert.equal(await client.lockPublicKey("T8520N2000000001", signal), "ab".repeat(64));
+    const { url, init } = requests.at(-1)!, headers = new Headers(init.headers);
+    assert.equal(url, `https://${securityHost}/v3/app/public_key/query?device_sn=T8520N2000000001&type=2`);
+    assert.equal(init.method, "GET"); assert.equal(init.body, undefined); assert.equal(headers.get("app-tab"), "eufy_security");
+    assert.equal(headers.get("x-signature"), requestSignature(sharedSigningKey(sharedKey), headers.get("x-request-ts")!, headers.get("x-request-once")!));
+    key = "short"; await assert.rejects(client.lockPublicKey("T8520N2000000001", signal), /no usable lock key/);
+    const count = requests.length; await assert.rejects(client.lockPublicKey("bad&serial", signal), /unavailable/); assert.equal(requests.length, count);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

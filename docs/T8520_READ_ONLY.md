@@ -3,7 +3,7 @@
 The T8520, T8520J11 and T8520S models have a read-only candidate profile for a
 direct device reporting type 51. Enable **Experimental model controls** in the
 gateway app options to try it. Other types and attached routes are not admitted.
-The profile is off by default and has not been confirmed on the reporting hardware.
+The profile is off by default and has been confirmed on one T8520.
 
 The integration creates a **Reported lock state** binary sensor and battery
 sensor under the lock's device. Home Assistant displays its lock binary sensor
@@ -14,9 +14,11 @@ physical lock. The observation time records when the gateway received that
 inventory. It is not a fresh query of the bolt. Cached observations become
 unavailable after six minutes without a successful update.
 
-This profile does not create a lock entity or offer lock, unlock, settings,
-user management, pairing or calibration actions. It does not open a local or
-MQTT connection. Experimental E30 lock controls remain a separate profile.
+This profile does not offer settings, user management, pairing or calibration
+actions. It adds no lock entity, even with
+[Experimental lock control](STANDALONE_LOCK_CONTROL_TEST.md) on. It does not open a local or
+MQTT connection by itself. Diagnostics has a separate, manually started
+[direct status check](STANDALONE_LOCK_STATUS_TEST.md). Experimental E30 lock controls remain a separate profile.
 
 To check the result, compare the displayed state and battery with the lock's
 existing state and the Eufy app. Do not operate or change the lock for this

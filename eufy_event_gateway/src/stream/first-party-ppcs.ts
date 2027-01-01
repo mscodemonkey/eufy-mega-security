@@ -26,7 +26,9 @@ import { recordRaw } from "../diagnostics/raw-history.js";
 import { e21PreferenceContracts, validateE21Preference, type E21Preference } from "../provider/e21-profile.js";
 
 import { cameraSettingProfile, cameraSettingWireValue, type CameraSettingChange } from "../provider/camera-settings.js";
-import { buildT85V0StatusQuery, decodeT85V0StatusReply, T85V0StatusError, type T85V0StatusIdentity, type T85V0StatusSummary } from "../provider/t85v0-status.js";
+import { buildT85V0StatusQuery, decodeT85V0StatusReply, T85V0StatusError, type LockKeyReply, type LockStatusFailureDetail, type LockStatusProtection, type T85V0StatusIdentity, type T85V0StatusSummary } from "../provider/t85v0-status.js";
+import { buildLockCommand, decodeLockCommandNotice, type LockCommandIdentity, type LockCommand, type LockCommandAnswer } from "../provider/standalone-lock-control.js";
+import { buildStandaloneLockStatusQuery, decodeStandaloneLockReply, STANDALONE_LOCK_CHANNEL, type StandaloneLockQuery } from "../provider/standalone-lock-status.js";
 import { C31IndexError, summarizeC31Index, validateC31IndexWindow, type C31IndexSummary } from "./c31-recording-index.js";
 import { C31ContinuousReader, requireC31ContinuousInterval } from "./c31-continuous-recording.js";
 import { CameraInfoReadError, cameraInfoTimeoutReason } from "./camera-info-failure.js";
@@ -104,6 +106,27 @@ const ATTACHED_MEDIA_STALL_MILLISECONDS = 10_000;
 const ATTACHED_MEDIA_RESTART_DELAY_MILLISECONDS = 250;
 const FIRST_VIDEO_FRAME_TIMEOUT_MILLISECONDS = 20_000;
 const CONTROL_TIMEOUT_MILLISECONDS = 10_000;
+
+/** Standalone Wi-Fi locks put this int32 where a cipher identifier belongs when they offer no level-two key. */
+const LEVEL_TWO_REFUSED = -103;
+
+/** A framed lock holds a newer sequence than the query carried. */
+const LOCK_SEQUENCE_REFUSED = -151;
+
+/** Pause observed to separate an answered first query from an acknowledged but ignored one. */
+const STANDALONE_LOCK_SETTLE_MILLISECONDS = 1_500;
+
+/**
+ * Wait this long for a classic lock's key answer before asking anyway. Working
+ * clients of the T8520 give up on that answer after 1.45 to 5 seconds.
+ */
+const CLASSIC_LOCK_KEY_WAIT_MILLISECONDS = 5_000;
+
+/** Allow a sleeping lock radio to answer while two attempts still fit the 45-second session. */
+const STANDALONE_LOCK_REPLY_MILLISECONDS = 12_000;
+
+/** Time for a bolt to finish moving and report its result. */
+const LOCK_COMMAND_MILLISECONDS = 20_000;
 const LOOKUP_RETRY_MILLISECONDS = 1_000;
 const PPCS_RECEIVE_BUFFER_BYTES = 1024 * 1024;
 const PPCS_SEQUENCE_LOOKBACK = 0x8000;
@@ -1577,6 +1600,12 @@ export interface PpcsCameraOptions {
   /** Revalidate the provider's account and route before each recording command. */
   readonly recordingCurrent?: () => void;
 
+  /** Provider-admitted read-only status check on a lock that is its own station. */
+  readonly standaloneLockStatus?: boolean;
+
+  /** Also allow one owned lock or unlock command on an admitted standalone lock. */
+  readonly standaloneLockControl?: boolean;
+
   /** Eufy account identity required inside camera control payloads. */
   readonly accountId: string | null;
 
@@ -2002,6 +2031,27 @@ export class FirstPartyPpcsSession {
   #lockStatus: { readonly identity: T85V0StatusIdentity; readonly keyTime: number; readonly sequence: number;
     readonly resolve: (value: T85V0StatusSummary) => void; readonly reject: (error: T85V0StatusError) => void;
     readonly timer: NodeJS.Timeout; readonly trace: PpcsQueryTrace } | null = null;
+
+  /** Own one standalone lock read from dispatch until its answer, refusal, timeout or session closure. */
+  #standaloneLock: { readonly query: StandaloneLockQuery; protection: LockStatusProtection;
+    readonly resolve: (value: T85V0StatusSummary) => void; readonly reject: (error: T85V0StatusError) => void;
+    readonly trace: PpcsQueryTrace; readonly send: (sequence: number) => void;
+    timer: NodeJS.Timeout; sends: number; resultCode?: number; resultExtraBytes?: number } | null = null;
+
+  /** Own the single command this connection may send, until its answer, timeout or closure. */
+  #standaloneCommand: { readonly command: LockCommand; readonly identity: LockCommandIdentity; readonly resolve: (value: LockCommandAnswer) => void;
+    readonly resend: (sequence: number) => void; readonly timer: NodeJS.Timeout;
+    resultCode: number | null; sequenceRefused: boolean; resent: boolean } | null = null;
+  #standaloneCommandUsed = false;
+
+  /** A lock needs the settling delay once per connection, not before every read. */
+  #standaloneLockSettled = false;
+
+  /** Set only when an admitted lock explicitly declines the level-two key. */
+  #standaloneLockKeyRefused = false;
+
+  /** Last key answer seen on this connection, kept only as a fixed name for the report. */
+  #standaloneLockKeyReply: LockKeyReply = "none";
 
   /** Own correlated card reads separately from live media and camera-setting requests. */
   #recordings: SoloCamRecordingReader | HomeBaseRecordingReader | null = null;
@@ -3378,6 +3428,227 @@ export class FirstPartyPpcsSession {
     });
   }
 
+  /**
+   * Ask one admitted standalone lock for its state and battery.
+   *
+   * These locks usually decline the level-two key and then expect the outer
+   * frame in clear. A framed lock is asked only after that explicit refusal. A
+   * classic lock may give no usable key answer at all, so it is asked in clear
+   * and, if silent, once more under the level-one key. Control must not copy
+   * that fallback without its own evidence. A known failed key exchange always
+   * ends the read. The query is sent at most twice, which is safe because it can
+   * only read.
+   */
+  async readStandaloneLockStatus(query: StandaloneLockQuery, current: () => void,
+    observeBoundary: (boundary: "protection" | "reply") => void = () => undefined): Promise<T85V0StatusSummary> {
+    if (this.#options.standaloneLockStatus !== true || this.#options.purpose !== "control" || this.#closed || !this.#remote
+      || this.#options.homeBaseAttached || query.serial !== this.#options.stationSerial || query.accountId !== this.#options.accountId
+      || this.#options.channel !== STANDALONE_LOCK_CHANNEL || this.#standaloneLock) throw new T85V0StatusError("admission");
+    observeBoundary("protection");
+    const classic = query.format === "classic";
+    const deadline = Date.now() + (classic ? CLASSIC_LOCK_KEY_WAIT_MILLISECONDS : CONTROL_TIMEOUT_MILLISECONDS);
+    const noCipher = (): boolean => classic && this.#standaloneLockKeyReply === "no_cipher";
+    while (!this.#closed && !this.#level2Key && !this.#standaloneLockKeyRefused && !noCipher() && !this.stats.level2Error && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    if (this.#closed) throw new T85V0StatusError("cancelled");
+    const negotiated = this.#level2Key !== null || this.#standaloneLockKeyRefused;
+    if (!negotiated && (this.stats.level2Error || !classic)) {
+      throw new T85V0StatusError(this.stats.level2Error ? "session" : "timeout", undefined, undefined, undefined,
+        { keyReply: this.#standaloneLockKeyReply });
+    }
+    const protection: LockStatusProtection = this.#level2Key ? "level2" : "clear";
+
+    // A lock asked immediately after the handshake acknowledges the datagram but never answers it.
+    if (!this.#standaloneLockSettled) await new Promise(resolve => setTimeout(resolve, STANDALONE_LOCK_SETTLE_MILLISECONDS));
+    this.#standaloneLockSettled = true;
+    if (this.#closed) throw new T85V0StatusError("cancelled");
+    current(); observeBoundary("reply");
+    return new Promise<T85V0StatusSummary>((resolve, reject) => {
+      const trace = new PpcsQueryTrace(STANDALONE_LOCK_CHANNEL);
+      const send = (sequence: number): void => {
+        const pending = this.#standaloneLock;
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        pending.sends++;
+        pending.timer = setTimeout(() => {
+          if (pending.sends < 2 && pending.resultCode === undefined) send(sequence + 1);
+          else this.#finishStandaloneLock(new T85V0StatusError("timeout"));
+        }, STANDALONE_LOCK_REPLY_MILLISECONDS);
+        let body: Buffer | undefined;
+        try {
+          current();
+          body = buildStandaloneLockStatusQuery(query, sequence, Math.floor(Date.now() / 1000));
+          trace.sent(this.#seq);
+          if (!negotiated && pending.sends === 2) pending.protection = "level1";
+          this.#sendCommand(1350, pending.protection === "clear" ? rawPayload(body, STANDALONE_LOCK_CHANNEL, 0, [1, 0], 0)
+            : pending.protection === "level1"
+              ? rawPayload(encryptLevel1(body, commandKey(this.#options.stationSerial, this.#options.p2pDid)), STANDALONE_LOCK_CHANNEL, 1, [1, 0], 0)
+            : rawPayload(encryptLevel2(body, this.#level2Key!, this.#level2Seq++), STANDALONE_LOCK_CHANNEL, 8, [8, 0], 0));
+        } catch (error) { this.#finishStandaloneLock(error instanceof T85V0StatusError ? error : new T85V0StatusError("session")); }
+        finally { body?.fill(0); }
+      };
+      this.#standaloneLock = { query, protection, resolve, reject, trace, send, sends: 0, timer: setTimeout(() => undefined, 0) };
+      send(query.keyTime);
+    });
+  }
+
+  /**
+   * Send one lock or unlock command, after the caller has read the current state
+   * on this same connection. A connection can do this once. The command uses the
+   * session key when there is one, and then only answers under that key count.
+   *
+   * Silence never causes a repeat, because the bolt may already be moving. The
+   * only second dispatch follows result -151, which means the lock rejected the
+   * sequence without acting, together with the sequence that it then states.
+   * observeSent runs just before the first datagram leaves.
+   */
+  async commandStandaloneLock(identity: LockCommandIdentity, command: LockCommand, sequence: number, current: () => void,
+    observeSent: () => void): Promise<LockCommandAnswer> {
+    if (this.#options.standaloneLockControl !== true || this.#options.standaloneLockStatus !== true || this.#options.purpose !== "control"
+      || this.#closed || !this.#remote || this.#options.homeBaseAttached || this.#options.channel !== STANDALONE_LOCK_CHANNEL
+      || identity.serial !== this.#options.stationSerial || identity.accountId !== this.#options.accountId
+      || identity.format === "framed" && !this.#level2Key && !this.#standaloneLockKeyRefused
+      || this.#standaloneLock || this.#standaloneCommandUsed) throw new T85V0StatusError("admission");
+    const dispatch = (next: number): void => {
+      const body = buildLockCommand(identity, command, next);
+      try {
+        current(); observeSent();
+        this.#sendCommand(1350, this.#level2Key ? rawPayload(encryptLevel2(body, this.#level2Key, this.#level2Seq++), STANDALONE_LOCK_CHANNEL, 8, [8, 0], 0)
+          : rawPayload(body, STANDALONE_LOCK_CHANNEL, 0, [1, 0], 0));
+      }
+      finally { body.fill(0); }
+    };
+    this.#standaloneCommandUsed = true;
+    return new Promise<LockCommandAnswer>((resolve, reject) => {
+      this.#standaloneCommand = { command, identity, resolve, resultCode: null, sequenceRefused: false, resent: false, resend: dispatch,
+        timer: setTimeout(() => this.#finishStandaloneCommand(false), LOCK_COMMAND_MILLISECONDS) };
+      try { dispatch(sequence); }
+      catch (error) {
+        clearTimeout(this.#standaloneCommand.timer); this.#standaloneCommand = null;
+        reject(error instanceof T85V0StatusError ? error : new T85V0StatusError("session"));
+      }
+    });
+  }
+
+  /** Settle the owned command once. The caller must still confirm it with a new reading. */
+  #finishStandaloneCommand(reported: boolean): void {
+    const pending = this.#standaloneCommand;
+    if (!pending) return;
+    this.#standaloneCommand = null; clearTimeout(pending.timer);
+
+    // A rejected sequence that was never corrected is a refusal, not silence.
+    pending.resolve({ resultCode: pending.sequenceRefused ? LOCK_SEQUENCE_REFUSED : pending.resultCode, reported });
+  }
+
+  /** Apply one immediate result or notification to the owned command. */
+  #handleStandaloneCommandFrame(command: number, signCode: number, payload: Buffer): void {
+    const pending = this.#standaloneCommand!;
+    if (this.#level2Key) {
+      const clear = signCode === 2 || signCode === 8 ? decryptLevel2(payload, this.#level2Key, signCode) : undefined;
+      if (!clear) return;
+      payload = clear;
+    } else if (signCode !== 0) return;
+    if (command === 1350) {
+      if (payload.length < 4) return;
+      const code = payload.readInt32LE(0);
+      if (code === LOCK_SEQUENCE_REFUSED && !pending.resent) { pending.sequenceRefused = true; return; }
+      pending.resultCode = code;
+      if (code < 0) this.#finishStandaloneCommand(false);
+      return;
+    }
+    const record = parsePpcsControlRecord(payload);
+    const notice = record ? decodeLockCommandNotice(record, pending.command, pending.identity) : null;
+    if (notice?.kind === "result") { pending.resultCode = notice.code; this.#finishStandaloneCommand(notice.code === 0 && pending.identity.format === "classic"); }
+    else if (notice?.kind === "sequence" && pending.sequenceRefused && !pending.resent) {
+      pending.resent = true; pending.sequenceRefused = false;
+      try { pending.resend(notice.next); } catch { this.#finishStandaloneCommand(false); }
+    }
+  }
+
+  /** Settle once, attaching fixed progress so a silent lock differs from an unreadable answer. */
+  #finishStandaloneLock(result: T85V0StatusSummary | T85V0StatusError): void {
+    const pending = this.#standaloneLock;
+    if (!pending) return;
+    this.#standaloneLock = null; clearTimeout(pending.timer);
+    const context: LockStatusFailureDetail = { protection: pending.protection,
+      ...(this.#level2Key || this.#standaloneLockKeyRefused ? {} : { keyReply: this.#standaloneLockKeyReply }),
+      ...(pending.resultCode === undefined ? {} : { deviceCode: pending.resultCode, resultExtraBytes: pending.resultExtraBytes ?? 0 }) };
+    if (result instanceof T85V0StatusError) {
+      pending.reject(new T85V0StatusError(result.stage, result.reason, "reply", pending.trace.snapshot(),
+        { ...result.detail, ...context }));
+    } else {
+      const { keyReply } = context;
+      pending.resolve({ ...result, protection: pending.protection, ...(keyReply ? { keyReply } : {}) });
+    }
+  }
+
+  /**
+   * Consume frames for an admitted standalone lock read.
+   *
+   * Returns true when ordinary camera handling must not see the frame. The lock
+   * declines level two with int32 -103 in place of a cipher identifier. It does
+   * so in a short frame that the camera key exchange ignores.
+   */
+  #handleStandaloneLockFrame(command: number, frameChannel: number | null, signCode: number, payload: Buffer): boolean {
+    if (this.#options.standaloneLockStatus !== true) return false;
+    if (command === 1100) {
+      const named = (value: Buffer): number | null => value.length >= 4 ? value.readInt32LE(0) : null;
+      let cipher = named(payload);
+      if (cipher !== LEVEL_TWO_REFUSED && signCode === 1 && payload.length >= 16) {
+        try { cipher = named(decryptEcb(payload.subarray(0, 16), commandKey(this.#options.stationSerial, this.#options.p2pDid))); }
+        catch { cipher = null; }
+      }
+      this.#standaloneLockKeyReply = cipher === LEVEL_TWO_REFUSED ? "refused" : cipher === 0 ? "no_cipher" : "unusable";
+      if (cipher === 0) { this.#gatewayInfoRequest.close(); return true; }
+      if (cipher !== LEVEL_TWO_REFUSED) return false;
+      this.#gatewayInfoRequest.close();
+      if (!this.#level2Key) this.#standaloneLockKeyRefused = true;
+      return true;
+    }
+    const pending = this.#standaloneLock;
+    if (command !== 1350 && command !== 1351) return false;
+    if (this.#standaloneCommand && payload.length <= 16_384 + 32) { this.#handleStandaloneCommandFrame(command, signCode, payload); return true; }
+    if (!pending || payload.length > 16_384 + 32) return true;
+    let clear: Buffer | undefined;
+    if (signCode === 0 && pending.protection !== "level2") clear = Buffer.from(payload);
+    else if (signCode === 1 && payload.length > 0 && payload.length % 16 === 0) {
+      try { clear = decryptEcb(payload, commandKey(this.#options.stationSerial, this.#options.p2pDid)); } catch { clear = undefined; }
+    } else if ((signCode === 2 || signCode === 8) && this.#level2Key) clear = decryptLevel2(payload, this.#level2Key, signCode);
+    try {
+      if (command === 1350) {
+
+        // Zero means accepted, not answered. A framed lock answers -151 when it
+        // wants another sequence, then states that number in a notification.
+        const code = clear && clear.length >= 4 ? clear.readInt32LE(0) : 0;
+
+        // Eufy's known errors are negative. A T8520 answered this read with 3,
+        // whose meaning is unconfirmed, so keep listening for the full status and
+        // report the value without treating it as a state.
+        if (clear && code > 0 && pending.query.format === "classic") {
+          pending.resultCode = code;
+          pending.resultExtraBytes = clear.subarray(4).filter(byte => byte !== 0).length;
+          return true;
+        }
+        if (code !== 0 && !(code === LOCK_SEQUENCE_REFUSED && pending.query.format === "framed")) {
+          this.#finishStandaloneLock(new T85V0StatusError("rejected", undefined, undefined, undefined, { deviceCode: code }));
+        }
+        return true;
+      }
+      const record = clear ? parsePpcsControlRecord(clear) : undefined;
+      const reply = record ? decodeStandaloneLockReply(record, pending.query) : null;
+      pending.trace.notification(frameChannel, Boolean(record) && signCode !== 0 && signCode !== 1, reply !== null);
+
+      // Name the protection of this answer, not of the request, because a peer may answer under weaker protection.
+      const authenticated = signCode === 2 || signCode === 8;
+      if (reply?.kind === "status") this.#finishStandaloneLock({ ...reply.summary, ...(authenticated ? { authenticated: true as const, serial: pending.query.serial,
+        ...(pending.query.format === "framed" ? { reportedAt: pending.query.keyTime } : {}) } : {}) });
+      else if (reply?.kind === "sequence" && pending.sends < 2) pending.send(reply.next);
+    } catch (error) { this.#finishStandaloneLock(error instanceof T85V0StatusError ? error : new T85V0StatusError("malformed")); }
+    finally { clear?.fill(0); }
+    return true;
+  }
+
   #finishLockStatus(result: T85V0StatusSummary | T85V0StatusError): void {
     const pending = this.#lockStatus;
     if (!pending) return;
@@ -3612,6 +3883,8 @@ export class FirstPartyPpcsSession {
     this.#recordS340MediaStage("closed");
     this.#finishC31Index(new C31IndexError("cancelled"));
     this.#finishLockStatus(new T85V0StatusError("cancelled"));
+    this.#finishStandaloneLock(new T85V0StatusError("cancelled"));
+    this.#finishStandaloneCommand(false);
     this.#recordings?.close();
     this.#eventNames?.close();
     this.#eventPicture?.close();
@@ -3775,7 +4048,8 @@ export class FirstPartyPpcsSession {
       this.#send(REQ.ping, Buffer.alloc(0), this.#remote);
       const repairAttachedSetup = this.#options.homeBaseAttached
         && (this.#options.purpose !== "control" && this.#options.purpose !== "passive"
-          || this.#options.stationModel === "T8010" && this.#options.cameraModel === "T8113-Z");
+          || this.#options.stationModel === "T8010" && this.#options.cameraModel === "T8113-Z")
+        || this.#options.standaloneLockStatus === true;
       if (repairAttachedSetup) {
         const sequence = this.#seq++;
         const payload = Buffer.concat([commandHeader(sequence, 1100), voidPayload(255)]);
@@ -3807,6 +4081,7 @@ export class FirstPartyPpcsSession {
           this.#gatewayInfoRequest.acknowledge(sequence);
           this.#pendingControlQuery?.trace?.acknowledge(sequence);
           this.#lockStatus?.trace.acknowledge(sequence);
+          this.#standaloneLock?.trace.acknowledge(sequence);
           const s100 = this.#pendingCameraInfo?.s100Read;
           if (s100?.sequence === sequence) {
             s100.acknowledged = true;
@@ -3829,6 +4104,7 @@ export class FirstPartyPpcsSession {
       // This opt-in trial answers account-bound device requests. Only the
       // selected peer may contribute frames to that request's reassembly.
       if ((this.#originalHomeBase
+        || this.#options.standaloneLockStatus === true
         || this.#options.experimentalT8420Live === true && this.#options.cameraModel === "T8420")
         && (info.address !== this.#remote.host || info.port !== this.#remote.port)) return false;
       this.stats.dataDatagrams++;
@@ -3946,6 +4222,7 @@ export class FirstPartyPpcsSession {
       this.stats.frameShapes.push(shape);
     }
 
+    if (this.#handleStandaloneLockFrame(command, frameChannel, signCode, payload)) return;
     if (this.#panTiltController?.handleFrame(header, payload, type)) return;
     if (this.#originalHomeBase && this.#handleOriginalHomeBaseFrame(header, payload, type)) return;
 

@@ -1,7 +1,8 @@
 # FamiLock S3 / S3 Max status check
 
 This experimental check is for the exact T85V0 (device type 203) connected to a
-HomeBase 3 T8030 (type 18). Other lock models and connections are excluded.
+HomeBase 3 T8030 (type 18). A T8520 or T8502 on its own Wi-Fi uses a
+[separate direct check](STANDALONE_LOCK_STATUS_TEST.md).
 It asks for the reported lock state and battery once. It does not lock, unlock,
 change settings or add a Home Assistant lock control.
 
@@ -13,8 +14,8 @@ A timeout is inconclusive, and a displayed state still needs comparison.
 2. Enable **Experimental model controls** in the app options.
 3. Close live viewers for devices sharing the HomeBase.
 4. Open **Diagnostics**, load devices and select the T85V0.
-5. Open **Experimental FamiLock status check**, confirm the read-only consent
-   and choose **Check FamiLock status once**.
+5. Open **Experimental lock status check**, confirm the read-only consent
+   and choose **Check lock status once**.
 6. Compare the displayed answer with the lock's existing physical state and
    the Eufy app. Do not operate the lock just for this check.
 

@@ -10,6 +10,10 @@ received the value. A missing lock state remains unknown. A reading becomes
 unavailable after six minutes without a successful inventory update. Use the
 Eufy app or check the physical lock when you need to verify the current state.
 
-The profile is read-only. A T8502 user confirmed that both sensors matched the
+The profile is read-only. [Experimental lock control](STANDALONE_LOCK_CONTROL_TEST.md)
+does not change that yet. A T8502 user confirmed that both sensors matched the
 Eufy app during ordinary use. The reported state took up to two minutes to
 reflect a change on that setup. [Confirmation in #1026](https://github.com/mscodemonkey/eufy-mega-security/issues/1026)
+
+Diagnostics has a separate, manually started
+[direct status check](STANDALONE_LOCK_STATUS_TEST.md) for this lock.

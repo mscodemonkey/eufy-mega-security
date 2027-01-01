@@ -253,7 +253,9 @@ Experimental read-only profiles can expose reported cloud lock state and battery
 for the [T8520 type-51 direct models](docs/T8520_READ_ONLY.md), the exact
 [Smart Lock C210 T8502/type 180](docs/C210_READ_ONLY.md), and the exact
 [Smart Lock C220 T8506/type 184](docs/C220_READ_ONLY.md). They
-require Experimental model controls and offer no lock or unlock service.
+require Experimental model controls and offer no lock or unlock service by default.
+An Experimental lock control option exists, but [no supported lock can use it yet](docs/STANDALONE_LOCK_CONTROL_TEST.md),
+because EMS cannot authenticate the answers from these locks.
 The T8502 and T8520 readings have been confirmed on hardware. The T8506 readings
 still need confirmation. [Reporter results](https://github.com/mscodemonkey/eufy-mega-security/issues/1026)
 

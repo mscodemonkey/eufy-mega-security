@@ -9,6 +9,7 @@ import { diagnosticsPage } from "../src/diagnostics/page.js";
 for (const [reason, expected] of [
   ["owner_account_required", /existing owner-authorized connection/],
   ["inventory_changed", /binding changed during the check/],
+  ["timezone_unavailable", /time zone.*Account role: admin\./],
   ["PRIVATE_ACCOUNT_VALUE", /matching lock_status_trial_failed log line/],
 ] as const) {
   test(`lock refusal message ${reason} retains consent and excludes private values`, async () => {
@@ -28,7 +29,7 @@ for (const [reason, expected] of [
       assert.equal(path, "api/locks/synthetic/status-trial");
       assert.equal(options.method, "POST");
       assert.deepEqual(JSON.parse(options.body), { consent: true });
-      return { ok: false, json: async () => ({ stage: "admission", reason, owner: "PRIVATE_ACCOUNT_VALUE" }) };
+      return { ok: false, json: async () => ({ stage: "admission", reason, accountRole: reason === "PRIVATE_ACCOUNT_VALUE" ? reason : "admin", owner: "PRIVATE_ACCOUNT_VALUE" }) };
     };
     const script = diagnosticsPage().split("<script>")[1]!.split("</script>")[0]!;
     new Function("document", "fetch", "Option", "window", "location", script)(

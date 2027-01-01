@@ -21,7 +21,7 @@ import { NvrLiveControlError, type NvrLiveControl } from "./provider/nvr-live-co
 import { NvrPowerError, type NvrPowerRequest } from "./provider/nvr-power-trial.js";
 import { NvrGuardError, type NvrGuardRequest } from "./provider/nvr-guard-trial.js";
 import { nvrGuardTimeZone } from "./provider/nvr-guard-schedule.js";
-import { T85V0StatusError, t85v0StatusFailureSummary } from "./provider/t85v0-status.js";
+import { isLockAccountRole, isLockKeyReply, isLockStatusProtection, T85V0StatusError, t85v0StatusFailureSummary } from "./provider/t85v0-status.js";
 import { LocalMotionError } from "./stream/local-motion-trial.js";
 import { C31IndexError, parseC31IndexRequest, type C31IndexWindow } from "./stream/c31-recording-index.js";
 import { parseC31ContinuousRequest } from "./stream/c31-continuous-recording.js";
@@ -40,6 +40,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { CameraControlDeadlineError } from "./provider/camera-control-deadline.js";
 import { deviceDecisions } from "./diagnostics/device-decisions.js";
 import { BundleCapture, diagnosticTargets, type DiagnosticMedia } from "./diagnostics/bundle-capture.js";
+import { isSupervisorIngress, lockCheckPage } from "./diagnostics/lock-check-page.js";
 import { diagnosticsPage } from "./diagnostics/page.js";
 import type { EventImageCapture } from "./diagnostics/event-image-capture.js";
 import { safeCameraModel } from "./domain/safe-camera-model.js";
@@ -328,6 +329,71 @@ export class GatewayServer {
     return json(response, 404, { error: "Not found" });
   }
 
+  /**
+   * Run one consented read-only lock check and project closed results.
+   * The caller authenticates first. With summarize, a failure also returns the
+   * value-free log text so nobody has to search the app log for it.
+   */
+  async #lockStatusTrial(request: IncomingMessage, response: ServerResponse, url: URL, serial: string, summarize = false): Promise<void> {
+    response.setHeader("cache-control", "no-store");
+    const rejectAdmission = (reason: "api_authentication_required" | "feature_disabled" | "operation_unavailable"): void => {
+      logger.warn("lock_status_trial_failed", `stage=admission reason=${reason}`);
+      json(response, 409, { stage: "admission", reason });
+    };
+    if (!this.config.apiToken) return rejectAdmission("api_authentication_required");
+    if (!this.config.experimentalModelControls) return rejectAdmission("feature_disabled");
+    if (!this.provider.readT85V0StatusTrial) return rejectAdmission("operation_unavailable");
+    if (url.search) return json(response, 400, { stage: "admission" });
+    if ((request.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase() !== "application/json") return json(response, 415, { stage: "admission" });
+    let body: Record<string, unknown>;
+    try { body = await readJson(request); } catch { return json(response, 400, { stage: "admission" }); }
+    if (Object.keys(body).length !== 1 || body.consent !== true) return json(response, 400, { stage: "admission" });
+    if (this.#recordingIndexJobs.size || this.#nvrTrialJobs.size) return json(response, 409, { stage: "busy" });
+    const controller = new AbortController(); this.#recordingIndexJobs.add(controller);
+    const deadline = setTimeout(() => controller.abort(), 65_000);
+    const abort = (): void => { if (!response.writableEnded) controller.abort(); };
+    response.once("close", abort); request.once("aborted", abort);
+    if (request.aborted || response.destroyed) controller.abort();
+    try {
+      const result = await this.provider.readT85V0StatusTrial(serial, controller.signal);
+      if (controller.signal.aborted) throw new T85V0StatusError("cancelled");
+      json(response, 200, { reportedState: result.reportedState, batteryPercent: result.batteryPercent, physicalConfirmationRequired: true,
+        ...(isLockAccountRole(result.accountRole) ? { accountRole: result.accountRole } : {}),
+        ...(isLockStatusProtection(result.protection) ? { protection: result.protection } : {}),
+        ...(isLockKeyReply(result.keyReply) ? { keyReply: result.keyReply } : {}) });
+    } catch (error) {
+      const failure = error instanceof T85V0StatusError ? error : new T85V0StatusError(controller.signal.aborted ? "cancelled" : "session");
+      logger.warn("lock_status_trial_failed", t85v0StatusFailureSummary(failure));
+      if (!response.destroyed) json(response, 409, { stage: failure.stage, ...(failure.reason ? { reason: failure.reason } : {}),
+        ...(isLockAccountRole(failure.detail?.accountRole) ? { accountRole: failure.detail.accountRole } : {}),
+        ...(summarize ? { summary: t85v0StatusFailureSummary(failure) } : {}) });
+    } finally {
+      controller.abort(); clearTimeout(deadline); response.removeListener("close", abort);
+      request.removeListener("aborted", abort); this.#recordingIndexJobs.delete(controller);
+    }
+  }
+
+  /**
+   * Serve the lock check to people who opened the app through Home Assistant.
+   *
+   * Home Assistant signs the person in and forwards the request from the
+   * Supervisor's fixed address, so no gateway token has to be revealed. Any other
+   * source is refused, because this port also listens on the local network. It
+   * offers only the read, because that sign-in does not establish who may operate a lock.
+   */
+  async #lockCheck(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
+    response.setHeader("cache-control", "no-store");
+    if (!isSupervisorIngress(request.socket.remoteAddress)) {
+      logger.warn("lock_check_refused", "source=outside_home_assistant");
+      return html(response, 403, "<!doctype html><title>Lock check</title><p>Open this page from the app's Open Web UI button in Home Assistant.</p>");
+    }
+    const locks = this.state.listLocks().filter(lock => lock.readOnly && ["T8520", "T8520J11", "T8520S", "T8502"].includes(lock.model));
+    if (url.pathname === "/lock-check" && request.method === "GET") return html(response, 200, lockCheckPage(locks));
+    const serial = url.pathname.startsWith("/lock-check/run/") ? decodeURIComponent(url.pathname.slice("/lock-check/run/".length)) : "";
+    if (request.method !== "POST" || !locks.some(lock => lock.serial === serial)) return json(response, 404, { stage: "admission" });
+    return await this.#lockStatusTrial(request, response, url, serial, true);
+  }
+
   async #route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
       const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
@@ -388,6 +454,7 @@ export class GatewayServer {
           return json(response, 409, { stage: "preparing" });
         }
       }
+      if (url.pathname === "/lock-check" || url.pathname.startsWith("/lock-check/")) return await this.#lockCheck(request, response, url);
       if (url.pathname === "/diagnostics" && request.method === "GET") {
         return html(response, 200, diagnosticsPage(supervisorIngress));
       }
@@ -634,9 +701,12 @@ export class GatewayServer {
       if (request.method === "POST" && segments[0] === "api" && segments[1] === "locks"
         && segments.length === 4 && (segments[3] === "refresh" || segments[3] === "state" || segments[3] === "settings")) {
         response.setHeader("cache-control", "no-store");
-        if (!this.config.apiToken || !this.config.experimentalE30Locks) return json(response, 409, { error: "Experimental E30 locks are disabled", code: "disabled" });
-        if (!this.state.hasLock(segments[2]!)) return json(response, 404, { error: "Lock not found" });
-        if (this.state.listLocks().find(lock => lock.serial === segments[2])?.readOnly === true) return json(response, 409, { error: "This lock profile is read-only", code: "read_only" });
+        const target = this.state.listLocks().find(lock => lock.serial === segments[2]);
+        const standalone = segments[3] === "state" && target?.controlSupported === true
+          && this.config.experimentalModelControls && this.config.experimentalLockControl === true;
+        if (!this.config.apiToken || !this.config.experimentalE30Locks && !standalone) return json(response, 409, { error: "Experimental E30 locks are disabled", code: "disabled" });
+        if (!target) return json(response, 404, { error: "Lock not found" });
+        if (target.readOnly === true && !standalone) return json(response, 409, { error: "This lock profile is read-only", code: "read_only" });
         if (request.headers["content-type"]?.split(";", 1)[0]?.trim() !== "application/json") return json(response, 415, { error: "Lock operations require application/json" });
         const body = await readJson(request);
         const writing = segments[3] === "state";
@@ -948,38 +1018,7 @@ export class GatewayServer {
       }
       if (request.method === "POST" && segments[0] === "api" && segments[1] === "locks"
         && segments[3] === "status-trial" && segments.length === 4) {
-        response.setHeader("cache-control", "no-store");
-        const rejectAdmission = (reason: "api_authentication_required" | "feature_disabled" | "operation_unavailable"): void => {
-          logger.warn("lock_status_trial_failed", `stage=admission reason=${reason}`);
-          json(response, 409, { stage: "admission", reason });
-        };
-        if (!this.config.apiToken) return rejectAdmission("api_authentication_required");
-        if (!this.config.experimentalModelControls) return rejectAdmission("feature_disabled");
-        if (!this.provider.readT85V0StatusTrial) return rejectAdmission("operation_unavailable");
-        if (url.search) return json(response, 400, { stage: "admission" });
-        if ((request.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase() !== "application/json") return json(response, 415, { stage: "admission" });
-        let body: Record<string, unknown>;
-        try { body = await readJson(request); } catch { return json(response, 400, { stage: "admission" }); }
-        if (Object.keys(body).length !== 1 || body.consent !== true) return json(response, 400, { stage: "admission" });
-        if (this.#recordingIndexJobs.size || this.#nvrTrialJobs.size) return json(response, 409, { stage: "busy" });
-        const controller = new AbortController(); this.#recordingIndexJobs.add(controller);
-        const deadline = setTimeout(() => controller.abort(), 65_000);
-        const abort = (): void => { if (!response.writableEnded) controller.abort(); };
-        response.once("close", abort); request.once("aborted", abort);
-        if (request.aborted || response.destroyed) controller.abort();
-        try {
-          const result = await this.provider.readT85V0StatusTrial(segments[2]!, controller.signal);
-          if (controller.signal.aborted) throw new T85V0StatusError("cancelled");
-          json(response, 200, { reportedState: result.reportedState, batteryPercent: result.batteryPercent, physicalConfirmationRequired: true });
-        } catch (error) {
-          const failure = error instanceof T85V0StatusError ? error : new T85V0StatusError(controller.signal.aborted ? "cancelled" : "session");
-          logger.warn("lock_status_trial_failed", t85v0StatusFailureSummary(failure));
-          if (!response.destroyed) json(response, 409, { stage: failure.stage, ...(failure.reason ? { reason: failure.reason } : {}) });
-        } finally {
-          controller.abort(); clearTimeout(deadline); response.removeListener("close", abort);
-          request.removeListener("aborted", abort); this.#recordingIndexJobs.delete(controller);
-        }
-        return;
+        return await this.#lockStatusTrial(request, response, url, segments[2]!);
       }
       if (request.method === "POST" && segments[0] === "api" && segments[1] === "sensors"
         && segments[3] === "local-motion-trial" && segments.length === 4) {
@@ -1601,7 +1640,7 @@ export class GatewayServer {
       : this.captchaProvider?.isVerificationRequired()
         ? `<p>Eufy sent a six-digit verification code to your account email.</p><form id="verification-form" method="post" action=""><label for="code">Verification code</label><input id="code" name="code" required minlength="6" maxlength="6" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code"><button id="verification-submit" type="submit">Verify and connect</button></form><script>document.getElementById("verification-form").addEventListener("submit",()=>{const button=document.getElementById("verification-submit");button.disabled=true;button.textContent="Checking code...";});</script>${this.captchaProvider?.requestVerificationCode ? this.#newCodeForm(this.captchaProvider) : ""}`
       : connection.state === "connected"
-        ? `<p><strong>Connected to Eufy.</strong></p><p>The gateway is ready. Return to Home Assistant to review your cameras and entities.</p><a class="button" href="/config/integrations/integration/eufy_event_gateway" target="_top">View Eufy integration</a>`
+        ? `<p><strong>Connected to Eufy.</strong></p><p>The gateway is ready. Return to Home Assistant to review your cameras and entities.</p><a class="button" href="/config/integrations/integration/eufy_event_gateway" target="_top">View Eufy integration</a> <a class="button" href="lock-check">Read-only lock check</a>`
         : `<p>No authentication challenge is waiting.</p><p>Current connection: <strong>${escapeHtml(connection.state)}</strong>${connection.detail ? `; ${escapeHtml(connection.detail)}` : ""}.</p>`;
     return html(response, 200, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Eufy Mega Security</title><style>body{font:16px system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1.25rem;color:#202124}main{border:1px solid #ddd;border-radius:12px;padding:1.5rem}img{display:block;max-width:100%;margin:1rem 0;border:1px solid #ddd}label,input,button{display:block;width:100%;box-sizing:border-box}input,button,.button{font:inherit;padding:.75rem;margin:.4rem 0 1rem}.button{display:inline-block;width:auto;border-radius:999px;background:#03a9f4;color:#fff;text-decoration:none}button{cursor:pointer}</style><main><h1>Eufy Mega Security</h1>${message ? `<p role="status">${escapeHtml(message)}</p>` : ""}${content}<p><a href="diagnostics">Open diagnostics</a></p></main></html>`);
   }

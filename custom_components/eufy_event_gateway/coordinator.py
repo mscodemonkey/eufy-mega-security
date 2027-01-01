@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -26,7 +26,10 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .client import GatewayClient, GatewayClientError
+from .client import (
+    GatewayClient, GatewayClientError, doubt_lock_facts, keep_latest_lock_facts, keep_newer_lock_facts, latest_lock_facts,
+    settle_lock_facts,
+)
 from .camera_control_queue import CameraControlNotSentError, CameraControlQueue
 from .const import DOMAIN
 from .image_cache import CameraImageCache
@@ -69,6 +72,26 @@ class EufyGatewayCoordinator(
             hass.async_add_executor_job,
         )
         self._event_task: asyncio.Task[None] | None = None
+
+        # How many inventory events have named each lock. A poll compares these
+        # to tell a gateway event from a command reply, which changes no count.
+        self._lock_events: dict[str, int] = {}
+
+        # Facts that a cancelled or uncertain request put in doubt, by lock, with the
+        # last time known before it acted. They stay withheld until a strictly newer
+        # reading, whichever way it arrives. The counts, kept for each
+        # fact on its own, tell a running poll which doubts are new.
+        self._lock_doubts: dict[str, dict[str, datetime | None]] = {}
+        self._lock_doubt_counts: dict[str, dict[str, int]] = {}
+
+        # When each lock's bolt and settings were last read, and what was published for
+        # them. This outlasts the cached record, so a lock that is removed and comes back
+        # cannot bring an older reading with it.
+        self._lock_latest: dict[str, dict[str, tuple[datetime, dict[str, Any]]]] = {}
+
+        # How many full lock inventories have replaced the cache. One that arrives
+        # during a poll also settles which locks are absent.
+        self._lock_inventories = 0
         self.camera_controls = CameraControlQueue(
             lambda operation: self.config_entry.async_create_background_task(
                 self.hass, operation, "Eufy camera setting"
@@ -166,9 +189,21 @@ class EufyGatewayCoordinator(
         Event and confirmed-command rows are replaced rather than mutated.
         Their identity therefore marks a newer observation, including additions
         and removals, while unchanged rows can still recover from this poll.
+
+        A lock command's reply is no inventory. If only a reply changed a lock, the
+        poll still decides whether that lock is present and may be controlled.
+
+        A full lock inventory that arrives during the poll is newer than the poll, so
+        a lock that it leaves out stays absent, even if no copy of the cache had it.
+
+        If a request ends in doubt during the poll, the poll may have read the lock
+        before the request acted, so even a newer polled reading does not settle it.
+        That goes only for what this request put in doubt. The poll may settle the rest.
         """
         before = {family: dict((self.data or {}).get(family, {}))
                   for family in ("cameras", "stations", "sensors", "locks")}
+        lock_events, lock_inventories = dict(self._lock_events), self._lock_inventories
+        lock_doubts = dict(self._lock_doubt_counts)
 
         # Polling is recovery only. Normal updates arrive through the long-lived
         # SSE connection started after the first successful refresh.
@@ -184,13 +219,30 @@ class EufyGatewayCoordinator(
             "sensors": {sensor["serial"]: sensor for sensor in sensors},
             "locks": {lock["serial"]: lock for lock in locks},
         }
+        for serial, polled in updated["locks"].items():
+            self._outdate_reading(serial, lock_doubts.get(serial, {}), polled)
         for family, previous in before.items():
             current = (self.data or {}).get(family, {})
             for serial in previous.keys() | current.keys():
                 if serial not in current:
                     updated[family].pop(serial, None)
                 elif current[serial] is not previous.get(serial):
-                    updated[family][serial] = current[serial]
+                    if family == "locks":
+
+                        # Only an event says whether the lock exists and what it is called. Its readings go by their own times.
+                        event = serial not in previous or self._lock_events.get(serial) != lock_events.get(serial)
+                        polled = updated[family].get(serial)
+                        if polled:
+                            updated[family][serial] = keep_newer_lock_facts(previous.get(serial, {}), current[serial], polled,
+                                                                            inventory=current[serial] if event else polled)
+                        elif event:
+                            updated[family][serial] = current[serial]
+                    else:
+                        updated[family][serial] = current[serial]
+        if self._lock_inventories != lock_inventories:
+            present = (self.data or {}).get("locks", {})
+            updated["locks"] = {serial: lock for serial, lock in updated["locks"].items() if serial in present}
+        updated["locks"] = {serial: self._settle_lock(lock) for serial, lock in updated["locks"].items()}
         self._sync_device_names(updated)
         return updated
 
@@ -218,9 +270,61 @@ class EufyGatewayCoordinator(
         """Publish normalized lock facts and separate event context, preserving other families."""
         updated = {"cameras": dict(self.cameras), "stations": dict(self.stations),
                    "sensors": dict(self.sensors), "locks": dict(self.locks)}
-        updated["locks"][lock["serial"]] = lock
+        updated["locks"][lock["serial"]] = self._settle_lock(lock)
         self._sync_device_names(updated)
         self.async_set_updated_data(updated)
+
+    def _settle_lock(self, lock: dict[str, Any]) -> dict[str, Any]:
+        """Make one record fit to publish, whichever way it arrived.
+
+        Readings older than the last ones published are replaced by those. Facts that an
+        earlier request put in doubt are withheld, unless this record has a newer reading.
+        """
+        serial = lock["serial"]
+        latest = self._lock_latest.get(serial, {})
+        lock = keep_latest_lock_facts(lock, latest)
+        if serial in self._lock_doubts:
+            lock, left = settle_lock_facts(lock, self._lock_doubts[serial])
+            if left:
+                self._lock_doubts[serial] = left
+            else:
+                del self._lock_doubts[serial]
+        self._lock_latest[serial] = latest_lock_facts(lock, latest)
+        return lock
+
+    def _outdate_reading(self, serial: str, earlier: dict[str, int], reading: dict[str, Any]) -> None:
+        """Keep an answer from settling doubts that arose while it was on its way.
+
+        ``earlier`` counts the doubts when the question left. The answer may have been
+        read before the later request acted, so it proves nothing about those facts.
+        """
+        if serial in self._lock_doubts:
+            doubt = self._lock_doubts[serial]
+            fresh = tuple(fact for fact in doubt if self._lock_doubt_counts[serial][fact] != earlier.get(fact))
+            self._lock_doubts[serial] = doubt_lock_facts(doubt, fresh, reading)
+
+    def lock_doubt_counts(self, serial: str) -> dict[str, int]:
+        """Count the doubts so far, to compare when the reply to a request arrives."""
+        return self._lock_doubt_counts.get(serial, {})
+
+    def async_confirm_lock(self, serial: str, before: dict[str, Any], doubts: dict[str, int], reply: dict[str, Any]) -> None:
+        """Publish a confirmed reply, given the cached record and doubt counts when its request left."""
+        self._outdate_reading(serial, doubts, reply)
+        if serial in self.locks:
+            self.async_set_lock(keep_newer_lock_facts(before, self.locks[serial], reply))
+
+    def async_doubt_lock(self, serial: str, before: dict[str, Any], *facts: str) -> None:
+        """Withhold facts that a cancelled or uncertain request may have changed.
+
+        ``before`` is the cached record when the request left. A lock that was removed
+        meanwhile stays removed, but its old reading must not come back with it later.
+        """
+        self._lock_doubts[serial] = doubt_lock_facts(self._lock_doubts.get(serial, {}), facts, before, self.locks.get(serial, {}),
+                                                    latest=self._lock_latest.get(serial))
+        counts = self._lock_doubt_counts.get(serial, {})
+        self._lock_doubt_counts[serial] = {**counts, **{fact: counts.get(fact, 0) + 1 for fact in facts}}
+        if serial in self.locks:
+            self.async_set_lock({**self.locks[serial], "serial": serial})
 
     def async_set_station(self, station: dict[str, Any]) -> None:
         """Merge confirmed station state and refresh owned HA device metadata."""
@@ -359,21 +463,25 @@ class EufyGatewayCoordinator(
         if isinstance(locks, list):
             updated = {"cameras": dict(self.cameras), "stations": dict(self.stations),
                        "sensors": dict(self.sensors), "locks": {}}
+            self._lock_inventories += 1
             for lock in locks:
                 try:
                     normalized = self.client._lock_state(lock)
                 except GatewayClientError:
                     continue
-                updated["locks"][normalized["serial"]] = normalized
+                updated["locks"][normalized["serial"]] = self._settle_lock(normalized)
+                self._lock_events[normalized["serial"]] = self._lock_events.get(normalized["serial"], 0) + 1
             self._sync_device_names(updated)
             self.async_set_updated_data(updated)
 
         lock = event.get("lock")
         if isinstance(lock, dict):
             try:
-                self.async_set_lock(self.client._lock_state(lock))
+                normalized = self.client._lock_state(lock)
             except GatewayClientError:
-                pass
+                return
+            self._lock_events[normalized["serial"]] = self._lock_events.get(normalized["serial"], 0) + 1
+            self.async_set_lock(normalized)
 
     def _sync_device_names(
         self, data: dict[str, dict[str, dict[str, Any]]]

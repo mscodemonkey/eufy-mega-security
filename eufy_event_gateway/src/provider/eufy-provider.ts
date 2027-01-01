@@ -18,7 +18,9 @@ import { homeBaseLocalAddress, homeBaseLocalAddressSelection, type HomeBaseAddre
 import { QuickResponseListError, isQuickResponseRoute, validQuickResponseId, type DoorbellQuickResponse } from "./quick-responses.js";
 import { ppcsSourceDiagnostic } from "../diagnostics/ppcs-source-diagnostic.js";
 import { GENERATED_CATALOGUE_DEVICES } from "./devices/generated-catalogue.js";
-import { classicLockInventory } from "./classic-lock-inventory.js";
+import {
+  classicLockInventory, heldLockReading, standaloneLockControllable, withDirectReading, type DirectLockReading,
+} from "./classic-lock-inventory.js";
 import { ParameterCheckError, parameterCheckLog, projectDeviceListMotion, type ParameterCheckModel, type ParameterCheckSummary } from "./reported-parameter-check.js";
 import { nvrLiveProfile, NvrLiveControlError, type NvrLiveControl, type NvrLiveControlResult } from "./nvr-live-controls.js";
 import { NvrModeObserver } from "./nvr-mode-observer.js";
@@ -37,12 +39,17 @@ import { NvrGuardError, runNvrGuardTrial, type NvrGuardRequest, type NvrGuardSta
 import { nvrGuardTimeZone, type NvrGuardEffective } from "./nvr-guard-schedule.js";
 import { eventPictureUrl } from "./event-picture-url.js";
 import { ppcsQueryEvidenceSummary } from "../stream/ppcs-query-trace.js";
-import { T85V0StatusError, validT85V0StatusIdentity, type T85V0AdmissionReason, type T85V0StatusBoundary, type T85V0StatusSummary } from "./t85v0-status.js";
+import { T85V0StatusError, t85v0StatusFailureSummary, validT85V0StatusIdentity, type T85V0AdmissionReason, type LockAccountRole, type T85V0StatusBoundary, type T85V0StatusSummary } from "./t85v0-status.js";
+import { confirmLockState, lockCommandOutcome, lockEvidenceIsFresh, lockReadingEvidence, lockCommandTarget, validLockCommandIdentity, type LockCommand, type LockCommandResult } from "./standalone-lock-control.js";
+import {
+  AUTHENTICATED_LOCK_FORMATS, framedLockFirmwareSupported, lockAccountMayOperate, lockAccountRole, lockTimezone, STANDALONE_LOCK_CHANNEL,
+  standaloneLockFormat, type StandaloneLockFormat,
+} from "./standalone-lock-status.js";
 import { LocalMotionCollector, LocalMotionError, type LocalMotionSummary } from "../stream/local-motion-trial.js";
 import { C31IndexError, validateC31IndexWindow, type C31IndexSummary, type C31IndexWindow } from "../stream/c31-recording-index.js";
 import type { E30LockSettingChange, SmartLockState } from "../domain/types.js";
 import { runS100SirenTrial, S100SirenTrialError, type S100SirenFailureStage } from "./s100-siren-trial.js";
-import { E30LockProvider } from "./e30-lock-provider.js";
+import { E30LockProvider, isLockChangeEvent } from "./e30-lock-provider.js";
 import { E30LockError } from "./e30-lock-protocol.js";
 import { careMonitorPushKind, careMonitorSensorState } from "./care-monitor.js";
 import { E21ControlError, e21Readings, e21PreferenceContracts, e21PreferenceNames, isE21, validateE21Preference } from "./e21-profile.js";
@@ -86,7 +93,7 @@ import { cameraCapabilityLogSummaries, describeCameraCapabilities, cameraDetecti
 import { generalRtcBinding, GeneralRtcTrial, GeneralRtcPinLimiter, type GeneralRtcTrialLease, type GeneralRtcBinding } from "./general-rtc-trial.js";
 import { GeneralRtcError } from "../stream/general-rtc-protocol.js";
 import { catalogueIntegrationStatus, hasMainsBatterySentinel } from "./camera-capability-core.js";
-import { GeneralRtcPreparationError, VerificationCodeCooldownError, type GeneralRtcPreparationState, type CameraProvider, type CaptchaChallenge, type CaptchaProvider, type ProviderEvents } from "./provider.js";
+import { GeneralRtcPreparationError, VerificationCodeCooldownError, type GeneralRtcPreparationState, type CameraProvider, type CaptchaChallenge, type CaptchaProvider, type LockActionResult, type ProviderEvents } from "./provider.js";
 import { GeneralRtcPreparation } from "./general-rtc-preparation.js";
 import { T8417ReadShapeTracker } from "./t8417-read-shape.js";
 import { PushEventDeduplicator } from "./push-event-deduplicator.js";
@@ -115,6 +122,9 @@ class AlarmReadRouteChangedError extends Error {
 
 const logger = createLogger("provider");
 const knownPushModels = new Set(GENERATED_CATALOGUE_DEVICES.flatMap(device => device.models));
+/** Allow about eight seconds for the bolt after a framed lock accepts a command. */
+const FRAMED_LOCK_EXTRA_READS = 4;
+const FRAMED_LOCK_READ_INTERVAL_MILLISECONDS = 2_000;
 const DSK_REFRESH_SKEW_MILLISECONDS = 60_000;
 
 // Long enough for a call to finish starting or moving, short of the wait a viewer will sit through.
@@ -218,6 +228,15 @@ export interface EufyProviderConfig {
 
   /** Explicit E30 MQTT opt-in, independent of camera admission and controls. */
   readonly experimentalE30Locks?: boolean;
+
+  /** Independent opt-in for lock and unlock commands to a standalone lock. */
+  readonly experimentalLockControl?: boolean;
+
+  /**
+   * Replaces the reviewed list of lock formats with authenticated readings. The
+   * app never sets this. Tests use it to exercise control while that list is empty.
+   */
+  readonly authenticatedLockFormats?: ReadonlySet<StandaloneLockFormat>;
 
   /** Default-off NVR transport admission for private Diagnostics tests. */
   readonly experimentalNvrLive?: boolean;
@@ -907,6 +926,12 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   readonly #recordingReservations = new Set<string>();
   readonly #trialPeers = new Map<string, symbol>();
   #classicLocks: SmartLockState[] = [];
+
+  /** Recent readings taken from standalone locks themselves, kept while Eufy's cloud catches up. */
+  readonly #directLockReadings = new Map<string, DirectLockReading>();
+
+  /** Runs one standalone lock command at a time, so locking two doors together works. */
+  #lockCommandQueue: Promise<unknown> = Promise.resolve();
   #parameterCheck: AbortController | null = null;
   readonly #localMotionAborters = new Map<string, AbortController>();
   readonly #lockStatusAborters = new Map<string, AbortController>();
@@ -923,6 +948,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   readonly #trialSessions = new Map<string, FirstPartyPpcsSession>();
   readonly #trialSirenStops = new Map<string, { readonly cameraId: string; readonly stop: () => Promise<void>; readonly finished: Promise<void> }>();
   readonly #recordingSessions = new Map<string, FirstPartyPpcsSession>();
+
+  /** Public keys of T8520 locks, kept only in memory so later commands need no extra cloud request. */
+  readonly #lockPublicKeys = new Map<string, string>();
   readonly #dskKeys = new Map<string, { readonly key: string; readonly expiresAt: number | null }>();
   readonly #dskRefreshes = new Map<string, Promise<{ readonly key: string; readonly expiresAt: number | null } | null>>();
   readonly #cipherKeys = new Map<string, string>();
@@ -1019,11 +1047,65 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
   }
 
   /** Change lock state once and require an independent correlated query response. */
-  async setLockState(serial: string, locked: boolean, signal?: AbortSignal, onDispatch?: () => void): Promise<SmartLockState> {
+  async setLockState(serial: string, locked: boolean, signal?: AbortSignal, onDispatch?: () => void): Promise<LockActionResult> {
     this.#assertRtcPreparationIdle();
     if (this.#generalRtcReserved(serial)) throw new E30LockError("busy");
+    if (this.#classicLocks.some(lock => lock.serial === serial && lock.controlSupported)) {
+      const turn = this.#lockCommandQueue.then(() => this.#withGeneralRtcLockOperation(serial, () => this.#setStandaloneLockState(serial, locked, signal, onDispatch)));
+      this.#lockCommandQueue = turn.catch(() => undefined);
+      return turn;
+    }
     if (!this.#locks) throw new E30LockError("unavailable");
     return this.#withGeneralRtcLockOperation(serial, () => this.#locks!.setLocked(serial, locked, signal, onDispatch));
+  }
+
+  /** Run one owned command, publish what the lock itself reported and reduce failures to the public categories. */
+  async #setStandaloneLockState(serial: string, locked: boolean, signal?: AbortSignal, onDispatch?: () => void): Promise<LockActionResult> {
+
+    // An automation may ask again at once, so wait out the short rest between connections instead of failing.
+    const rest = (this.#lockStatusCooldowns.get(serial) ?? 0) - Date.now();
+    if (rest > 0) {
+      try { await cancellableDelay(Math.min(rest, 10_000), undefined, signal ? { signal } : undefined); }
+      catch { throw new E30LockError("unavailable"); }
+    }
+    let result: LockCommandResult, state: SmartLockState | null = null;
+
+    // From here the bolt may move, so a cloud value that arrives before the result must not show the old state as current.
+    const dispatched = (): void => {
+      this.#directLockReadings.set(serial, { state: "unknown", batteryPercent: null, readAt: Date.now() });
+      onDispatch?.();
+    };
+
+    // Publish as soon as the lock has answered. Closing the connection takes time, and a change meanwhile must count as later.
+    const onResult = ({ after, batteryPercent }: LockCommandResult): void => {
+      state = this.#publishStandaloneLock(serial, { state: after, batteryPercent, readAt: Date.now() });
+    };
+    try { result = await this.runLockCommandTrial(serial, locked ? "lock" : "unlock", signal ?? new AbortController().signal, dispatched, onResult); }
+    catch (error) {
+      const failure = error instanceof T85V0StatusError ? error : new T85V0StatusError("session");
+      logger.warn("lock_command_failed", t85v0StatusFailureSummary(failure));
+      if (failure.detail?.commandSent) this.#publishStandaloneLock(serial, { state: "unknown", batteryPercent: null, readAt: Date.now() });
+      throw new E30LockError(failure.detail?.commandSent ? "outcome_unknown" : failure.stage === "busy" ? "busy" : "unavailable");
+    }
+    if (result.outcome === "refused") throw new E30LockError(result.after === result.before ? "refused" : "outcome_unknown");
+    if (result.outcome === "unconfirmed" || !result.confirmation || !state) throw new E30LockError("outcome_unknown");
+    return { ...state as SmartLockState, confirmation: result.confirmation };
+  }
+
+  /** Publish one direct reading. "unknown" means the bolt may have moved, and lasts until a later observation. */
+  #publishStandaloneLock(serial: string, reading: DirectLockReading): SmartLockState | null {
+    const current = this.#classicLocks.find(lock => lock.serial === serial);
+    if (!current) return null;
+    this.#directLockReadings.set(serial, reading);
+    const next = withDirectReading(current, reading);
+    this.#classicLocks = this.#classicLocks.map(lock => lock === current ? next : lock);
+    this.#publishLocks();
+    return next;
+  }
+
+  /** Publish both lock families together, because each update replaces the whole list. */
+  #publishLocks(): void {
+    if (this.#locks || this.config.experimentalModelControls) this.#events?.locks?.([...(this.#locks?.list() ?? []), ...this.#classicLocks]);
   }
 
   /** Forward one closed settings operation through the lock registry's shared lease. */
@@ -1523,20 +1605,62 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
 
 
   /**
-   * Read attached FamiLock status under the existing account and an exclusive
-   * parent lease. The app selects the device administrator for the query identity
-   * even on shared access. Fresh inventory and the authenticated session must
+   * Read one lock's status under the existing account and an exclusive station
+   * lease. A FamiLock is reached through its HomeBase 3. An exact standalone
+   * T8520 or T8502 is its own station, and also reports the account's role. The
+   * app selects the device administrator for the query identity even on shared access. Fresh inventory and the authenticated session must
    * remain unchanged throughout this read. No lock operation is admitted here.
    */
   async readT85V0StatusTrial(serial: string, signal: AbortSignal): Promise<T85V0StatusSummary> {
+    return await this.#lockTrial(serial, signal) as T85V0StatusSummary;
+  }
+
+  /**
+   * Send one lock or unlock command to an exact standalone T8520 or T8502 on explicit request.
+   *
+   * It needs its own opt-in, the lock's owner account and a lock format with
+   * authenticated readings. The lock is read first and nothing is sent when that
+   * reading is not authenticated, already matches or is unknown. It is read again
+   * afterwards. Only that authenticated reading can confirm the command, and it
+   * never overrides a refusal. ``onResult`` gets the result as soon as it is
+   * known, before the connection closes.
+   */
+  async runLockCommandTrial(serial: string, command: LockCommand, signal: AbortSignal, onDispatch?: () => void,
+    onResult?: (result: LockCommandResult) => void): Promise<LockCommandResult> {
+    this.#assertRtcPreparationIdle();
+    if (!this.config.experimentalLockControl || command !== "lock" && command !== "unlock") throw new T85V0StatusError("admission", "feature_disabled");
+    return await this.#lockTrial(serial, signal, command, onDispatch, onResult) as LockCommandResult;
+  }
+
+  /** Own one exclusive standalone or attached lock connection for a reading or a command. */
+  async #lockTrial(serial: string, signal: AbortSignal, command?: LockCommand, onDispatch?: () => void,
+    onResult?: (result: LockCommandResult) => void): Promise<T85V0StatusSummary | LockCommandResult> {
     this.#assertRtcPreparationIdle();
     const device = this.#devices.get(serial), generation = this.#startupGeneration;
     const accountBinding = this.#client.authenticatedBinding();
-    const peer = device ? this.#devices.get(device.parentSerial) : undefined;
+    const standalone = device ? standaloneLockFormat(device) : null;
+    const peer = device ? standalone ? device : this.#devices.get(device.parentSerial) : undefined;
+    if (command && !standalone) throw new T85V0StatusError("admission", "unsupported_model");
+    if (command && !this.#authenticatedLockFormats().has(standalone!)) throw new T85V0StatusError("admission", "authenticated_reading_unavailable");
+    let accountRole: LockAccountRole | undefined, timezone: string | null = null;
+    let shortUserId = "", userName = "", commandSent = false, mayOperate = false;
+    const standaloneReason = (rows: readonly MegaInventoryDevice[], lock: MegaInventoryDevice): T85V0AdmissionReason | null => {
+      if (lock.category !== "eufy_security" || lock.parentSerial && lock.parentSerial !== lock.serial
+        || !lock.p2pDid || !lock.p2pConnection) return "station_route_unavailable";
+      if (standalone === "framed" && !framedLockFirmwareSupported(lock.firmware)) return "firmware_unsupported";
+      if (!lock.adminUserId) return "owner_binding_unavailable";
+      if (!validT85V0StatusIdentity({ serial, accountId: lock.adminUserId, channel: STANDALONE_LOCK_CHANNEL })) return "identity_unavailable";
+      const matches = rows.filter(row => row.serial === serial);
+      if (matches.length !== 1 || rows.some(row => row.serial !== serial && row.parentSerial === serial)) return "ambiguous_inventory";
+      const fresh = matches[0]!;
+      return inventoryBindingChanged(lock, fresh) || fresh.p2pDid !== lock.p2pDid || fresh.p2pConnection !== lock.p2pConnection
+        || fresh.firmware !== lock.firmware ? "inventory_changed" : null;
+    };
     const admissionReason = (rows: readonly MegaInventoryDevice[]): T85V0AdmissionReason | null => {
       if (!accountBinding) return "api_authentication_required";
       if (!accountBinding()) return "inventory_changed";
       if (!device) return "device_unavailable";
+      if (standalone) return standaloneReason(rows, device);
       if (device.model !== "T85V0" || device.deviceType !== 203) return "unsupported_model";
       if (device.channel === null || !Number.isInteger(device.channel) || device.channel < 0 || device.channel > 254) return "channel_unavailable";
       if (!peer || !(peer.model === "T8030" && peer.deviceType === 18) || device.parentSerial === device.serial
@@ -1568,12 +1692,18 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       || (this.#lockStatusCooldowns.get(station.serial) ?? 0) > Date.now()) throw new T85V0StatusError("busy");
     const controller = new AbortController();
     const releaseTrialPeer = this.#reserveTrialPeer(station.serial); this.#lockStatusAborters.set(station.serial, controller);
-    let session: FirstPartyPpcsSession | null = null;
+    let session = null as FirstPartyPpcsSession | null;
     let boundary: T85V0StatusBoundary = "inventory";
     let started = false;
+    const began = Date.now(), timings: string[] = [];
+
+    // Every later query time must be greater, so an answer in the same second still shows which came first.
+    const markRequest = (): number => this.#lockStatusTime = Math.max(this.#lockStatusTime, Math.floor(Date.now() / 1000));
+    let requestedAt = command ? markRequest() : 0;
+    const mark = (step: string): void => { timings.push(`${step}_ms=${Date.now() - began}`); };
     let failure: T85V0StatusError | null = null, finished = false;
     const abort = (): void => { controller.abort(); session?.close(); };
-    const deadline = setTimeout(() => { failure = new T85V0StatusError("timeout"); abort(); }, 60_000);
+    const deadline = setTimeout(() => { failure = new T85V0StatusError("timeout"); abort(); }, command ? 100_000 : 60_000);
     const bindingTimer = setInterval(() => {
       if (admissionReason([...this.#devices.values()]) !== null || generation !== this.#startupGeneration || this.#recordingClosing) {
         failure = new T85V0StatusError("cancelled"); abort();
@@ -1600,21 +1730,40 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       finally { controller.signal.removeEventListener("abort", cancel); }
     };
     const fresh = async (): Promise<void> => {
-      const inventory = await owned(() => this.#client.inventory(controller.signal));
+
+      // Each cloud request waits its turn, so a command leaves out the battery charging details.
+      const inventory = await owned(() => this.#client.inventory(controller.signal, command ? { includeChargingDays: false } : {}));
       if (inventory.devices.filter(row => row.device_sn === serial).length !== 1
         || inventory.devices.filter(row => row.device_sn === station.serial).length !== 1) throw new T85V0StatusError("admission", "ambiguous_inventory");
-      const reason = admissionReason(parseMegaInventory(inventory));
+      const rows = parseMegaInventory(inventory), reason = admissionReason(rows);
+      if (standalone) {
+        const row = rows.find(candidate => candidate.serial === serial);
+        if (row) accountRole = lockAccountRole(row, id => this.#client.isAuthenticatedUser(id));
+        mayOperate = row !== undefined && lockAccountMayOperate(row, id => this.#client.isAuthenticatedUser(id));
+        const source = inventory.devices.find(candidate => candidate.device_sn === serial);
+        timezone = lockTimezone(source?.time_zone);
+        const member = source?.member as Record<string, unknown> | undefined;
+        shortUserId = typeof member?.short_user_id === "string" ? member.short_user_id : "";
+
+        // The lock only shows this name in its history. Shared members may have none, so use the E30 fallback.
+        userName = typeof member?.nick_name === "string" && member.nick_name.trim() ? member.nick_name.trim().slice(0, 128)
+          : this.config.username.split("@")[0] || "Home Assistant";
+      }
       if (reason) throw new T85V0StatusError("admission", reason);
+      if (command && !mayOperate) throw new T85V0StatusError("admission", "owner_account_required");
+      if (command && !/^[a-f0-9]{4}$/i.test(shortUserId)) {
+        throw new T85V0StatusError("admission", shortUserId ? "member_number_unusable" : "member_number_missing");
+      }
+      if (standalone === "classic" && !timezone) throw new T85V0StatusError("admission", "timezone_unavailable");
     };
-    try {
-      await fresh();
-      boundary = "connection_key";
+    const connect = async (): Promise<void> => {
       const dsk = await owned(() => this.#dskKey(station.serial));
-      if (!dsk) throw new T85V0StatusError("admission", "connection_key_unavailable");
+      if (!dsk) throw new T85V0StatusError("admission", "connection_key_unavailable", "connection_key");
       session = new FirstPartyPpcsSession({ stationSerial: station.serial, p2pDid: station.p2pDid!,
         appConnection: station.p2pConnection!, localAddress: homeBaseLocalAddress(station, this.config.homeBaseLocalAddresses ?? []), dskKey: dsk.key,
-        channel: device!.channel!, cameraModel: "T85V0", stationModel: station.model,
-        accountId: station.adminUserId!, homeBaseAttached: true, purpose: "control", maxSeconds: 45,
+        channel: standalone ? STANDALONE_LOCK_CHANNEL : device!.channel!, cameraModel: standalone ? device!.model : "T85V0", stationModel: station.model,
+        accountId: station.adminUserId!, homeBaseAttached: !standalone, purpose: "control", maxSeconds: command ? 90 : 45,
+        ...(standalone ? { standaloneLockStatus: true } : {}), ...(command ? { standaloneLockControl: true } : {}),
         resolveCipherKey: id => this.#resolveCipherKey(id, station) });
       this.#trialSessions.set(station.serial, session);
       const closed = (): void => { if (!finished) { failure ??= new T85V0StatusError("session"); controller.abort(); } };
@@ -1622,18 +1771,111 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       boundary = "connect";
       await owned(() => { started = true; return session!.start(); });
       if (session.stats.closeReason !== "open") throw new T85V0StatusError("session");
-      boundary = "inventory"; await fresh(); current();
-      const now = Math.floor(Date.now() / 1000);
-      const keyTime = Math.max(now, this.#lockStatusTime + 1);
-      if (keyTime > 0xffffffff || this.#lockStatusSequence >= 0xffffffff) throw new T85V0StatusError("admission", "query_counter_exhausted");
-      this.#lockStatusTime = keyTime;
+      mark("connected");
+    };
+    const lockKey = async (): Promise<string> => {
+      if (!command || standalone !== "classic") return "";
+      const cached = this.#lockPublicKeys.get(serial);
+      if (cached) return cached;
+      try {
+        const publicKey = await owned(() => this.#client.lockPublicKey(serial, controller.signal));
+        this.#lockPublicKeys.set(serial, publicKey);
+        return publicKey;
+      } catch (error) { throw error instanceof T85V0StatusError ? error : failure ?? new T85V0StatusError("admission", "lock_key_unavailable", "connection_key"); }
+    };
+    try {
+      let publicKey = "";
+      if (command) {
+
+        // Connecting cannot move the bolt, so it overlaps the cloud check. Nothing is sent unless both succeed.
+        [, publicKey] = await Promise.all([fresh().then(() => mark("checked")), lockKey(), connect()]);
+        if (!validLockCommandIdentity({ format: standalone!, serial, accountId: device!.adminUserId!, shortUserId, userName, publicKey, keyTime: 0 })) {
+          throw new T85V0StatusError("admission", "lock_key_unavailable");
+        }
+      } else {
+        await fresh();
+        boundary = "connection_key"; await connect();
+        boundary = "inventory"; await fresh();
+      }
+      current();
+
+      // Framed answers are matched by this time, so every request on a connection needs its own.
+      const nextKeyTime = (): number => {
+        const next = Math.max(Math.floor(Date.now() / 1000), this.#lockStatusTime + 1);
+        if (next > 0xffffffff || this.#lockStatusSequence >= 0xffffffff) throw new T85V0StatusError("admission", "query_counter_exhausted");
+        return this.#lockStatusTime = next;
+      };
+
+      // A command's requests date its proof, so each waits until the clock reaches its time and none lies in the future.
+      const reachedKeyTime = async (): Promise<number> => {
+        const next = nextKeyTime();
+        for (let wait = next * 1_000 - Date.now(); wait > 0; wait = next * 1_000 - Date.now()) {
+          await owned(() => cancellableDelay(Math.min(wait, 1_000), undefined, { signal: controller.signal }));
+        }
+        return next;
+      };
+      const seconds = (): number => Math.floor(Date.now() / 1_000);
       const sequence = ++this.#lockStatusSequence;
-      const summary = await owned(() => session!.readT85V0Status({ serial, accountId: device!.adminUserId!, channel: device!.channel! }, keyTime, sequence, current, phase => { boundary = phase; }));
+      if (command) {
+        const read = async (): Promise<T85V0StatusSummary> => {
+          const keyTime = await reachedKeyTime();
+          return owned(() => session!.readStandaloneLockStatus({ format: standalone!, serial, accountId: device!.adminUserId!, timezone, keyTime },
+            current, phase => { boundary = phase; if (phase === "reply" && !commandSent) mark("asked"); }));
+        };
+        const target = lockCommandTarget(command), first = await read(), firstReceivedAt = seconds(); mark("read");
+        const before = first.reportedState;
+        const role = accountRole ? { accountRole } : {};
+        const finish = (result: LockCommandResult): LockCommandResult => { onResult?.(result); return result; };
+
+        // If this reading would not count as proof, no later one could confirm the command, so do not move the bolt.
+        const now = lockReadingEvidence(first);
+        if (!lockEvidenceIsFresh(now, serial, requestedAt, firstReceivedAt)) throw new T85V0StatusError("admission", "authenticated_reading_unavailable");
+        if (before === "unknown") throw new T85V0StatusError("admission", "current_state_unknown");
+        const already = confirmLockState(now, serial, target, requestedAt, firstReceivedAt);
+        if (already) return finish({ command, outcome: "already", before, after: before, batteryPercent: first.batteryPercent, resultCode: null, ...role, confirmation: already });
+
+        // The next step is the only one that can move the bolt.
+        boundary = "command";
+        const commandTime = await reachedKeyTime();
+        const answer = await owned(() => session!.commandStandaloneLock({ format: standalone!, serial, accountId: device!.adminUserId!, shortUserId, userName,
+          publicKey, keyTime: commandTime }, command, standalone === "framed" ? commandTime : 1 + Math.floor(Math.random() * 999), current, () => { commandSent = true; requestedAt = markRequest(); onDispatch?.(); }));
+        mark("answered");
+
+        // Past this point the bolt may have moved, so report uncertainty instead of failing.
+        let last: T85V0StatusSummary | null = null;
+        try {
+          last = await read();
+
+          // A framed lock answers when it accepts, before the bolt finishes. Reading again is safe because it cannot move it.
+          for (let extra = 0; standalone === "framed" && answer.resultCode === 0 && last.reportedState !== target && extra < FRAMED_LOCK_EXTRA_READS; extra++) {
+            await owned(() => new Promise(resolve => setTimeout(resolve, FRAMED_LOCK_READ_INTERVAL_MILLISECONDS)));
+            last = await read();
+          }
+        } catch { last = null; }
+
+        // Any other reading states nothing that may be published or acted on.
+        const evidence = lockReadingEvidence(last), receivedAt = seconds();
+        const proven = lockEvidenceIsFresh(evidence, serial, requestedAt, receivedAt) ? last : null;
+        const confirmation = confirmLockState(evidence, serial, target, requestedAt, receivedAt);
+        const after = proven?.reportedState ?? "unknown", batteryPercent = proven?.batteryPercent ?? first.batteryPercent;
+        const outcome = lockCommandOutcome(answer, confirmation);
+
+        // A lock that was set up again has a new key, so fetch it again after any doubt.
+        if (outcome !== "confirmed") this.#lockPublicKeys.delete(serial);
+        logger.info("lock_command_trial", `command=${command} outcome=${outcome} before=${before} after=${after} result_code=${answer.resultCode ?? "none"} reported=${answer.reported} ${timings.join(" ")} finished_ms=${Date.now() - began}`);
+        return finish({ command, outcome, before, after, batteryPercent, resultCode: answer.resultCode, ...role, ...(outcome === "confirmed" ? { confirmation: confirmation! } : {}) });
+      }
+      const keyTime = nextKeyTime();
+      const summary = await owned(() => standalone
+        ? session!.readStandaloneLockStatus({ format: standalone, serial, accountId: device!.adminUserId!, timezone, keyTime },
+          current, phase => { boundary = phase; })
+        : session!.readT85V0Status({ serial, accountId: device!.adminUserId!, channel: device!.channel! }, keyTime, sequence, current, phase => { boundary = phase; }));
       boundary = "confirmation"; await fresh(); current();
-      return summary;
+      return standalone ? { ...summary, ...(accountRole ? { accountRole } : {}) } : summary;
     } catch (error) {
       const result = error instanceof T85V0StatusError ? error : failure ?? new T85V0StatusError(controller.signal.aborted ? "cancelled" : "session");
-      throw new T85V0StatusError(result.stage, result.reason, result.boundary ?? boundary, result.query);
+      const detail = standalone ? { ...result.detail, ...(accountRole ? { accountRole } : {}), ...(command ? { commandSent } : {}) } : result.detail;
+      throw new T85V0StatusError(result.stage, result.reason, result.boundary ?? boundary, result.query, detail);
     } finally {
       finished = true; clearTimeout(deadline); clearInterval(bindingTimer); signal.removeEventListener("abort", abort);
       controller.abort(); session?.close(); await session?.waitUntilClosed();
@@ -1991,11 +2233,22 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
     if (!this.#rtcPreparation.gated) this.#applyLockInventory(rows, initial);
   }
 
+  /** Name the lock formats that may be controlled at all, because their readings can be authenticated. */
+  #authenticatedLockFormats(): ReadonlySet<StandaloneLockFormat> { return this.config.authenticatedLockFormats ?? AUTHENTICATED_LOCK_FORMATS; }
+
   /** Publish cached read-only locks separately from the MQTT adapter's actuator authority. */
   #applyLockInventory(rows: MegaInventory["devices"], initial: boolean): void {
-    this.#classicLocks = classicLockInventory(rows, this.config.experimentalModelControls === true, Date.now());
+    const now = Date.now();
+    this.#classicLocks = classicLockInventory(rows, this.config.experimentalModelControls === true, now).map(cloud => {
+      const row = rows.find(candidate => candidate.device_sn === cloud.serial);
+      const controllable = this.config.experimentalLockControl === true && row !== undefined
+        && standaloneLockControllable(row, id => this.#client.isAuthenticatedUser(id), this.#authenticatedLockFormats());
+      const held = heldLockReading(cloud, row, this.#directLockReadings.get(cloud.serial), now);
+      if (!held) this.#directLockReadings.delete(cloud.serial);
+      return { ...held ?? cloud, ...(controllable ? { controlSupported: true as const } : {}) };
+    });
     if (this.#locks) this.#locks.inventory(rows, initial);
-    else if (this.config.experimentalModelControls) this.#events?.locks?.(this.#classicLocks);
+    else this.#publishLocks();
   }
 
   /** Snapshot an existing source, preserving sampled-instance identity without starting work. */
@@ -6371,6 +6624,7 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       this.#devices.set(device.serial, observed);
     }
     this.#dskKeys.clear();
+    this.#lockPublicKeys.clear();
     this.#cipherKeys.clear();
     this.#originalCipherKeys.clear();
     const peers = [...new Map(devices
@@ -8203,6 +8457,14 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
       ) + ` visit_ref=${this.#visitLogReference(event)}`,
     );
     if (this.#locks?.acceptPushHint(event)) return;
+
+    // A lock change, including auto-lock, is worth an early cloud read. It does not contact the lock.
+    if (event.eventType !== null && isLockChangeEvent(event.eventType)
+      && this.#classicLocks.some(lock => lock.serial === event.cameraSerial && lock.controlSupported)) {
+      logger.info("lock_push_refresh", `event_type=${event.eventType}`);
+      void this.#refreshInventoryReads().catch(() => undefined);
+      return;
+    }
     if (e50) {
       if (!e50PersonAccepted) return;
       const admitPicture = this.#e50EventPicturesAdmitted(device) && Boolean(event.eventId);

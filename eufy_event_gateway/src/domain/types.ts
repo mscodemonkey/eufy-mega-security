@@ -554,8 +554,15 @@ export interface SmartLockState {
   /** Lock-owned inventory metadata; it does not refresh the physical state observation. */
   readonly firmware?: string | null;
 
-  /** A cloud inventory profile has no lock, unlock, settings or query authority. */
+  /** This observation comes from a profile without settings or query authority. */
   readonly readOnly?: true;
+
+  /**
+   * Separate, opt-in authority to lock and unlock a standalone lock. It keeps
+   * readOnly set, so an older Home Assistant integration still accepts the lock
+   * and shows it without controls.
+   */
+  readonly controlSupported?: true;
 
   /** Receipt of cached cloud facts must never be claimed as a physical device query. */
   readonly observationSource?: "cloud_inventory" | "device_query";

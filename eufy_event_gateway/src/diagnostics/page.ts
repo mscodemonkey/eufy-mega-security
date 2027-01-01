@@ -122,12 +122,12 @@ ${supervisorIngress ? tokenField : ""}
 <video id="doorbell-video" controls hidden style="max-width:100%"></video>
 <a id="doorbell-download" hidden download="eufy-doorbell-test.mp4">Download private test clip</a>
 <p>The clip stays in this browser and is never uploaded automatically. Keep it private. If the test fails, share only the doorbell_rtc_trial_failed log line.</p></details>
-<details><summary>Experimental FamiLock status check</summary>
-<p>Enable experimental model controls, then select a FamiLock S3 or S3 Max (T85V0) connected to HomeBase 3. Close live viewers first. This requests the reported lock state and battery once. It does not lock, unlock or change any settings.</p>
+<details><summary>Experimental lock status check</summary>
+<p>Enable experimental model controls, then select a FamiLock S3 or S3 Max (T85V0) connected to HomeBase 3, or a T8520 or T8502 lock on its own Wi-Fi connection. Close live viewers first. This makes one check of the reported lock state and battery. For a T8520 or T8502 it also shows this account's role on the lock. It does not lock, unlock or change any settings.</p>
 <p>This check has not been confirmed on hardware. Compare its answer with the lock's existing physical state and the Eufy app, without operating the lock. A timeout is inconclusive. This does not add a Home Assistant lock control.</p>
-<label><input id="lock-status-consent" type="checkbox"> I agree to one experimental read-only FamiLock status check.</label>
-<button id="lock-status-start">Check FamiLock status once</button><button id="lock-status-cancel">Cancel status check</button>
-<pre id="lock-status-result" role="status">No FamiLock status check started.</pre></details>
+<label><input id="lock-status-consent" type="checkbox"> I agree to one experimental read-only lock status check.</label>
+<button id="lock-status-start">Check lock status once</button><button id="lock-status-cancel">Cancel status check</button>
+<pre id="lock-status-result" role="status">No lock status check started.</pre></details>
 <details><summary>Experimental T8910 local motion test</summary>
 <p>Enable experimental model controls, then select one T8910 motion sensor connected to HomeBase 2 or 3. This listens for 45 seconds without changing sensor settings. Keep your current phone notification and security settings. Walk past the sensor while the test runs.</p>
 <p>We have not confirmed local delivery on hardware. This test does not add phone-independent Home Assistant motion yet. It checks cloud device information and may contact Eufy to find the HomeBase. Its connection may briefly compete with viewing in the Eufy app. Close live viewers first.</p>
@@ -622,6 +622,7 @@ action('nvr-guard-start', async () => {
   } catch { el('nvr-guard-status').textContent = job.signal.aborted ? 'Cancellation requested. Gateway restoration may still be running. Check the NVR and restore Schedule in Eufy if needed.' : failureMessage + ' If it failed, share only the nvr_guard_trial_failed line.'; }
   finally { if(nvrGuardJob === job) nvrGuardJob = null; el('nvr-guard-timezone').value = ''; el('nvr-guard-consent').checked = false; el('nvr-guard-start').disabled = false; el('nvr-guard-consent').checked = false; }
 });
+const lockRole = role => ['owner','admin','guest','unknown'].includes(role) ? ' Account role: ' + role + '.' : '';
 const cancelLockStatus = () => { if(lockStatusJob) lockStatusJob.abort(); el('lock-status-consent').checked = false; };
 el('lock-status-cancel').addEventListener('click', cancelLockStatus);
 el('device').addEventListener('change', cancelLockStatus);
@@ -702,7 +703,7 @@ el('event-picture-start').onclick = async () => {
 };
 action('lock-status-start', async () => {
   const selected = el('device').value;
-  if(lockStatusJob || !selected || !el('lock-status-consent').checked) throw Error('Select one T85V0 and confirm status-check consent.');
+  if(lockStatusJob || !selected || !el('lock-status-consent').checked) throw Error('Select one T85V0, T8520 or T8502 and confirm status-check consent.');
   const job = new AbortController(); lockStatusJob = job; el('lock-status-start').disabled = true;
   el('lock-status-result').textContent = 'Checking the reported state once. The lock will not be operated.';
   try {
@@ -713,13 +714,13 @@ action('lock-status-start', async () => {
     if(job.signal.aborted || el('device').value !== selected) return;
     if(!response.ok) {
       const stage = ['admission','busy','cancelled','timeout','session','malformed','rejected'].includes(result.stage) ? result.stage : 'session';
-      const reasons = {"api_authentication_required": "API authentication must be enabled for this diagnostic.", "feature_disabled": "Experimental model controls are disabled.", "device_unavailable": "The selected device is not in the current inventory.", "unsupported_model": "This check supports only the exact T85V0 model and type.", "channel_unavailable": "A valid child channel is unavailable.", "owner_binding_unavailable": "Current device and HomeBase ownership could not be verified.", "owner_account_required": "This read needs an existing owner-authorized connection. Do not switch accounts just for this test.", "station_route_unavailable": "The required HomeBase 3 connection is unavailable.", "identity_unavailable": "The selected device identity cannot support this read.", "connection_key_unavailable": "The HomeBase connection key is unavailable.", "ambiguous_inventory": "Current inventory does not identify one device and child channel.", "inventory_changed": "The account, device ownership or connection binding changed during the check.", "operation_unavailable": "The check was cancelled or its provider is shutting down.", "query_counter_exhausted": "The current read sequence cannot safely allocate another query."};
+      const reasons = {"api_authentication_required": "API authentication must be enabled for this diagnostic.", "feature_disabled": "Experimental model controls are disabled.", "device_unavailable": "The selected device is not in the current inventory.", "unsupported_model": "This check supports only the exact T85V0, T8520 and T8502 models and types.", "channel_unavailable": "A valid child channel is unavailable.", "owner_binding_unavailable": "Current device and HomeBase ownership could not be verified.", "owner_account_required": "This read needs an existing owner-authorized connection. Do not switch accounts just for this test.", "station_route_unavailable": "The required direct or HomeBase 3 connection is unavailable.", "identity_unavailable": "The selected device identity cannot support this read.", "connection_key_unavailable": "The connection key is unavailable.", "ambiguous_inventory": "Current inventory does not identify one device and child channel.", "inventory_changed": "The account, device ownership or connection binding changed during the check.", "operation_unavailable": "The check was cancelled or its provider is shutting down.", "query_counter_exhausted": "The current read sequence cannot safely allocate another query.", "timezone_unavailable": "Eufy did not supply this lock's time zone, which its status request needs.", "firmware_unsupported": "This lock's firmware uses a newer format that this check does not support."};
       const detail = stage === 'admission' && typeof result.reason === 'string' && Object.hasOwn(reasons, result.reason) ? reasons[result.reason] : stage === 'timeout' ? 'A timeout is inconclusive.' : 'Check the matching lock_status_trial_failed log line.';
-      throw Error('Status check did not complete: ' + stage + '. ' + detail);
+      throw Error('Status check did not complete: ' + stage + '. ' + detail + lockRole(result.accountRole));
     }
-    if(!['locked','unlocked','unknown'].includes(result.reportedState) || !Number.isInteger(result.batteryPercent) || result.batteryPercent < 0 || result.batteryPercent > 100) throw Error('Status reply could not be displayed.');
-    el('lock-status-result').textContent = 'Reported state: ' + result.reportedState + '. Battery: ' + result.batteryPercent +
-      '%. Compare with the existing physical state and Eufy app without operating the lock. Hardware behaviour is unconfirmed. Share only this summary and whether it matches.';
+    if(!['locked','unlocked','unknown'].includes(result.reportedState) || result.batteryPercent !== null && (!Number.isInteger(result.batteryPercent) || result.batteryPercent < 0 || result.batteryPercent > 100)) throw Error('Status reply could not be displayed.');
+    el('lock-status-result').textContent = 'Reported state: ' + result.reportedState + '. Battery: ' + (result.batteryPercent === null ? 'unknown' : result.batteryPercent + '%') + '.' + lockRole(result.accountRole) +
+      (result.protection === 'clear' ? ' Connection: no session key.' : result.protection === 'level2' ? ' Connection: session key.' : '') + ' Compare with the existing physical state and Eufy app without operating the lock. Hardware behaviour is unconfirmed. Share only this summary and whether it matches.';
   } catch(error) { el('lock-status-result').textContent = job.signal.aborted ? 'Status check cancelled.' : error.message + ' If it failed, share only the lock_status_trial_failed log line.'; }
   finally { if(lockStatusJob === job) lockStatusJob = null; el('lock-status-start').disabled = false; el('lock-status-consent').checked = false; }
 });

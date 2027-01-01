@@ -12,7 +12,7 @@ from __future__ import annotations
 import calendar
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import quote, urlencode, urlsplit, unquote, parse_qsl
 from collections.abc import AsyncIterator
 from typing import Any
@@ -29,6 +29,202 @@ def _cloud_month_valid(value: Any) -> bool:
     """Reject coerced or non-ASCII calendar inputs before an HTTP request."""
     return (type(value) is str and re.fullmatch(r"[0-9]{4}-[0-9]{2}", value) is not None
             and 2000 <= int(value[:4]) <= 2100 and 1 <= int(value[5:]) <= 12)
+
+
+def lock_reading_is_current(value: Any) -> bool:
+    """Accept only a reading time from the last six minutes, never one in the future.
+
+    Lock entities and command replies share this rule, so a command cannot
+    succeed on a reading that its own entity would show as unavailable.
+    """
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(value.replace("Z", "+00:00"))).total_seconds()
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return 0 <= age <= 360
+
+
+def lock_setting_is_current(settings: dict[str, Any], setting: str) -> bool:
+    """Date a setting by its own source: the lock itself, or Eufy's cloud for notifications."""
+    key = "observedAt" if setting in ("volume", "autoLock", "autoLockDelaySeconds") else "notificationsObservedAt"
+    return lock_reading_is_current(settings.get(key))
+
+
+LOCK_SETTING_GROUPS = {"observedAt": ("volume", "autoLock", "autoLockDelaySeconds"),
+                       "notificationsObservedAt": ("notifications", "lockedNotifications", "unlockedNotifications")}
+
+
+def lock_fact_time(record: Any, key: str) -> datetime | None:
+    """Read one usable time from an optional record."""
+    try:
+        value = datetime.fromisoformat(record[key].replace("Z", "+00:00"))
+        return value if value.tzinfo else None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def lock_time_is_impossible(time: datetime | None) -> bool:
+    """Recognise a reading from more than six minutes ahead, which only a wrong clock can produce.
+
+    Such a time says nothing about which reading is newer. A smaller lead still counts,
+    because the two clocks may differ a little.
+    """
+    return time is not None and (time - datetime.now(timezone.utc)).total_seconds() > 360
+
+
+def keep_newer_lock_facts(before: dict[str, Any], cached: dict[str, Any], reply: dict[str, Any],
+                          inventory: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return a confirmed reply without undoing anything newer that arrived while it was on its way.
+
+    ``before`` is the cached record when the request left. Bolt facts, each group of
+    settings, the last event and the last keypad lockout carry their own time. All of
+    them come from the gateway's clock, so they can be compared with each other. The
+    reply wins a tie.
+
+    The gateway withdraws a group of settings by clearing its time, which says nothing
+    about when. A reply without a time therefore gives way only to an update that
+    arrived during the request, and a group that was withdrawn during the request does
+    not come back with the reading that it had before. A withdrawn bolt reading keeps
+    its time but is unavailable. A bolt that was never read has no time, so the rule for
+    settings holds for it too. A cached reading with an impossible time gives way, and
+    one in the reply counts as no time at all. A reply that claims a reading but has no
+    usable time for it is no withdrawal, so the cached reading stays even if it is not new.
+
+    A reply confirms none of the facts that describe the lock itself, such as its name
+    or whether it may be controlled. Those always come from the current inventory,
+    which is the cached record unless the caller has a later one.
+    """
+    inventory = cached if inventory is None else inventory
+
+    def cache_is_newer(old: Any, now: Any, new: Any, key: str) -> bool:
+        """Decide between the cache and the reply for facts that share one time."""
+        claimed = new and (new.get("available") is True if key == "stateObservedAt" else new.get(key) is not None)
+        old, now, new = lock_fact_time(old, key), lock_fact_time(now, key), lock_fact_time(new, key)
+        if key in ("stateObservedAt", *LOCK_SETTING_GROUPS):
+            if lock_time_is_impossible(now):
+                return False
+            old, new = (None if lock_time_is_impossible(time) else time for time in (old, new))
+        if now and new:
+            return now > new
+        if now:
+            misdated = claimed and key in ("stateObservedAt", *LOCK_SETTING_GROUPS)
+            return old is None or now > old or misdated and now == old
+        return old is not None and new is not None and new <= old
+
+    described = ("name", "model", "stationSerial", "firmware", "readOnly", "observationSource", "controlSupported")
+    merged = {key: value for key, value in reply.items() if key not in described}
+    merged.update({key: inventory[key] for key in described if key in inventory})
+    now = lock_fact_time(cached, "stateObservedAt")
+    withdrawn = (now and now == lock_fact_time(reply, "stateObservedAt") and not lock_time_is_impossible(now)
+                 and cached.get("available") is not True)
+    if withdrawn or cache_is_newer(before, cached, reply, "stateObservedAt"):
+        merged.update({key: cached.get(key) for key in ("state", "available", "batteryPercent", "stateObservedAt")})
+    groups = [(key, *names) for key, names in LOCK_SETTING_GROUPS.items()]
+    for keys in groups:
+        if cache_is_newer(before.get("settings"), cached.get("settings"), reply.get("settings"), keys[0]):
+            settings = merged.get("settings") or {key: None for group in groups for key in group}
+            merged["settings"] = {**settings, **{key: (cached.get("settings") or {}).get(key) for key in keys}}
+    if cache_is_newer(before.get("lastEvent"), cached.get("lastEvent"), reply.get("lastEvent"), "receivedAt"):
+        merged.pop("lastEvent", None)
+        if cached.get("lastEvent"):
+            merged["lastEvent"] = cached["lastEvent"]
+    if cache_is_newer(before, cached, reply, "keypadLockoutAt"):
+        merged["keypadLockoutAt"] = cached.get("keypadLockoutAt")
+    return merged
+
+
+def doubt_lock_facts(doubt: dict[str, datetime | None], facts: tuple[str, ...], *records: dict[str, Any],
+                     latest: dict[str, tuple[datetime, dict[str, Any]]] | None = None) -> dict[str, datetime | None]:
+    """Remember the latest known time of each group of facts that an uncertain request put in doubt.
+
+    A group is named by its own time: ``stateObservedAt`` for the bolt, ``observedAt`` or
+    ``notificationsObservedAt`` for settings. The records are everything that may show it
+    as it was before the request acted, and ``latest`` is what was published last, also
+    for a lock that is no longer listed. An existing doubt never moves back. An
+    impossible time counts as now, or the doubt would last until the clock got there.
+    """
+    now = datetime.now(timezone.utc)
+
+    def last_known(fact: str) -> datetime | None:
+        """Find the last time that anything gives for this group."""
+        found = [lock_fact_time(record if fact == "stateObservedAt" else record.get("settings"), fact) for record in records]
+        known = (doubt.get(fact), (latest or {}).get(fact, (None,))[0], *found)
+        return max((now if lock_time_is_impossible(time) else time for time in known if time), default=None)
+
+    return {**doubt, **{fact: last_known(fact) for fact in facts}}
+
+
+def settle_lock_facts(lock: dict[str, Any], doubt: dict[str, datetime | None]) -> tuple[dict[str, Any], dict[str, datetime | None]]:
+    """Withhold doubted facts from a record until it has a current and strictly newer reading of them.
+
+    A reading with an impossible time proves nothing, and would let the old one return.
+    Returns the record to publish and the doubts that remain. All times come from the
+    gateway's clock. Everything else in the record, such as whether the lock may be
+    controlled, stays as reported.
+    """
+    lock, left = dict(lock), dict(doubt)
+    for fact, before in doubt.items():
+        settings = lock.get("settings")
+        record = lock if fact == "stateObservedAt" else settings or {}
+        time = lock_fact_time(record, fact)
+        if time and lock_reading_is_current(record[fact]) and (before is None or time > before) and (fact != "stateObservedAt" or lock.get("available") is True):
+            del left[fact]
+        elif fact == "stateObservedAt":
+            if time and lock.get("available") is True and (before is None or time > before):
+
+                # A clock that is slightly ahead dates this reading in the future. It counts once
+                # that time comes, so its time must not stay as if the gateway withdrew it.
+                lock[fact] = None
+            lock.update(state="unknown", available=False)
+        elif settings:
+            lock["settings"] = {**settings, **{key: None for key in LOCK_SETTING_GROUPS[fact]}, fact: None}
+    if lock.get("settings") and doubt.keys() & LOCK_SETTING_GROUPS.keys() and not any(lock["settings"].get(fact) for fact in LOCK_SETTING_GROUPS):
+        del lock["settings"]
+    return lock, left
+
+
+def keep_latest_lock_facts(lock: dict[str, Any], latest: dict[str, tuple[datetime, dict[str, Any]]]) -> dict[str, Any]:
+    """Replace each group of facts in a record that is older than the group published last.
+
+    A withdrawn group also stands against a record with the same time, because that is
+    the very reading that was withdrawn. Only a strictly newer one restores it.
+
+    ``latest`` holds, by the name of its time, when each group was last read and what was
+    published for it. A record without a time withdraws a group, so it is never older. A
+    time far from this computer's clock protects nothing, or a corrected gateway clock
+    would hide good readings for as long as the correction.
+    """
+    lock, now = dict(lock), datetime.now(timezone.utc)
+    for fact, (read, facts) in latest.items():
+        time = lock_fact_time(lock if fact == "stateObservedAt" else lock.get("settings"), fact)
+        withdrawn = lock_fact_time(facts, fact) is None or fact == "stateObservedAt" and facts["available"] is not True
+        if time and (time < read or withdrawn and time == read) and abs((now - read).total_seconds()) <= 360:
+            if fact == "stateObservedAt":
+                lock.update(facts)
+            else:
+                lock["settings"] = {**lock["settings"], **facts}
+    return lock
+
+
+def latest_lock_facts(lock: dict[str, Any], latest: dict[str, tuple[datetime, dict[str, Any]]]) -> dict[str, tuple[datetime, dict[str, Any]]]:
+    """Remember what is now published for each group. A withdrawn group keeps the time of its last reading.
+
+    A reading with an impossible time is never shown, and must not make this forget the
+    last good one. It only withdraws that one, so that older readings stay out.
+    """
+    groups = {"stateObservedAt": (lock, ("state", "available", "batteryPercent")),
+              **{fact: (lock.get("settings") or {}, names) for fact, names in LOCK_SETTING_GROUPS.items()}}
+    result = {}
+    for fact, (record, names) in groups.items():
+        read, last = lock_fact_time(record, fact), latest.get(fact, (None,))[0]
+        facts = {key: record.get(key) for key in (*names, fact)}
+        if lock_time_is_impossible(read):
+            read, facts = None, dict.fromkeys(facts)
+            if fact == "stateObservedAt":
+                facts.update(state="unknown", available=False, stateObservedAt=latest[fact][1][fact] if last else None)
+        if read or last:
+            result[fact] = (read or last, facts)
+    return result
 
 
 class GatewayClientError(Exception):
@@ -238,29 +434,79 @@ class GatewayClient:
             raise GatewayClientError("Gateway returned an invalid lock list")
         return [self._lock_state(lock) for lock in locks]
 
-    async def set_lock_state(self, serial: str, locked: bool) -> dict[str, Any]:
-        """Request one absolute action and return only device-confirmed state."""
+    async def set_lock_state(self, serial: str, locked: bool, model: str | None) -> dict[str, Any]:
+        """Request one absolute action and return only this lock's device-confirmed state.
+
+        The caller's expected model decides which confirmation applies, so a reply
+        cannot choose weaker checks for itself. Nothing is sent without that model.
+        """
+        if not isinstance(model, str):
+            raise GatewayClientError("Lock model is unknown, so no command was sent", code="unavailable")
+        expected = "locked" if locked else "unlocked"
+        sent = datetime.now(timezone.utc)
         payload = await self._json(
             f"/api/locks/{quote(serial, safe='')}/state", method="POST",
-            payload={"locked": locked}, timeout=60,
+            payload={"locked": locked}, timeout=110, lock=True,
         )
-        state = self._lock_state(payload.get("lock"))
-        if state.get("readOnly") is True:
-            raise GatewayClientError("Read-only lock observations cannot confirm a motor command")
+        received = datetime.now(timezone.utc)
+        try:
+            state = self._lock_state(payload.get("lock"))
+        except GatewayClientError as error:
+            raise GatewayClientError(str(error), code="outcome_unknown") from error
+        if state["serial"] != serial or state["model"] != model or state["state"] != expected:
+            raise GatewayClientError("Gateway answered for another lock or state", code="outcome_unknown")
+        if state["available"] is not True or not lock_reading_is_current(state["stateObservedAt"]):
+            raise GatewayClientError("Gateway answered without a current reading of the lock", code="outcome_unknown")
+        if model != "T85F1":
+            if state.get("controlSupported") is not True:
+                raise GatewayClientError("Read-only lock observations cannot confirm a motor command", code="outcome_unknown")
+            if not self._lock_confirmed(payload["lock"], serial, expected, sent, received):
+                raise GatewayClientError("Gateway did not prove that the lock reached the requested state", code="outcome_unknown")
         return state
 
+    @staticmethod
+    def _lock_confirmed(lock: dict[str, Any], serial: str, state: str, sent: datetime, received: datetime) -> bool:
+        """Check the gateway's proof again: this lock, this state, authenticated and dated during this request.
+
+        Both proof times are whole seconds from the gateway's clock, so ``sent`` is rounded
+        down to match. The reading must still be a full second later than ``requestedAt``,
+        which puts it after this request left. The clocks must agree. There is no
+        allowance, because one would let in proof from before the request or the future.
+        """
+        proof = lock.get("confirmation")
+        if (lock.get("serial") != serial or lock.get("state") != state or lock.get("available") is not True
+                or not isinstance(proof, dict) or proof.get("serial") != serial or proof.get("state") != state
+                or proof.get("authenticated") is not True):
+            return False
+        reported, requested = proof.get("reportedAt"), proof.get("requestedAt")
+        return (type(reported) is int and type(requested) is int
+                and int(sent.timestamp()) <= requested < reported <= received.timestamp())
+
     async def set_lock_setting(self, serial: str, setting: str, value: bool | int) -> dict[str, Any]:
-        """Wait for the gateway's independent setting readback, without optimistic state."""
+        """Wait for the gateway's independent setting readback, without optimistic state.
+
+        Only a current reading with exactly the requested value confirms the change.
+        The type must match too, because Python treats 1 and True as equal.
+        """
         payload = await self._json(
             f"/api/locks/{quote(serial, safe='')}/settings", method="POST",
-            payload={"setting": setting, "value": value}, timeout=100,
+            payload={"setting": setting, "value": value}, timeout=100, lock=True,
         )
-        state = self._lock_state(payload.get("lock"))
-        raw = payload.get("lock")
-        if not isinstance(raw, dict) or not isinstance(raw.get("settings"), dict) or "settings" not in state:
-            raise GatewayClientError("Gateway returned invalid lock settings")
-        if setting == "autoLockDelaySeconds" and state["settings"].get(setting) != value:
-            raise GatewayClientError("Gateway did not confirm the auto-lock delay")
+        try:
+            state = self._lock_state(payload.get("lock"))
+        except GatewayClientError as error:
+            raise GatewayClientError(str(error), code="outcome_unknown") from error
+        if state["serial"] != serial or state["model"] != "T85F1":
+            raise GatewayClientError("Gateway answered for another lock", code="outcome_unknown")
+        settings = state.get("settings")
+        if settings is None:
+            raise GatewayClientError("Gateway returned invalid lock settings", code="outcome_unknown")
+        reported = settings.get(setting)
+        if type(reported) is not type(value) or reported != value:
+            raise GatewayClientError("Gateway did not confirm the requested lock setting", code="outcome_unknown")
+        if (state["available"] is not True or not lock_reading_is_current(state["stateObservedAt"])
+                or not lock_setting_is_current(settings, setting)):
+            raise GatewayClientError("Gateway answered without a current reading of the lock setting", code="outcome_unknown")
         return state
 
     async def refresh_lock(self, serial: str) -> dict[str, Any]:
@@ -300,6 +546,10 @@ class GatewayClient:
             state["readOnly"] = True
             state["observationSource"] = source
             if source == "cloud_inventory":
+
+                # The C220 has no confirmed command, so no gateway answer may add one.
+                if value.get("controlSupported") is True and value["model"] != "T8506":
+                    state["controlSupported"] = True
                 return state
         elif value.get("readOnly") is not None or value.get("observationSource") is not None:
             raise GatewayClientError("Gateway returned an invalid E30 lock profile")
@@ -1086,9 +1336,15 @@ class GatewayClient:
 
     async def _json(
         self, path: str, method: str = "GET", payload: dict[str, Any] | None = None,
-        *, timeout: int = 60, nvr: bool = False,
+        *, timeout: int = 60, nvr: bool = False, lock: bool = False,
     ) -> dict[str, Any]:
-        """Send a JSON request and require an object-shaped response body."""
+        """Send a JSON request and require an object-shaped response body.
+
+        An NVR or lock command may already have acted when its reply is lost or
+        unreadable, so those failures carry the unknown-outcome code. A lock request
+        that the gateway turned away before it contacted the lock carries "rejected".
+        """
+        uncertain = nvr or lock
         try:
             request_kwargs: dict[str, Any] = {"headers": self._headers, "timeout": ClientTimeout(total=timeout)}
             if payload is not None:
@@ -1110,25 +1366,36 @@ class GatewayClient:
                         if isinstance(error_payload, dict)
                         else None
                     )
+                    code = error_payload.get("code") if isinstance(error_payload, dict) else None
+                    known = ("unavailable", "busy", "rate_limited", "outcome_unknown", "disabled", "refused")
+
+                    # The gateway names every failure of a command that it started. An unnamed one, such as a proxy's,
+                    # may follow a command that acted, unless it is an answer that the gateway gives beforehand.
+                    if code not in known:
+                        rejected = response.status in (400, 404, 415) or response.status == 409 and code == "read_only"
+                        code = None if not lock else "rejected" if rejected else "outcome_unknown"
                     if isinstance(detail, str) and detail and len(detail) <= 300:
                         raise GatewayClientError(
-                            f"Gateway returned HTTP {response.status}: {detail}",
-                            status=response.status, code=error_payload.get("code") if error_payload.get("code") in ("unavailable", "busy", "rate_limited", "outcome_unknown", "disabled") else None
+                            f"Gateway returned HTTP {response.status}: {detail}", status=response.status, code=code
                         )
+                    if lock:
+                        raise GatewayClientError(f"Gateway returned HTTP {response.status}", status=response.status, code=code)
+                if lock and response.status == 401:
+                    raise GatewayAuthenticationError("Gateway rejected the API token", status=401, code="rejected")
                 self._raise_for_status(response)
                 payload = await response.json()
                 if not isinstance(payload, dict):
-                    raise GatewayClientError("Request outcome is unknown. Check Eufy before trying again." if nvr else "Gateway returned an invalid response", code="outcome_unknown" if nvr else None)
+                    raise GatewayClientError("Request outcome is unknown. Check Eufy before trying again." if uncertain else "Gateway returned an invalid response", code="outcome_unknown" if uncertain else None)
                 return payload
         except (ClientError, TimeoutError) as error:
             if isinstance(error, GatewayClientError):
                 raise
-            if nvr:
+            if uncertain:
                 raise GatewayClientError("Request outcome is unknown. Check Eufy before trying again.", code="outcome_unknown") from None
             raise GatewayClientError(str(error)) from error
 
         except ValueError:
-            if nvr:
+            if uncertain:
                 raise GatewayClientError("Request outcome is unknown. Check Eufy before trying again.", code="outcome_unknown") from None
             raise
 
